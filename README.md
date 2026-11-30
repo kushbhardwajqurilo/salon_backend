@@ -509,6 +509,12 @@ BullMQ queues are defined in `src/queues/client.js`. Workers run in `src/workers
 - Workers are skipped during Jest test runs
 - Graceful shutdown closes workers before disconnecting Redis
 
+**Production process roles:**
+- `PROCESS_ROLE=api` runs the HTTP API without background workers.
+- `PROCESS_ROLE=worker` runs background workers and scheduled jobs without an HTTP listener.
+- `PROCESS_ROLE=all` (the default) runs both, preserving the single-process development setup.
+- For Redis plans with a client limit, deploy API instances with `PROCESS_ROLE=api` and one dedicated worker instance with `PROCESS_ROLE=worker`. Do not run multiple worker instances unless the Redis plan has capacity for their BullMQ connections; each BullMQ worker needs its own Redis connections. Include the API instances and any other Redis clients when checking the provider's limit.
+
 ---
 
 ## 🗄 Database Models
@@ -599,6 +605,7 @@ Expected response:
 |-----------------------------|----------|---------------|------------------------------------------------|
 | `PORT`                      | No       | `5000`        | Server port                                    |
 | `NODE_ENV`                  | No       | `development` | `development` / `production` / `test`          |
+| `PROCESS_ROLE`              | No       | `all`         | `all`, `api`, or `worker`; split API and background work in production |
 | `MONGO_URI`                 | **Yes**  | —             | MongoDB connection string                      |
 | `REDIS_HOST`                | No       | `127.0.0.1`   | Redis host                                     |
 | `REDIS_PORT`                | No       | `6379`        | Redis port                                     |

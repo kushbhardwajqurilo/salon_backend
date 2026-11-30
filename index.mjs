@@ -5,7 +5,6 @@ if (!globalThis.crypto) {
 }
 
 import { connectDB } from "./src/database/db.js";
-import app from "./app.mjs";
 import { env } from "./src/config/env.js";
 import { connectRedis, disconnectRedis } from "./src/config/redis.js";
 import { logger } from "./src/utils/logger.js";
@@ -45,28 +44,25 @@ const serverStart = async () => {
     // 2. Connect to Redis Database ONCE at Server Startup
     await connectRedis();
 
-    // 3. Start BullMQ Background Notification Workers & Outbox Relay
-    startNotificationWorkers();
-    startOutboxRelay();
+    if (env.PROCESS_ROLE !== "api") {
+      // 3. Start background workers and scheduled jobs only in worker/all roles.
+      startNotificationWorkers();
+      startOutboxRelay();
+      startSubscriptionReconciliationWorker();
+      startSubscriptionCancellationWorker();
+      startAttendanceSyncWorker();
+      startAutoMarkAbsentWorker();
+    }
 
-    // 3b. Start Subscription Redemption Reconciliation Worker
-    startSubscriptionReconciliationWorker();
-
-    // 3c. Start Subscription Cancellation BullMQ Worker
-    startSubscriptionCancellationWorker();
-
-    // 3d. Start Attendance Provider Sync Worker
-    startAttendanceSyncWorker();
-
-    // 3e. Start Auto-Mark Absent After Cutoff Worker
-    startAutoMarkAbsentWorker();
-
-    // 4. Start Express Web Server
-    server = app.listen(env.PORT, () => {
-      logger.info(
-        `🚀 Unisex Parlour ERP Server running in [${env.NODE_ENV}] mode on port ${env.PORT}`,
-      );
-    });
+    if (env.PROCESS_ROLE !== "worker") {
+      // 4. Start Express Web Server unless running as a worker-only process.
+      const { default: app } = await import("./app.mjs");
+      server = app.listen(env.PORT, () => {
+        logger.info(
+          `🚀 Unisex Parlour ERP Server running in [${env.NODE_ENV}] mode on port ${env.PORT}`,
+        );
+      });
+    }
   } catch (error) {
     logger.error(`❌ Server failed to start: ${error.message}`);
     process.exit(1);
@@ -74,34 +70,33 @@ const serverStart = async () => {
 };
 
 // Graceful Shutdown Handler
-const gracefulShutdown = (signal) => {
+let isShuttingDown = false;
+const gracefulShutdown = async (signal) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   logger.warn(`⚠️ Received ${signal}. Starting graceful shutdown...`);
 
-  if (server) {
-    server.close(async () => {
+  try {
+    if (server) {
+      await new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
       logger.info("🛑 Express server stopped.");
-      try {
-        await stopAttendanceSyncWorker();
-        await stopAutoMarkAbsentWorker();
-        await stopSubscriptionCancellationWorker();
-        await stopSubscriptionReconciliationWorker();
-        await stopOutboxRelay();
-        await stopNotificationWorkers();
-        await disconnectRedis();
-        await mongoose.connection.close();
-        logger.info(
-          "💾 Database, Redis, and Worker connections closed safely.",
-        );
-        process.exit(0);
-      } catch (err) {
-        logger.error(
-          `❌ Error during shutdown connection close: ${err.message}`,
-        );
-        process.exit(1);
-      }
-    });
-  } else {
+    }
+
+    await stopAttendanceSyncWorker();
+    await stopAutoMarkAbsentWorker();
+    await stopSubscriptionCancellationWorker();
+    await stopSubscriptionReconciliationWorker();
+    await stopOutboxRelay();
+    await stopNotificationWorkers();
+    await disconnectRedis();
+    await mongoose.connection.close();
+    logger.info("💾 Database, Redis, and Worker connections closed safely.");
     process.exit(0);
+  } catch (err) {
+    logger.error(`❌ Error during shutdown connection close: ${err.message}`);
+    process.exit(1);
   }
 };
 

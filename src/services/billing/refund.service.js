@@ -772,12 +772,32 @@ class RefundService {
           { $set: { paymentStatus: nextPaymentStatus } },
           { session },
         );
-        if (refundCase.refundMode === "financial_only") {
-          refundCase.status = "completed";
-        } else {
-          refundCase.status = "processing";
-        }
+
+        // Persist settlement so domain-reversal orchestration can read the settled case.
+        refundCase.status =
+          refundCase.refundMode === "financial_only" ? "completed" : "processing";
         await refundCase.save({ session });
+
+        // Reverse linked domain entities (membership, subscription, inventory, loyalty, incentives)
+        // so a refund updates linked membership/subscription status, not just the invoice.
+        if (refundCase.refundMode === "item_linked") {
+          const refundInvoice = await Invoice.findOne({
+            _id: refundCase.invoiceId,
+            organizationId,
+            isDeleted: false,
+          }).session(session);
+          if (refundInvoice) {
+            await this.orchestrateDomainReversals({
+              invoice: refundInvoice,
+              refundCase,
+              refundPayment,
+              userId,
+              session,
+            });
+            refundCase.status = "completed";
+            await refundCase.save({ session });
+          }
+        }
 
         result = { refundCase, refundPayment, idempotentReplay: false };
       });
