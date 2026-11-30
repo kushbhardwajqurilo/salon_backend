@@ -325,14 +325,32 @@ async function _computeMembershipBenefitAccounting({
   resolveBranchName,
   session,
 }) {
+  const membershipIds = [
+    line.customerMembershipId,
+    ...(Array.isArray(line.customerMembershipIds)
+      ? line.customerMembershipIds
+      : []),
+    invoice.customerMembershipId,
+    ...(Array.isArray(invoice.customerMembershipIds)
+      ? invoice.customerMembershipIds
+      : []),
+    line.membershipId,
+  ].filter(Boolean);
+  const membershipPurchaseIds = [
+    line.membershipPurchaseId,
+    invoice.membershipPurchaseId,
+  ].filter(Boolean);
   const memQuery = {
     organizationId,
     isDeleted: false,
     $or: [
-      ...(line.membershipId ? [{ _id: line.membershipId }] : []),
-      ...(line.membershipPurchaseId
-        ? [{ membershipPurchaseId: line.membershipPurchaseId }]
+      ...(membershipIds.length > 0
+        ? [{ _id: { $in: membershipIds } }]
         : []),
+      ...(membershipPurchaseIds.length > 0
+        ? [{ membershipPurchaseId: { $in: membershipPurchaseIds } }]
+        : []),
+      { invoiceId: invoice._id },
       { purchaseInvoiceId: invoice._id },
     ],
   };
@@ -360,13 +378,17 @@ async function _computeMembershipBenefitAccounting({
       status: { $ne: "cancelled" },
       $or: [
         { membershipId: membership._id },
+        { customerMembershipId: membership._id },
+        { customerMembershipIds: membership._id },
         { "lines.membershipId": membership._id },
+        { "lines.customerMembershipId": membership._id },
+        { "lines.customerMembershipIds": membership._id },
         { "lines.appliedDiscounts.membershipId": membership._id },
         { "appliedDiscounts.membershipId": membership._id },
       ],
     })
       .select(
-        "invoiceNumber branchId createdAt status membershipId membershipDiscountAmount lines appliedDiscounts",
+        "invoiceNumber branchId createdAt status membershipId customerMembershipId customerMembershipIds membershipDiscountAmount lines appliedDiscounts",
       )
       .session(session)
       .lean();
@@ -437,8 +459,9 @@ async function _computeMembershipBenefitAccounting({
       // Fallback to invoice-level membershipDiscountAmount if no line-level breakdown was recorded
       if (
         !foundLineLevelMembershipDiscount &&
-        histInv.membershipId &&
-        String(histInv.membershipId) === String(membership._id) &&
+        (histInv.membershipId || histInv.customerMembershipId) &&
+        String(histInv.customerMembershipId || histInv.membershipId) ===
+          String(membership._id) &&
         Number(histInv.membershipDiscountAmount || 0) > 0
       ) {
         const dedupeKey = `invMemDisc:${String(histInv._id)}`;

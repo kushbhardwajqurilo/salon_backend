@@ -257,4 +257,60 @@ describe("Benefit Accounting (Historical Membership & Subscription)", () => {
     expect(result.benefitAccounting[0].lifetimeConsumedPaise).toBe(120000);
     expect(result.benefitAccounting[0].remainingRefundablePaise).toBe(0);
   });
+
+  test("4. Resolves memberships through invoice customerMembershipId references", async () => {
+    const orgId = new mongoose.Types.ObjectId();
+    const invoiceId = new mongoose.Types.ObjectId();
+    const membershipId = new mongoose.Types.ObjectId();
+    const lineId = new mongoose.Types.ObjectId();
+    const membership = {
+      _id: membershipId,
+      organizationId: orgId,
+      customerId: new mongoose.Types.ObjectId(),
+    };
+
+    const findMembership = jest
+      .spyOn(CustomerMembership, "findOne")
+      .mockReturnValue(mockFindOneChain(membership));
+    jest.spyOn(Invoice, "find").mockReturnValue(mockFindChain([]));
+
+    const result = await computeBenefitAccountingForInvoice({
+      invoice: {
+        _id: invoiceId,
+        customerMembershipId: membershipId,
+        customerMembershipIds: [membershipId],
+        lines: [
+          {
+            _id: lineId,
+            lineType: "membership",
+            name: "Custom Customer Membership",
+            customerMembershipId: membershipId,
+            customerMembershipIds: [membershipId],
+            customerPayable: 3499,
+          },
+        ],
+      },
+      organizationId: orgId,
+      netLinePaidByLineId: new Map([[String(lineId), 349900]]),
+    });
+
+    expect(findMembership).toHaveBeenCalledWith(
+      expect.objectContaining({
+        organizationId: orgId,
+        $or: expect.arrayContaining([
+          {
+            _id: {
+              $in: expect.arrayContaining([membershipId]),
+            },
+          },
+          { invoiceId },
+        ]),
+      }),
+    );
+    expect(result.reconciliationRequired).toBe(false);
+    expect(result.benefitAccounting[0].entitlementId).toBe(
+      String(membershipId),
+    );
+    expect(result.benefitAccounting[0].remainingRefundablePaise).toBe(349900);
+  });
 });
