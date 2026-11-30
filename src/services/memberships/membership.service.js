@@ -1407,25 +1407,6 @@ class MembershipService {
 
     // Check duplicate reminder prevention
     if (membership.renewalReminder?.status === "sent" && !force) {
-      if (initialStatus === "active") {
-        await createOutboxEvent(
-          {
-            organizationId,
-            branchId: branchId || null,
-            eventType: "membership.activated",
-            idempotencyKey: `membership-activated:${membershipPurchaseId}`,
-            payload: {
-              membershipPurchaseId,
-              membershipPlanId: String(plan._id),
-              planName: plan.name,
-              payerCustomerId: String(payer._id),
-              customerName: payer.name || "",
-            },
-          },
-          { session },
-        );
-      }
-
       return {
         success: true,
         skipped: true,
@@ -1492,25 +1473,6 @@ class MembershipService {
           },
         },
       );
-
-      if (initialStatus === "active") {
-        await createOutboxEvent(
-          {
-            organizationId,
-            branchId: branchId || null,
-            eventType: "membership.activated",
-            idempotencyKey: `membership-activated:${membershipPurchaseId}`,
-            payload: {
-              membershipPurchaseId,
-              membershipPlanId: String(plan._id),
-              planName: plan.name,
-              payerCustomerId: String(payer._id),
-              customerName: payer.name || "",
-            },
-          },
-          { session },
-        );
-      }
 
       return {
         success: true,
