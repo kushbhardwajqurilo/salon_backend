@@ -1858,6 +1858,7 @@ export class BillingService {
 
     for (const memInput of normalizedMemInputs) {
       let plan = null;
+      let targetMembership = null;
       let existingGroupMemberships = [];
       let isExistingPendingMembership = false;
 
@@ -1878,6 +1879,7 @@ export class BillingService {
         if (!targetCm) {
           throw new AppError("Pending customer membership not found", 404);
         }
+        targetMembership = targetCm;
 
         if (targetCm.status !== "pending_payment") {
           throw new AppError(
@@ -1886,12 +1888,14 @@ export class BillingService {
           );
         }
 
-        // Load all sibling beneficiary memberships under the same purchase group
-        existingGroupMemberships = await CustomerMembership.find({
-          membershipPurchaseId: targetCm.membershipPurchaseId,
-          organizationId,
-          isDeleted: false,
-        }).session(session);
+        // Per-beneficiary invoices bill only the selected enrollment, not its purchase-group siblings.
+        existingGroupMemberships = memInput.billBeneficiarySeparately
+          ? [targetCm]
+          : await CustomerMembership.find({
+              membershipPurchaseId: targetCm.membershipPurchaseId,
+              organizationId,
+              isDeleted: false,
+            }).session(session);
 
         if (existingGroupMemberships.length === 0) {
           existingGroupMemberships = [targetCm];
@@ -1951,7 +1955,10 @@ export class BillingService {
         }
       }
 
-      const unitPrice = Number(plan.price);
+      const unitPrice =
+        memInput.billBeneficiarySeparately && targetMembership
+          ? Number(targetMembership.planSnapshot?.price ?? plan.price)
+          : Number(plan.price);
       const qty = Number(memInput.quantity || 1);
       const lineTotal = Number((unitPrice * qty).toFixed(2));
       const soldBy = await resolveStaffAttribution(
@@ -2098,7 +2105,9 @@ export class BillingService {
             ? [memInput.customerMembershipId]
             : [];
       const resolvedPurchaseId = isExistingPendingMembership
-        ? existingGroupMemberships[0]?.membershipPurchaseId
+        ? memInput.billBeneficiarySeparately
+          ? null
+          : existingGroupMemberships[0]?.membershipPurchaseId
         : memInput.membershipPurchaseId || null;
 
       invoiceLines.push({
@@ -5330,6 +5339,16 @@ export class BillingService {
       invoice.cancelledAt = new Date();
       invoice.cancelledBy = userId;
       invoice.cancellationReason = reason;
+
+      await CustomerMembership.updateMany(
+        {
+          organizationId,
+          invoiceId: invoice._id,
+          status: "pending_payment",
+          isDeleted: false,
+        },
+        { $set: { invoiceId: null } },
+      ).session(session);
 
       await emitBillingOutboxEvent({
         eventType: "invoice.voided",

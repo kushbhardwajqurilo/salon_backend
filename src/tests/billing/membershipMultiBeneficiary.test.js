@@ -254,6 +254,170 @@ describe("Multi-Beneficiary Membership Purchase & Lifecycle Integration", () => 
     expect(memB.membershipCode).not.toBe(memC.membershipCode);
   });
 
+  it("creates and pays separate full-price invoices for beneficiaries in one purchase group", async () => {
+    const separateCustomerB = await Customer.create({
+      organizationId: orgId,
+      homeBranchId: branchId,
+      name: "Separate Invoice Beneficiary B",
+      phone: `+919998${Math.floor(100000 + Math.random() * 900000)}`,
+    });
+    const separateCustomerC = await Customer.create({
+      organizationId: orgId,
+      homeBranchId: branchId,
+      name: "Separate Invoice Beneficiary C",
+      phone: `+919998${Math.floor(100000 + Math.random() * 900000)}`,
+    });
+    const membershipPurchaseId = new mongoose.Types.ObjectId();
+    const startDate = new Date();
+    const endDate = new Date(startDate);
+    endDate.setMonth(endDate.getMonth() + 12);
+    const [memberB, memberC] = await CustomerMembership.create([
+      {
+        organizationId: orgId,
+        customerId: separateCustomerB._id,
+        payerCustomerId: payerId,
+        membershipPurchaseId,
+        membershipPlanId: planId,
+        membershipCode: `MEM-SEPARATE-B-${Date.now()}`,
+        planSnapshot: {
+          name: "Family Gold VIP",
+          tier: "Gold",
+          price: 4999,
+          validityMonths: 12,
+          maxBeneficiaries: 2,
+          benefits: {
+            serviceDiscountPercentage: 20,
+            productDiscountPercentage: 10,
+            complimentaryPerks: [],
+          },
+        },
+        status: "pending_payment",
+        startDate,
+        endDate,
+        permittedBranchIds: [branchId],
+      },
+      {
+        organizationId: orgId,
+        customerId: separateCustomerC._id,
+        payerCustomerId: payerId,
+        membershipPurchaseId,
+        membershipPlanId: planId,
+        membershipCode: `MEM-SEPARATE-C-${Date.now()}`,
+        planSnapshot: {
+          name: "Family Gold VIP",
+          tier: "Gold",
+          price: 4999,
+          validityMonths: 12,
+          maxBeneficiaries: 2,
+          benefits: {
+            serviceDiscountPercentage: 20,
+            productDiscountPercentage: 10,
+            complimentaryPerks: [],
+          },
+        },
+        status: "pending_payment",
+        startDate,
+        endDate,
+        permittedBranchIds: [branchId],
+      },
+    ]);
+
+    const invoiceB = await billingService.createUnifiedInvoice(
+      {
+        branchId,
+        customerId: payerId,
+        membershipLines: [
+          {
+            customerMembershipId: memberB._id,
+            billBeneficiarySeparately: true,
+          },
+        ],
+      },
+      orgId,
+      cashierUserId,
+    );
+    const invoiceC = await billingService.createUnifiedInvoice(
+      {
+        branchId,
+        customerId: payerId,
+        membershipLines: [
+          {
+            customerMembershipId: memberC._id,
+            billBeneficiarySeparately: true,
+          },
+        ],
+      },
+      orgId,
+      cashierUserId,
+    );
+
+    expect(invoiceB._id.toString()).not.toBe(invoiceC._id.toString());
+    expect(invoiceB.lines[0].lineTotal).toBe(4999);
+    expect(invoiceC.lines[0].lineTotal).toBe(4999);
+    expect(invoiceB.lines[0].customerMembershipIds.map(String)).toEqual([
+      memberB._id.toString(),
+    ]);
+    expect(invoiceC.lines[0].customerMembershipIds.map(String)).toEqual([
+      memberC._id.toString(),
+    ]);
+    expect(invoiceB.membershipPurchaseId).toBeFalsy();
+    expect(invoiceC.membershipPurchaseId).toBeFalsy();
+
+    await billingService.finalizeInvoice(
+      invoiceB._id,
+      {},
+      orgId,
+      branchId,
+      cashierUserId,
+    );
+    await billingService.recordPayment(
+      invoiceB._id,
+      {
+        amount: invoiceB.payableAmount,
+        paymentMethod: "card",
+      },
+      orgId,
+      branchId,
+      cashierUserId,
+    );
+
+    const paidMemberB = await CustomerMembership.findById(memberB._id);
+    const unpaidMemberC = await CustomerMembership.findById(memberC._id);
+    expect(paidMemberB.status).toBe("active");
+    expect(unpaidMemberC.status).toBe("pending_payment");
+    expect(unpaidMemberC.invoiceId.toString()).toBe(invoiceC._id.toString());
+
+    await billingService.cancelInvoice(
+      invoiceC._id,
+      "Regenerate membership invoice",
+      orgId,
+      branchId,
+      cashierUserId,
+    );
+    const cancelledMemberC = await CustomerMembership.findById(memberC._id);
+    expect(cancelledMemberC.invoiceId).toBeNull();
+
+    const regeneratedInvoiceC = await billingService.createUnifiedInvoice(
+      {
+        branchId,
+        customerId: payerId,
+        membershipLines: [
+          {
+            customerMembershipId: memberC._id,
+            billBeneficiarySeparately: true,
+          },
+        ],
+      },
+      orgId,
+      cashierUserId,
+    );
+    expect(regeneratedInvoiceC._id.toString()).not.toBe(invoiceC._id.toString());
+    const relinkedMemberC = await CustomerMembership.findById(memberC._id);
+    expect(relinkedMemberC.invoiceId.toString()).toBe(
+      regeneratedInvoiceC._id.toString(),
+    );
+  });
+
   it("4. Enforces privilege isolation: Payer does not receive membership discounts because payer is not a beneficiary", async () => {
     // Payer Alice visits the salon
     const payerBenefit = await membershipService.resolveActiveMembershipForCustomer(

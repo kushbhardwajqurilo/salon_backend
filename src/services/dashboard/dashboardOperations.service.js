@@ -165,6 +165,9 @@ export class DashboardOperationsService {
     let onLeaveCount = 0;
     let clockedInNowCount = 0;
 
+    // Attendance statuses that confirm a staff member is physically present today.
+    const PRESENT_STATUSES = ["present", "late", "early_departure"];
+
     const roster = branchStaff.map((staff) => {
       const sId = staff._id.toString();
       const att = attendanceByStaff[sId];
@@ -180,13 +183,23 @@ export class DashboardOperationsService {
       } else if (att) {
         operationalStatus = att.status; // 'present', 'late', 'early_departure', 'incomplete'
         if (att.status === "late") lateCount++;
-        if (["present", "late", "early_departure"].includes(att.status)) {
+        if (PRESENT_STATUSES.includes(att.status)) {
           presentCount++;
         }
       }
 
       if (isClockedIn) {
         clockedInNowCount++;
+        // A staff member clocked in right now is physically present today,
+        // even if their attendance record is still unreconciled ('incomplete').
+        // Do not double count when attendance already marked them present/late/early_departure,
+        // and never count a staff on approved leave as present.
+        if (
+          operationalStatus !== "on_leave" &&
+          !PRESENT_STATUSES.includes(operationalStatus)
+        ) {
+          presentCount++;
+        }
       }
 
       return {
@@ -213,7 +226,7 @@ export class DashboardOperationsService {
       if (staff.statusToday === "on_leave" || staff.statusToday === "absent") return false;
       if (staff.currentAppointment) return false;
       if (todayPunches.length > 0 && !staff.isClockedIn) return false;
-      return ["present", "late", "early_departure"].includes(staff.statusToday);
+      return PRESENT_STATUSES.includes(staff.statusToday) || staff.isClockedIn;
     }).length;
 
     // 3. Pending Operational Tasks

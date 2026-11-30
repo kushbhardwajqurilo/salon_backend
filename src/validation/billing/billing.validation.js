@@ -31,6 +31,7 @@ const invoiceMembershipLineInputSchema = z.object({
   customerMembershipId: objectIdSchema.optional(),
   customerMembershipIds: z.array(objectIdSchema).optional(),
   membershipPurchaseId: objectIdSchema.optional(),
+  billBeneficiarySeparately: z.boolean().optional().default(false),
   quantity: z.coerce.number().int().positive().default(1),
   payerCustomerId: objectIdSchema.nullable().optional(),
   beneficiaryCustomerIds: z.array(objectIdSchema).optional().default([]),
@@ -39,6 +40,9 @@ const invoiceMembershipLineInputSchema = z.object({
 }).refine(
   (data) => Boolean(data.membershipPlanId || data.customerMembershipId || data.membershipPurchaseId),
   { message: "Either membershipPlanId or customerMembershipId / membershipPurchaseId must be provided" }
+).refine(
+  (data) => !data.billBeneficiarySeparately || Boolean(data.customerMembershipId),
+  { message: "Per-beneficiary billing requires customerMembershipId", path: ["customerMembershipId"] }
 );
 
 const invoiceSubscriptionLineInputSchema = z.object({
