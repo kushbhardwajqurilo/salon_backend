@@ -9,6 +9,7 @@ import { Product } from "../../models/inventory/product.model.js";
 import { Service } from "../../models/services/service.model.js";
 import { ServiceCategory } from "../../models/services/serviceCategory.model.js";
 import { Branch } from "../../models/branches/branch.model.js";
+import { Staff } from "../../models/staff/staff.model.js";
 import {
   resolveTimezone,
   getUTCDayRange,
@@ -519,6 +520,27 @@ class ReportsService {
         }
       });
     });
+
+    const staffIdsToResolve = Array.from(staffMap.keys()).filter(
+      (staffId) =>
+        staffId !== "unassigned" && mongoose.Types.ObjectId.isValid(staffId),
+    );
+    if (staffIdsToResolve.length > 0) {
+      const staffProfiles = await Staff.find({
+        _id: { $in: staffIdsToResolve },
+        organizationId: new mongoose.Types.ObjectId(organizationId),
+      })
+        .select("name staffCode")
+        .lean();
+
+      staffProfiles.forEach((profile) => {
+        const staff = staffMap.get(profile._id.toString());
+        if (staff) {
+          if (staff.name === "Unassigned Staff") staff.name = profile.name;
+          if (staff.staffCode === "N/A") staff.staffCode = profile.staffCode;
+        }
+      });
+    }
 
     const rankings = Array.from(staffMap.values()).map((st) => ({
       ...st,

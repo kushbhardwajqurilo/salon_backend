@@ -559,6 +559,57 @@ describe("Reports & Analytics Comprehensive Verification Suite", () => {
         secondPage.body.data.summary.totalServicesDelivered.current,
       );
     });
+
+    it("resolves staff names for legacy invoice lines that only contain a staff ID", async () => {
+      await Invoice.create({
+        organizationId: organization._id,
+        branchId: branch1._id,
+        invoiceNumber: "INV-STAFF-LEGACY-001",
+        invoiceType: "appointment",
+        customerId: testCustomer._id,
+        customerSnapshot: { name: testCustomer.name, phone: testCustomer.phone },
+        lines: [
+          {
+            lineType: "service",
+            serviceType: "custom",
+            staffId: stylistStaff1._id,
+            name: "Legacy service",
+            duration: 30,
+            quantity: 1,
+            unitPrice: 1200,
+            lineTotal: 1200,
+            discountAmount: 0,
+            customerPayable: 1200,
+          },
+        ],
+        subtotal: 1200,
+        discountTotal: 0,
+        subscriptionCoveredAmount: 0,
+        grossPayable: 1200,
+        payableAmount: 1200,
+        amountPaid: 1200,
+        amountDue: 0,
+        status: "finalized",
+        paymentStatus: "paid",
+        createdBy: ownerUser._id,
+        finalizedAt: new Date("2027-01-14T06:00:00.000Z"),
+      });
+
+      const res = await request(app)
+        .get("/api/v1/reports/staff-performance?startDate=2027-01-01&endDate=2027-01-20&compareWith=none")
+        .set("Authorization", `Bearer ${ownerToken}`);
+
+      expect(res.status).toBe(200);
+      const alice = res.body.data.rankings.find(
+        (ranking) => ranking.staffId === stylistStaff1._id.toString(),
+      );
+      expect(alice).toEqual(
+        expect.objectContaining({
+          name: stylistStaff1.name,
+          staffCode: stylistStaff1.staffCode,
+        }),
+      );
+    });
   });
 
   describe("3. Customer Retention & Phone Masking Privacy", () => {
