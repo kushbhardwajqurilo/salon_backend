@@ -105,13 +105,36 @@ describe('Attendance provider ingestion', () => {
     expect(adapter.normalizePayload(event({ externalEventId: '   ' })).externalEventId).toBe('   ');
   });
 
-  it('keeps eTimeOffice explicitly blocked pending official provider documentation', () => {
-    expect(() => new eTimeOfficeAdapter().validateRequestSource({})).toThrow(
-      /Official API documentation not yet available/,
-    );
-    expect(() => new eTimeOfficeAdapter().normalizePayload({})).toThrow(
-      /Official API documentation not yet available/,
-    );
+  it('normalizes E-TimeOffice polling events and rejects incomplete punch data', () => {
+    const adapter = new eTimeOfficeAdapter();
+    const raw = { Empcode: 'EMP-01', M_Flag: 'I', ID: 'punch-1' };
+    expect(adapter.validateRequestSource({})).toBeNull();
+    expect(adapter.normalizePayload({
+      eventId: 'etimeoffice-EMP-01-punch-1',
+      externalEmployeeCode: 'EMP-01',
+      deviceId: 'device-1',
+      punchTime: '2026-12-01T04:00:00.000Z',
+      raw,
+    })).toMatchObject({
+      provider: 'eTimeOffice',
+      externalEventId: 'etimeoffice-EMP-01-punch-1',
+      externalEmployeeCode: 'EMP-01',
+      deviceId: 'device-1',
+      punchAt: '2026-12-01T04:00:00.000Z',
+      punchType: 'in',
+      rawPayload: raw,
+    });
+    expect(() => adapter.normalizePayload({})).toThrow(/missing Empcode/);
+    expect(() => adapter.normalizePayload({
+      externalEmployeeCode: 'EMP-01',
+      punchTime: 'invalid-time',
+      raw: { M_Flag: 'I' },
+    })).toThrow(/invalid punch time/);
+    expect(() => adapter.normalizePayload({
+      externalEmployeeCode: 'EMP-01',
+      punchTime: '2026-12-01T04:00:00.000Z',
+      raw: { M_Flag: '?' },
+    })).toThrow(/unsupported punch type/);
   });
 
   it('deduplicates stable delivery and recovers the original punch without remapping', async () => {

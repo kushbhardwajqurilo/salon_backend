@@ -1,17 +1,8 @@
 // eTimeOffice Adapter Boundary — Salon Project Unisex Parlour ERP
 // 
-// NOTE: This file defines the adapter BOUNDARY only.
-// Live eTimeOffice integration requires official API documentation and account access.
-// Do NOT invent API endpoints, authentication methods, payload fields, or response identifiers.
-//
-// Provider configuration is organization-scoped; credentials encrypted at rest.
-// Provider auth is separate from user JWT/RBAC authentication.
-//
-// The adapter interface is defined in provider.interface.js.
-// The Provider Registry maps provider names to adapter classes.
-//
-// Until eTimeOffice API documentation is available, the adapter is a stub
-// that throws informative errors directing to official documentation.
+// The polling transport and checkpointing live in etimeoffice.service.js.
+// This adapter normalizes fetched provider events for shared ingestion.
+// Provider credentials are organization-scoped and separate from user auth.
 //
 // Integration stages (sequential, not simultaneous):
 //  1. Provider configuration setup (org-scoped, credentials encrypted)
@@ -21,11 +12,8 @@
 //  5. Unmapped events retained in RawProviderEvent until authorized resolution
 //  5. Checkpoint advancement after durable processing
 
-// eTimeAdapter — stub structure
 export default class eTimeAdapter {
   constructor(config) {
-    // config contains: providerName, endpointUrl (encrypted), integrationMethod
-    // NOTE: endpointUrl and credentials are NOT used until official API docs available
     this.config = config;
     this.name = 'eTimeOffice';
   }
@@ -48,7 +36,7 @@ export default class eTimeAdapter {
         raw.DeviceSerialNo ||
         "default",
     ).trim();
-    const punchTime = rawPayload?.punchTime || new Date().toISOString();
+    const punchTime = rawPayload?.punchTime;
     const providerEventId = String(
       rawPayload?.eventId ||
         `eTimeOffice-${externalEmployeeCode}-${raw.ID || punchTime}`,
@@ -57,6 +45,9 @@ export default class eTimeAdapter {
     if (!externalEmployeeCode) {
       throw new Error("eTimeOffice adapter: missing Empcode in punch payload.");
     }
+    if (!punchTime || !Number.isFinite(new Date(punchTime).getTime())) {
+      throw new Error("eTimeOffice adapter: missing or invalid punch time.");
+    }
 
     const rawFlag = String(raw.M_Flag ?? rawPayload?.punchType ?? "").trim().toLowerCase();
     let punchType = null;
@@ -64,6 +55,9 @@ export default class eTimeAdapter {
       punchType = "out";
     } else if (rawFlag === "in" || rawFlag === "i" || rawFlag === "0") {
       punchType = "in";
+    }
+    if (!punchType) {
+      throw new Error("eTimeOffice adapter: unsupported punch type.");
     }
 
     return {
@@ -79,10 +73,4 @@ export default class eTimeAdapter {
 
 }
 
-// Integration notes for developers:
-// - Until official API documentation is available, the eTimeAdapter throws errors
-// - Use the simulator adapter for testing
-// - Provider configuration should be set up in ProviderConfiguration model
-// - Staff mapping uses StaffDeviceMapping, same as all other providers
-// - Live integration requires: eTimeOffice account, API endpoints, authentication method,
-//   response field definitions, and synchronization specifications
+// Staff mapping and checkpoint persistence are handled by the shared ingestion service.
