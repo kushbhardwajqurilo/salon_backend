@@ -1336,15 +1336,25 @@ export class DashboardOverviewService {
 
         const earnedDoc = loyaltyAgg.find((l) => l._id === "EARNED");
         const redeemedDoc = loyaltyAgg.find((l) => l._id === "REDEEMED");
+        const reversedDoc = loyaltyAgg.find((l) => l._id === "EARNING_REVERSED");
 
         const pointsEarned = earnedDoc ? Math.abs(earnedDoc.totalPoints) : 0;
         const pointsRedeemed = redeemedDoc
           ? Math.abs(redeemedDoc.totalPoints)
           : 0;
+        const pointsReversed = reversedDoc
+          ? Math.abs(reversedDoc.totalPoints)
+          : 0;
+        const netPointsEarned = Math.max(0, pointsEarned - pointsReversed);
+
         result.loyalty = {
           status:
-            pointsEarned === 0 && pointsRedeemed === 0 ? "EMPTY" : "AVAILABLE",
+            pointsEarned === 0 && pointsRedeemed === 0 && pointsReversed === 0
+              ? "EMPTY"
+              : "AVAILABLE",
           pointsEarned,
+          pointsReversed,
+          netPointsEarned,
           pointsRedeemed,
         };
       } catch (err) {
