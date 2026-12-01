@@ -8,6 +8,7 @@ import { Customer } from "../../models/customers/customer.model.js";
 import { Branch } from "../../models/branches/branch.model.js";
 import { Organization } from "../../models/organizations/organization.model.js";
 import { createInvoiceSchema } from "../../validation/billing/billing.validation.js";
+import { billingService } from "../../services/billing/billing.service.js";
 
 describe("Phase 1: Membership Foundation & Unified Invoice Schema Groundwork", () => {
   jest.setTimeout(45000);
@@ -136,6 +137,47 @@ describe("Phase 1: Membership Foundation & Unified Invoice Schema Groundwork", (
           },
         })
       ).rejects.toThrow();
+    });
+
+    it("lists active catalog plans in billing for the selected branch", async () => {
+      await MembershipPlan.create([
+        {
+          organizationId: orgId,
+          name: "Branch Billing Plan",
+          code: "BRANCH-BILLING",
+          tier: "Gold",
+          price: 4999,
+          validityMonths: 12,
+          permittedBranchIds: [branchId],
+          isActive: true,
+        },
+        {
+          organizationId: orgId,
+          name: "Inactive Billing Plan",
+          code: "INACTIVE-BILLING",
+          price: 999,
+          validityMonths: 3,
+          permittedBranchIds: [branchId],
+          isActive: false,
+        },
+        {
+          organizationId: orgId,
+          name: "Custom Billing Plan",
+          code: "CUSTOM-BILLING",
+          price: 1999,
+          validityMonths: 6,
+          permittedBranchIds: [branchId],
+          isCustom: true,
+        },
+      ]);
+
+      const plans = await billingService.listMembershipPlans(orgId, {
+        branchId: branchId.toString(),
+      });
+
+      expect(plans.map((plan) => plan.code)).toContain("BRANCH-BILLING");
+      expect(plans.map((plan) => plan.code)).not.toContain("INACTIVE-BILLING");
+      expect(plans.map((plan) => plan.code)).not.toContain("CUSTOM-BILLING");
     });
   });
 

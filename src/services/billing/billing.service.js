@@ -7468,8 +7468,9 @@ export class BillingService {
   async listMembershipPlans(organizationId, query = {}) {
     const filter = {
       organizationId,
-      status: "active",
+      isActive: true,
       isDeleted: false,
+      isCustom: { $ne: true },
     };
     if (query.branchId && query.branchId !== "all") {
       filter.$or = [
