@@ -767,13 +767,30 @@ class RefundService {
               : totalRefundedPaise > 0
                 ? "partially_refunded"
                 : "paid";
+        const netPaidAmount = remainingRefundablePaise / 100;
+        const invoice = await Invoice.findOne({
+          _id: refundCase.invoiceId,
+          organizationId,
+          isDeleted: false,
+        })
+          .select("payableAmount")
+          .session(session);
+        const amountDue = invoice
+          ? Math.max(0, Number(invoice.payableAmount || 0) - netPaidAmount)
+          : 0;
         await Invoice.updateOne(
           { _id: refundCase.invoiceId, organizationId, isDeleted: false },
-          { $set: { paymentStatus: nextPaymentStatus } },
+          {
+            $set: {
+              amountPaid: netPaidAmount,
+              amountDue,
+              paymentStatus: nextPaymentStatus,
+            },
+          },
           { session },
         );
 
-        // Persist settlement so domain-reversal orchestration can read the settled case.
+        // Persist settlement fields before orchestration reads the case again.
         refundCase.status =
           refundCase.refundMode === "financial_only" ? "completed" : "processing";
         await refundCase.save({ session });
@@ -794,8 +811,12 @@ class RefundService {
               userId,
               session,
             });
-            refundCase.status = "completed";
-            await refundCase.save({ session });
+            // Avoid saving the stale document again after orchestration updates it.
+            await RefundCase.updateOne(
+              { _id: refundCase._id, organizationId },
+              { $set: { status: "completed" } },
+              { session, new: true },
+            );
           }
         }
 

@@ -179,12 +179,101 @@ export class InvoiceRepository extends BaseRepository {
           summary: [
             { $match: { status: { $ne: "cancelled" } } },
             {
+              $lookup: {
+                from: "payments",
+                let: { invoiceId: "$_id" },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ["$invoiceId", "$$invoiceId"] },
+                      isDeleted: false,
+                      status: "completed",
+                    },
+                  },
+                  { $project: { amount: 1, type: 1 } },
+                ],
+                as: "__completedPayments",
+              },
+            },
+            {
               $group: {
                 _id: null,
                 totalInvoices: { $sum: 1 },
                 totalBilled: { $sum: "$payableAmount" },
-                totalPaid: { $sum: "$amountPaid" },
-                totalOutstanding: { $sum: "$amountDue" },
+                totalPaid: {
+                  $sum: {
+                    $let: {
+                      vars: {
+                        netPaid: {
+                          $reduce: {
+                            input: "$__completedPayments",
+                            initialValue: 0,
+                            in: {
+                              $add: [
+                                "$$value",
+                                {
+                                  $cond: [
+                                    { $eq: ["$$this.type", "payment"] },
+                                    { $ifNull: ["$$this.amount", 0] },
+                                    {
+                                      $multiply: [
+                                        -1,
+                                        { $abs: { $ifNull: ["$$this.amount", 0] } },
+                                      ],
+                                    },
+                                  ],
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                      in: { $max: [0, "$$netPaid"] },
+                    },
+                  },
+                },
+                totalOutstanding: {
+                  $sum: {
+                    $let: {
+                      vars: {
+                        netPaid: {
+                          $reduce: {
+                            input: "$__completedPayments",
+                            initialValue: 0,
+                            in: {
+                              $add: [
+                                "$$value",
+                                {
+                                  $cond: [
+                                    { $eq: ["$$this.type", "payment"] },
+                                    { $ifNull: ["$$this.amount", 0] },
+                                    {
+                                      $multiply: [
+                                        -1,
+                                        { $abs: { $ifNull: ["$$this.amount", 0] } },
+                                      ],
+                                    },
+                                  ],
+                                },
+                              ],
+                            },
+                          },
+                        },
+                      },
+                      in: {
+                        $max: [
+                          0,
+                          {
+                            $subtract: [
+                              { $ifNull: ["$payableAmount", 0] },
+                              { $max: [0, "$$netPaid"] },
+                            ],
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
               },
             },
           ],

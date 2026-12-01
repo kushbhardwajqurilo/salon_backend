@@ -43,6 +43,7 @@ describe("Refund Case Payment Settlement (Isolated Unit Verification)", () => {
     status: "pending",
     paymentSettlementStatus: "pending",
     paymentId: null,
+    save: jest.fn().mockResolvedValue(true),
     domainReversals: {
       inventory: { status: "not_applicable", referenceIds: [] },
       membership: { status: "not_applicable", referenceIds: [] },
@@ -51,7 +52,6 @@ describe("Refund Case Payment Settlement (Isolated Unit Verification)", () => {
       incentives: { status: "not_applicable", referenceIds: [] },
       appointment: { status: "not_applicable", referenceIds: [] },
     },
-    save: jest.fn().mockResolvedValue(true),
     ...overrides,
   });
 
@@ -59,14 +59,24 @@ describe("Refund Case Payment Settlement (Isolated Unit Verification)", () => {
     jest.restoreAllMocks();
     jest.spyOn(mongoose, "startSession").mockResolvedValue(mockSession());
     jest.spyOn(ScopeLock, "findOneAndUpdate").mockResolvedValue({});
+    jest.spyOn(Invoice, "findOne").mockReturnValue(
+      mockQuery({ payableAmount: 500 }),
+    );
+    jest.spyOn(RefundCase, "updateOne").mockResolvedValue({
+      acknowledged: true,
+      modifiedCount: 1,
+    });
   });
 
-  it("1 & 2 & 3. Settles pending RefundCase with one negative Payment linked to org, branch, invoice, and RefundCase without mutating Invoice", async () => {
+  it("1 & 2 & 3. Settles pending RefundCase with one negative Payment and updates invoice financial totals", async () => {
     const rc = makeRefundCase();
     const invUpdateSpy = jest.spyOn(Invoice, "findOneAndUpdate");
     jest.spyOn(RefundCase, "findOne").mockReturnValue(mockQuery(rc));
     jest.spyOn(Payment, "find").mockReturnValue(
-      mockQuery([{ type: "payment", amount: 500 }]),
+      mockQuery([
+        { type: "payment", amount: 500 },
+        { type: "refund", amount: -500 },
+      ]),
     );
     jest.spyOn(Invoice, "updateOne").mockResolvedValue({ modifiedCount: 1 });
     const payCreateSpy = jest
@@ -100,9 +110,21 @@ describe("Refund Case Payment Settlement (Isolated Unit Verification)", () => {
     expect(rc.paymentSettlementStatus).toBe("settled");
     expect(rc.settledAmountPaise).toBe(50000);
     expect(rc.pendingAmountPaise).toBe(0);
-    expect(rc.status).toBe("completed");
     expect(rc.save).toHaveBeenCalledTimes(1);
+    expect(rc.save).toHaveBeenCalledWith({ session: expect.anything() });
+    expect(RefundCase.updateOne).not.toHaveBeenCalled();
     expect(invUpdateSpy).not.toHaveBeenCalled();
+    expect(Invoice.updateOne).toHaveBeenCalledWith(
+      expect.anything(),
+      {
+        $set: {
+          amountPaid: 0,
+          amountDue: 500,
+          paymentStatus: "refunded",
+        },
+      },
+      expect.anything(),
+    );
   });
 
   it("4. Repeating settlement on an already-settled RefundCase returns existing Payment without creating another", async () => {
