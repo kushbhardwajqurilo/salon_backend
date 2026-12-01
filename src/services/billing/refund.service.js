@@ -377,6 +377,11 @@ class RefundService {
         }
       }
 
+      this._validateServiceRefundAllocations(
+        context.refundableItems,
+        allocations,
+      );
+
       if (totalRefundAmountPaise <= 0) {
         throw new AppError(
           "Calculated refund amount must be greater than zero",
@@ -775,9 +780,12 @@ class RefundService {
         })
           .select("payableAmount")
           .session(session);
-        const amountDue = invoice
-          ? Math.max(0, Number(invoice.payableAmount || 0) - netPaidAmount)
-          : 0;
+        const amountDue =
+          nextPaymentStatus === "refunded"
+            ? 0
+            : invoice
+              ? Math.max(0, Number(invoice.payableAmount || 0) - netPaidAmount)
+              : 0;
         await Invoice.updateOne(
           { _id: refundCase.invoiceId, organizationId, isDeleted: false },
           {
@@ -923,7 +931,7 @@ class RefundService {
     }
 
     const allocations = freshRefundCase.allocations || [];
-    const purchaseAllocations = [];
+    const commissionAllocations = [];
     const productAllocations = [];
     const unsupportedLineIds = [];
 
@@ -932,10 +940,11 @@ class RefundService {
       if (amountPaise <= 0) continue;
 
       if (
+        alloc.lineType === "service" ||
         alloc.lineType === "membership" ||
         alloc.lineType === "subscription"
       ) {
-        purchaseAllocations.push({
+        commissionAllocations.push({
           lineItemId: alloc.lineId,
           refundAmountInPaise: amountPaise,
         });
@@ -952,12 +961,12 @@ class RefundService {
 
     const clawbacks = [];
 
-    if (purchaseAllocations.length > 0) {
+    if (commissionAllocations.length > 0) {
       const { clawbacks: purchaseClawbacks } =
         await settlementFulfillmentEventService.handlePurchaseRefundProcessed({
           invoice,
           refundPayment,
-          refundAllocations: purchaseAllocations,
+          refundAllocations: commissionAllocations,
           reason:
             freshRefundCase.reason ||
             `Incentive reversal for refund case ${freshRefundCase.refundNumber || freshRefundCase._id}`,
@@ -984,7 +993,7 @@ class RefundService {
       unsupportedLineIds.length === 0
         ? "completed"
         : clawbacks.length > 0 ||
-            purchaseAllocations.length > 0 ||
+            commissionAllocations.length > 0 ||
             productAllocations.length > 0
           ? "partially_completed"
           : "pending";
@@ -1051,6 +1060,10 @@ class RefundService {
           status: "skipped",
           referenceIds: [],
         };
+      }
+      for (const allocation of freshRefundCase.allocations || []) {
+        allocation.domainReversalStatus = "not_applicable";
+        allocation.domainReferenceId = null;
       }
       if (freshRefundCase.paymentSettlementStatus === "settled") {
         freshRefundCase.status = "completed";
@@ -1187,6 +1200,9 @@ class RefundService {
       organizationId,
       isDeleted: false,
     }).session(session);
+    if (!updatedRefundCase) {
+      throw new AppError("RefundCase not found", 404);
+    }
 
     const finalStatuses = [
       "inventory",
@@ -1205,16 +1221,132 @@ class RefundService {
     const allDone = finalStatuses.every((s) => isTerminal(s));
     const finalStatus = allDone ? "completed" : "processing";
 
+    const allocationDomain = {
+      product: "inventory",
+      membership: "membership",
+      subscription: "subscription",
+      service: "appointment",
+    };
+    const allocationStatusByReversalStatus = {
+      completed: "completed",
+      failed: "failed",
+      not_applicable: "not_applicable",
+      skipped: "not_applicable",
+    };
+    const allocationCounts = new Map();
+    for (const allocation of updatedRefundCase.allocations || []) {
+      const domain = allocationDomain[allocation.lineType];
+      if (domain) {
+        allocationCounts.set(domain, (allocationCounts.get(domain) || 0) + 1);
+      }
+    }
+    for (const allocation of updatedRefundCase.allocations || []) {
+      const domain = allocationDomain[allocation.lineType];
+      const domainResult = domain && domainResults[domain];
+      const reversal = domain && updatedRefundCase.domainReversals?.[domain];
+      const reversalStatus = domainResult?.status || reversal?.status;
+      if (!reversalStatus) continue;
+
+      allocation.domainReversalStatus =
+        allocationStatusByReversalStatus[reversalStatus] || "pending";
+      const referenceIds =
+        domainResult?.referenceIds || reversal?.referenceIds || [];
+      allocation.domainReferenceId =
+        allocationCounts.get(domain) === 1 && referenceIds.length === 1
+          ? referenceIds[0]
+          : null;
+    }
+
     await RefundCase.updateOne(
       { _id: freshRefundCase._id, organizationId },
-      { $set: { status: finalStatus } },
+      {
+        $set: {
+          status: finalStatus,
+          allocations: updatedRefundCase.allocations,
+        },
+      },
       { session },
     );
+
+    if (finalStatus === "completed") {
+      await this._syncRefundedLineQuantities({
+        invoiceId: invoice._id,
+        organizationId,
+        session,
+      });
+    }
 
     return {
       status: finalStatus,
       domainResults,
     };
+  }
+
+  async _syncRefundedLineQuantities({ invoiceId, organizationId, session }) {
+    const completedRefundCases = await RefundCase.find({
+      invoiceId,
+      organizationId,
+      refundMode: "item_linked",
+      status: "completed",
+      isDeleted: false,
+    })
+      .select("allocations")
+      .session(session)
+      .lean();
+
+    const refundedQuantityByLineId = new Map();
+    for (const completedRefundCase of completedRefundCases) {
+      for (const allocation of completedRefundCase.allocations || []) {
+        if (allocation.lineType === "product") continue;
+        const quantity = Number(allocation.quantity || 0);
+        if (!Number.isFinite(quantity) || quantity <= 0) {
+          throw new AppError("Completed refund contains an invalid line quantity", 409);
+        }
+
+        const lineId = String(allocation.lineId);
+        refundedQuantityByLineId.set(
+          lineId,
+          (refundedQuantityByLineId.get(lineId) || 0) + quantity,
+        );
+      }
+    }
+
+    if (refundedQuantityByLineId.size === 0) return;
+
+    const invoice = await Invoice.findOne({
+      _id: invoiceId,
+      organizationId,
+      isDeleted: false,
+    }).session(session);
+
+    if (!invoice) {
+      throw new AppError("Invoice not found while synchronizing refunded lines", 404);
+    }
+
+    let changed = false;
+    for (const line of invoice.lines || []) {
+      const refundedQuantity = refundedQuantityByLineId.get(
+        line._id.toString(),
+      );
+      if (refundedQuantity === undefined) continue;
+
+      const quantity = Number(line.quantity || 0);
+      if (refundedQuantity > quantity) {
+        throw new AppError(
+          `Refunded quantity exceeds purchased quantity for '${line.name}'`,
+          409,
+        );
+      }
+
+      if (refundedQuantity > Number(line.returnedQuantity || 0)) {
+        line.returnedQuantity = refundedQuantity;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await invoice.save({ session });
+    }
   }
 
   /**
@@ -1366,7 +1498,7 @@ class RefundService {
 
   /**
    * Reverse eligible unperformed service/appointment entitlement for a settled item-linked RefundCase.
-   * Blocks completed-service item-linked refunds under current policy.
+   * Blocks service refunds once the appointment is in progress or completed.
    */
   async reverseAppointmentForRefundCase({
     invoice,
@@ -1452,12 +1584,24 @@ class RefundService {
       throw new AppError("Appointment not found", 404);
     }
 
-    if (appointment.status === "completed") {
+    if (["completed", "in_progress"].includes(appointment.status)) {
       throw new AppError(
-        "Completed service item-linked refunds are blocked under current policy",
+        "Performed service item-linked refunds are blocked under current policy",
         409,
       );
     }
+
+    this._validateServiceRefundAllocations(
+      (invoice.lines || []).map((line) => ({
+        lineId: String(line._id),
+        lineType: line.lineType,
+        remainingQuantity: Math.max(
+          0,
+          Number(line.quantity || 0) - Number(line.returnedQuantity || 0),
+        ),
+      })),
+      freshRefundCase.allocations,
+    );
 
     if (appointment.status !== "cancelled") {
       appointment.status = "cancelled";
@@ -1598,124 +1742,6 @@ class RefundService {
   }
 
   /**
-   * Reverse eligible unperformed service/appointment entitlement for a settled item-linked RefundCase.
-   * Blocks completed-service item-linked refunds under current policy.
-   */
-  async reverseAppointmentForRefundCase({
-    invoice,
-    refundCase,
-    userId,
-    session,
-  }) {
-    if (!session) {
-      throw new AppError(
-        "MongoDB session is required for appointment refund reversal",
-        400,
-      );
-    }
-
-    const organizationId = invoice.organizationId;
-    const freshRefundCase = await RefundCase.findOne({
-      _id: refundCase._id,
-      organizationId,
-      isDeleted: false,
-    }).session(session);
-
-    if (!freshRefundCase) {
-      throw new AppError("RefundCase not found", 404);
-    }
-
-    const existingStatus = freshRefundCase.domainReversals?.appointment?.status;
-    if (
-      existingStatus === "completed" ||
-      existingStatus === "skipped"
-    ) {
-      return {
-        status: existingStatus,
-        alreadyReversed: true,
-        referenceIds:
-          freshRefundCase.domainReversals.appointment.referenceIds || [],
-      };
-    }
-
-    if (
-      freshRefundCase.refundMode === "financial_only" ||
-      freshRefundCase.refundKind === "financial_only"
-    ) {
-      freshRefundCase.domainReversals = freshRefundCase.domainReversals || {};
-      freshRefundCase.domainReversals.appointment = {
-        status: "skipped",
-        referenceIds: [],
-      };
-      await freshRefundCase.save({ session });
-      return { status: "skipped", referenceIds: [] };
-    }
-
-    const serviceAllocations = (freshRefundCase.allocations || []).filter(
-      (a) =>
-        (a.lineType === "service" || a.lineType === "custom_service") &&
-        Number(a.allocatedAmountPaise || 0) > 0,
-    );
-
-    if (serviceAllocations.length === 0) {
-      freshRefundCase.domainReversals = freshRefundCase.domainReversals || {};
-      freshRefundCase.domainReversals.appointment = {
-        status: "not_applicable",
-        referenceIds: [],
-      };
-      await freshRefundCase.save({ session });
-      return { status: "not_applicable", referenceIds: [] };
-    }
-
-    if (!invoice.appointmentId) {
-      throw new AppError(
-        "Service line refund is not linked to an appointment",
-        409,
-      );
-    }
-
-    const appointment = await Appointment.findOne({
-      _id: invoice.appointmentId,
-      organizationId,
-      ...(invoice.branchId ? { branchId: invoice.branchId } : {}),
-      isDeleted: false,
-    }).session(session);
-
-    if (!appointment) {
-      throw new AppError("Appointment not found", 404);
-    }
-
-    if (appointment.status === "completed") {
-      throw new AppError(
-        "Completed service item-linked refunds are blocked under current policy",
-        409,
-      );
-    }
-
-    if (appointment.status !== "cancelled") {
-      appointment.status = "cancelled";
-      appointment.cancelledAt = new Date();
-      appointment.cancelledBy = userId;
-      appointment.cancellationReason =
-        freshRefundCase.reason ||
-        `Refunded via ${freshRefundCase.refundNumber || freshRefundCase._id}`;
-      await appointment.save({ session });
-    }
-
-    freshRefundCase.domainReversals = freshRefundCase.domainReversals || {};
-    freshRefundCase.domainReversals.appointment = {
-      status: "completed",
-      referenceIds: [appointment._id],
-    };
-    await freshRefundCase.save({ session });
-
-    return {
-      status: "completed",
-      referenceIds: [appointment._id],
-    };
-  }
-
-  /**
    * Retry domain reversals for an already-settled RefundCase inside a fresh transaction.
    * Never creates or settles another Payment.
    */
@@ -1814,6 +1840,22 @@ class RefundService {
         isEligible: false,
         reasonCode: "CANCELLED_INVOICE",
         message: "Cancelled invoices cannot be refunded.",
+      };
+    }
+    const hasInvoiceLines =
+      Array.isArray(invoice.lines) && invoice.lines.length > 0;
+    const allInvoiceLinesReturned =
+      hasInvoiceLines &&
+      invoice.lines.every(
+        (line) =>
+          Number(line.quantity) > 0 &&
+          Number(line.returnedQuantity || 0) >= Number(line.quantity),
+      );
+    if (allInvoiceLinesReturned) {
+      return {
+        isEligible: false,
+        reasonCode: "ALL_ITEMS_RETURNED",
+        message: "All invoice items have already been returned.",
       };
     }
     if (invoice.paymentStatus === "unpaid") {
@@ -1916,6 +1958,19 @@ class RefundService {
     session = null,
   }) {
     const baseItems = this._buildRefundableItems(invoice, refundableBalancePaise);
+    const hasServiceLines = baseItems.some((item) => item.lineType === "service");
+    const serviceAppointment =
+      hasServiceLines && invoice.appointmentId
+        ? await Appointment.findOne({
+            _id: invoice.appointmentId,
+            organizationId,
+            ...(invoice.branchId ? { branchId: invoice.branchId } : {}),
+            isDeleted: false,
+          })
+            .select("status")
+            .session(session)
+            .lean()
+        : null;
     const netLinePaidByLineId = new Map(
       baseItems.map((item) => [item.lineId, item.lineNetRemainingPaise]),
     );
@@ -1987,6 +2042,22 @@ class RefundService {
         }
       }
 
+      if (rawLine?.lineType === "service" && isEligible) {
+        if (!invoice.appointmentId) {
+          isEligible = false;
+          ineligibilityReason = "SERVICE_NOT_LINKED_TO_APPOINTMENT";
+        } else if (!serviceAppointment) {
+          isEligible = false;
+          ineligibilityReason = "APPOINTMENT_NOT_FOUND";
+        } else if (
+          ["completed", "in_progress"].includes(serviceAppointment.status)
+        ) {
+          isEligible = false;
+          ineligibilityReason = "SERVICE_ALREADY_PERFORMED";
+        }
+        if (!isEligible) maxRefundablePaise = 0;
+      }
+
       return {
         ...item,
         priorRefundedPaise,
@@ -2008,6 +2079,36 @@ class RefundService {
       reconciliationRequired,
       reconciliationReasons,
     };
+  }
+
+  _validateServiceRefundAllocations(refundableItems, allocations) {
+    const serviceAllocations = allocations.filter(
+      (allocation) => allocation.lineType === "service",
+    );
+    if (serviceAllocations.length === 0) return;
+
+    const allocationByLineId = new Map(
+      serviceAllocations.map((allocation) => [
+        String(allocation.lineId),
+        allocation,
+      ]),
+    );
+    const remainingServiceItems = refundableItems.filter(
+      (item) => item.lineType === "service" && item.remainingQuantity > 0,
+    );
+
+    for (const item of remainingServiceItems) {
+      const allocation = allocationByLineId.get(item.lineId);
+      if (
+        !allocation ||
+        Number(allocation.quantity) !== Number(item.remainingQuantity)
+      ) {
+        throw new AppError(
+          "All remaining service lines must be refunded together because the linked appointment is cancelled",
+          400,
+        );
+      }
+    }
   }
 
   _buildRefundableItems(invoice, refundableBalancePaise) {
@@ -2050,10 +2151,7 @@ class RefundService {
       let isEligible = remainingQuantity > 0 && maxRefundablePaise > 0;
       let ineligibilityReason = null;
 
-      if (line.lineType === "service") {
-        isEligible = false;
-        ineligibilityReason = "COMPLETED_SERVICE_POLICY_PENDING";
-      } else if (remainingQuantity <= 0) {
+      if (remainingQuantity <= 0) {
         isEligible = false;
         ineligibilityReason = "ALREADY_RETURNED";
       } else if (maxRefundablePaise <= 0) {

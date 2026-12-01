@@ -82,6 +82,12 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
         description: "Issue refunds",
       },
       {
+        name: "payments.receive",
+        module: "Payments",
+        action: "Receive Payment",
+        description: "Receive payments",
+      },
+      {
         name: "billing.view",
         module: "Billing & POS",
         action: "View",
@@ -291,9 +297,64 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
       type: "refund",
     });
     expect(refundPayments).toHaveLength(1);
+
+    const latePaymentRes = await request(app)
+      .post(`/api/v1/billing/invoices/${invoice._id}/payments`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("x-branch-id", branchId.toString())
+      .send({ amount: 500, method: "cash" });
+    expect(latePaymentRes.status).toBe(409);
+    expect(latePaymentRes.body.message).toMatch(/fully refunded invoice/i);
+
+    const refundContextRes = await request(app)
+      .get(`/api/v1/billing/invoices/${invoice._id}/refund-context`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("x-branch-id", branchId.toString());
+    expect(refundContextRes.status).toBe(200);
+    expect(refundContextRes.body.data.eligibility).toMatchObject({
+      isEligible: false,
+      reasonCode: "ALL_ITEMS_RETURNED",
+    });
+
+    const completedPayments = await Payment.find({
+      invoiceId: invoice._id,
+      type: "payment",
+      status: "completed",
+    });
+    expect(completedPayments).toHaveLength(1);
+
+    const latePayment = await Payment.create({
+      organizationId: orgId,
+      branchId,
+      invoiceId: invoice._id,
+      customerId: customer._id,
+      paymentNumber: `PAY-LATE-${Date.now()}`,
+      amount: 500,
+      method: "cash",
+      type: "payment",
+      status: "completed",
+      recordedBy: ownerUser._id,
+      paymentDate: new Date(),
+    });
+    const corruptedInvoice = await Invoice.findById(invoice._id);
+    corruptedInvoice.amountPaid = 500;
+    corruptedInvoice.amountDue = 0;
+    corruptedInvoice.paymentStatus = "paid";
+    await corruptedInvoice.save();
+
+    const voidRes = await request(app)
+      .post(`/api/v1/billing/payments/${latePayment._id}/void`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("x-branch-id", branchId.toString())
+      .send({ reason: "Payment recorded after full refund" });
+    expect(voidRes.status).toBe(200);
+    expect(voidRes.body.data.payment.status).toBe("voided");
+    expect(voidRes.body.data.invoice.paymentStatus).toBe("refunded");
+    expect(voidRes.body.data.invoice.amountPaid).toBe(0);
+    expect(voidRes.body.data.invoice.amountDue).toBe(0);
   });
 
-  it("2. cancels unused membership and unperformed appointment, and blocks completed service", async () => {
+  it("2. blocks completed service refunds", async () => {
     const plan = await MembershipPlan.create({
       organizationId: orgId,
       name: "Gold Plan",
@@ -362,7 +423,6 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
       recordedBy: ownerUser._id,
       paymentDate: new Date(),
     });
-
     const createRes = await request(app)
       .post(`/api/v1/billing/invoices/${invoice._id}/refunds`)
       .set("Authorization", `Bearer ${ownerToken}`)
@@ -375,6 +435,138 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
         reason: "Completed service test",
       });
     expect(createRes.status).toBe(400);
+  });
+
+  it("allows an unperformed appointment service refund and records its returned quantity", async () => {
+    const now = new Date(Date.now() + 86400000);
+    const serviceId = new mongoose.Types.ObjectId();
+    const appointment = await Appointment.create({
+      organizationId: orgId,
+      branchId,
+      customerId: customer._id,
+      appointmentCode: `APT-SRV-${Date.now()}`,
+      startAt: now,
+      endAt: new Date(now.getTime() + 1800000),
+      appointmentDate: now,
+      startTime: "10:00",
+      endTime: "10:30",
+      totalDuration: 30,
+      bookingType: "advance",
+      pricing: { subtotal: 500, total: 500 },
+      scheduledAt: now,
+      status: "scheduled",
+      services: [
+        {
+          serviceId,
+          name: "Haircut",
+          duration: 30,
+          price: 500,
+        },
+      ],
+    });
+    const invoice = await Invoice.create({
+      organizationId: orgId,
+      branchId,
+      customerId: customer._id,
+      appointmentId: appointment._id,
+      customerSnapshot: { name: customer.name, phone: customer.phone },
+      createdBy: ownerUser._id,
+      invoiceNumber: `INV-SRV-${Date.now()}`,
+      invoiceType: "appointment",
+      status: "finalized",
+      paymentStatus: "paid",
+      subtotal: 500,
+      grossPayable: 500,
+      payableAmount: 500,
+      amountPaid: 500,
+      amountDue: 0,
+      lines: [
+        {
+          lineType: "service",
+          serviceId,
+          appointmentServiceId: appointment.services[0]._id,
+          name: "Haircut",
+          quantity: 1,
+          unitPrice: 500,
+          lineTotal: 500,
+          customerPayable: 500,
+        },
+      ],
+    });
+    await Payment.create({
+      organizationId: orgId,
+      branchId,
+      invoiceId: invoice._id,
+      customerId: customer._id,
+      paymentNumber: `PAY-SRV-${Date.now()}`,
+      amount: 500,
+      method: "cash",
+      type: "payment",
+      status: "completed",
+      recordedBy: ownerUser._id,
+      paymentDate: new Date(),
+    });
+    const serviceLineId = invoice.lines[0]._id;
+    await IncentiveLedger.create({
+      organizationId: orgId,
+      branchId,
+      staffId: ownerUser._id,
+      invoiceId: invoice._id,
+      lineItemId: serviceLineId,
+      settlementEventId: new mongoose.Types.ObjectId(),
+      schemeId: new mongoose.Types.ObjectId(),
+      entryType: "ACCRUAL",
+      sourceType: "service_commission",
+      status: "paid",
+      amountInPaise: 10000,
+      sourceRevenueInPaise: 50000,
+      attributedRevenueInPaise: 50000,
+      idempotencyKey: `INC_SERVICE_${invoice._id}_${serviceLineId}`,
+    });
+
+    const createRes = await request(app)
+      .post(`/api/v1/billing/invoices/${invoice._id}/refunds`)
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("x-branch-id", branchId.toString())
+      .set("Idempotency-Key", `srv-create-${Date.now()}`)
+      .send({
+        refundMode: "item_linked",
+        items: [{ lineId: invoice.lines[0]._id.toString(), quantity: 1 }],
+        refundMethod: "cash",
+        reason: "Appointment cancelled before service",
+      });
+    expect(createRes.status).toBe(201);
+    const refundCaseId = createRes.body.data.refundCase._id;
+
+    const settleRes = await request(app)
+      .post(
+        `/api/v1/billing/invoices/${invoice._id}/refunds/${refundCaseId}/settle`,
+      )
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("x-branch-id", branchId.toString())
+      .set("Idempotency-Key", `srv-settle-${Date.now()}`)
+      .send({ refundMethod: "cash" });
+    expect(settleRes.status).toBe(200);
+
+    await request(app)
+      .post(
+        `/api/v1/billing/invoices/${invoice._id}/refunds/${refundCaseId}/retry-reversals`,
+      )
+      .set("Authorization", `Bearer ${ownerToken}`)
+      .set("x-branch-id", branchId.toString())
+      .send({});
+
+    const updatedAppointment = await Appointment.findById(appointment._id);
+    const updatedInvoice = await Invoice.findById(invoice._id);
+    expect(updatedAppointment.status).toBe("cancelled");
+    expect(updatedInvoice.lines[0].returnedQuantity).toBe(1);
+    const clawbacks = await IncentiveLedger.find({
+      organizationId: orgId,
+      invoiceId: invoice._id,
+      entryType: "CLAWBACK",
+    });
+    expect(clawbacks).toHaveLength(1);
+    expect(clawbacks[0].amountInPaise).toBe(10000);
   });
 
   it("3. cancels unused membership, rolls back on failure, and retries without duplicate Payment", async () => {
@@ -458,12 +650,16 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
     expect(createRes.status).toBe(201);
     const rcId = createRes.body.data.refundCase._id;
 
-    await request(app)
+    const settleRes = await request(app)
       .post(`/api/v1/billing/invoices/${invoice._id}/refunds/${rcId}/settle`)
       .set("Authorization", `Bearer ${ownerToken}`)
       .set("x-branch-id", branchId.toString())
       .set("Idempotency-Key", `mem-settle-${Date.now()}`)
       .send({ refundMethod: "cash" });
+    expect(settleRes.status).toBe(200);
+    const settledInvoice = await Invoice.findById(invoice._id);
+    expect(settledInvoice.paymentStatus).toBe("refunded");
+    expect(settledInvoice.amountDue).toBe(0);
 
     const okRes = await request(app)
       .post(

@@ -119,7 +119,7 @@ describe("Refund Case Payment Settlement (Isolated Unit Verification)", () => {
       {
         $set: {
           amountPaid: 0,
-          amountDue: 500,
+          amountDue: 0,
           paymentStatus: "refunded",
         },
       },

@@ -8,10 +8,12 @@ const userId = new mongoose.Types.ObjectId();
 const invoiceId = new mongoose.Types.ObjectId();
 
 const mockRefundCaseFindOne = jest.fn();
+const mockRefundCaseFind = jest.fn();
 const mockRefundCaseUpdateOne = jest.fn();
 const mockCustomerMembershipFindOne = jest.fn();
 const mockAppointmentFindOne = jest.fn();
 const mockInvoiceExists = jest.fn();
+const mockInvoiceFindOne = jest.fn();
 const mockInventoryReverse = jest.fn();
 const mockLoyaltyReverse = jest.fn();
 const mockCancelSubscription = jest.fn();
@@ -20,6 +22,7 @@ const mockHandleProductReturnProcessed = jest.fn();
 
 jest.unstable_mockModule("../../models/billing/refundCase.model.js", () => ({
   RefundCase: {
+    find: mockRefundCaseFind,
     findOne: mockRefundCaseFindOne,
     updateOne: mockRefundCaseUpdateOne,
   },
@@ -37,6 +40,7 @@ jest.unstable_mockModule(
 jest.unstable_mockModule("../../models/billing/invoice.model.js", () => ({
   Invoice: {
     exists: mockInvoiceExists,
+    findOne: mockInvoiceFindOne,
   },
 }));
 
@@ -116,6 +120,13 @@ function makeRefundCase(overrides = {}) {
 describe("refundService.orchestrateDomainReversals (unit)", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockRefundCaseFind.mockReturnValue({
+      select: () => ({
+        session: () => ({
+          lean: () => Promise.resolve([]),
+        }),
+      }),
+    });
     mockRefundCaseUpdateOne.mockResolvedValue({
       acknowledged: true,
       modifiedCount: 1,
@@ -144,6 +155,14 @@ describe("refundService.orchestrateDomainReversals (unit)", () => {
     const rc = makeRefundCase({
       refundMode: "financial_only",
       refundKind: "financial_only",
+      allocations: [
+        {
+          lineId: new mongoose.Types.ObjectId(),
+          lineType: "membership",
+          allocatedAmountPaise: 50000,
+          domainReversalStatus: "pending",
+        },
+      ],
     });
     mockRefundCaseFindOne.mockReturnValue({
       session: () => Promise.resolve(rc),
@@ -162,6 +181,8 @@ describe("refundService.orchestrateDomainReversals (unit)", () => {
     expect(mockInventoryReverse).not.toHaveBeenCalled();
     expect(mockLoyaltyReverse).not.toHaveBeenCalled();
     expect(mockHandlePurchaseRefundProcessed).not.toHaveBeenCalled();
+    expect(rc.allocations[0].domainReversalStatus).toBe("not_applicable");
+    expect(rc.allocations[0].domainReferenceId).toBeNull();
   });
 
   test("3. successful inventory, membership, loyalty, and incentive orchestration sets status to completed", async () => {
@@ -225,6 +246,9 @@ describe("refundService.orchestrateDomainReversals (unit)", () => {
     expect(mockInventoryReverse).toHaveBeenCalledTimes(1);
     expect(mockLoyaltyReverse).toHaveBeenCalledTimes(1);
     expect(mockHandlePurchaseRefundProcessed).toHaveBeenCalledTimes(1);
+    expect(rc.allocations[0].domainReversalStatus).toBe("completed");
+    expect(rc.allocations[0].domainReferenceId).toBe(custMemId);
+    expect(rc.allocations[1].domainReversalStatus).toBe("completed");
   });
 
   test("3b. rejects used membership (ineligible) and aborts transaction", async () => {
@@ -336,12 +360,17 @@ describe("refundService.orchestrateDomainReversals (unit)", () => {
     expect(mockHandlePurchaseRefundProcessed).not.toHaveBeenCalled();
     expect(mockRefundCaseUpdateOne).toHaveBeenCalledWith(
       { _id: rc._id, organizationId: orgId },
-      { $set: { status: "completed" } },
+      {
+        $set: {
+          status: "completed",
+          allocations: rc.allocations,
+        },
+      },
       { session: mockSession },
     );
   });
 
-  test("6. unsupported service allocations do not produce a false overall-completed status", async () => {
+  test("6. service refunds complete appointment and incentive reversal", async () => {
     const apptId = new mongoose.Types.ObjectId();
     const rc = makeRefundCase({
       allocations: [
@@ -373,38 +402,128 @@ describe("refundService.orchestrateDomainReversals (unit)", () => {
 
     expect(apptDoc.status).toBe("cancelled");
     expect(res.domainResults.appointment.status).toBe("completed");
-    expect(res.domainResults.incentives.status).toBe("pending");
-    expect(res.status).toBe("processing");
+    expect(res.domainResults.incentives.status).toBe("completed");
+    expect(res.status).toBe("completed");
   });
 
-  test("7. rejects completed-service item-linked refunds under current policy", async () => {
+  test("7. rejects completed or in-progress service refunds", async () => {
     const apptId = new mongoose.Types.ObjectId();
-    const rc = makeRefundCase({
-      allocations: [
+    for (const appointmentStatus of ["completed", "in_progress"]) {
+      const rc = makeRefundCase({
+        allocations: [
+          {
+            lineId: new mongoose.Types.ObjectId(),
+            lineType: "service",
+            quantity: 1,
+            allocatedAmountPaise: 20000,
+          },
+        ],
+      });
+      mockRefundCaseFindOne.mockReturnValue({
+        session: () => Promise.resolve(rc),
+      });
+      mockAppointmentFindOne.mockReturnValue({
+        session: () =>
+          Promise.resolve({ _id: apptId, status: appointmentStatus }),
+      });
+
+      await expect(
+        refundService.orchestrateDomainReversals({
+          invoice: { ...makeInvoice(), appointmentId: apptId },
+          refundCase: rc,
+          refundPayment: makeRefundPayment(),
+          userId,
+          session: mockSession,
+        }),
+      ).rejects.toMatchObject({ statusCode: 409 });
+    }
+  });
+
+  test("8. synchronizes completed non-product refund quantities idempotently", async () => {
+    const serviceLineId = new mongoose.Types.ObjectId();
+    const membershipLineId = new mongoose.Types.ObjectId();
+    const productLineId = new mongoose.Types.ObjectId();
+    const invoice = {
+      lines: [
         {
-          lineId: new mongoose.Types.ObjectId(),
+          _id: serviceLineId,
           lineType: "service",
+          name: "Haircut",
+          quantity: 2,
+          returnedQuantity: 0,
+        },
+        {
+          _id: membershipLineId,
+          lineType: "membership",
+          name: "Membership",
           quantity: 1,
-          allocatedAmountPaise: 20000,
+          returnedQuantity: 0,
+        },
+        {
+          _id: productLineId,
+          lineType: "product",
+          name: "Shampoo",
+          quantity: 1,
+          returnedQuantity: 0,
         },
       ],
+      save: jest.fn().mockResolvedValue(true),
+    };
+    mockRefundCaseFind.mockReturnValue({
+      select: () => ({
+        session: () => ({
+          lean: () =>
+            Promise.resolve([
+              {
+                allocations: [
+                  {
+                    lineId: serviceLineId,
+                    lineType: "service",
+                    quantity: 1,
+                  },
+                  {
+                    lineId: membershipLineId,
+                    lineType: "membership",
+                    quantity: 1,
+                  },
+                ],
+              },
+              {
+                allocations: [
+                  {
+                    lineId: serviceLineId,
+                    lineType: "service",
+                    quantity: 1,
+                  },
+                  {
+                    lineId: productLineId,
+                    lineType: "product",
+                    quantity: 1,
+                  },
+                ],
+              },
+            ]),
+        }),
+      }),
     });
-    mockRefundCaseFindOne.mockReturnValue({
-      session: () => Promise.resolve(rc),
+    mockInvoiceFindOne.mockReturnValue({
+      session: () => Promise.resolve(invoice),
     });
-    mockAppointmentFindOne.mockReturnValue({
-      session: () => Promise.resolve({ _id: apptId, status: "completed" }),
-    });
-    mockInventoryReverse.mockResolvedValue({ status: "completed" });
 
-    await expect(
-      refundService.orchestrateDomainReversals({
-        invoice: { ...makeInvoice(), appointmentId: apptId },
-        refundCase: rc,
-        refundPayment: makeRefundPayment(),
-        userId,
-        session: mockSession,
-      })
-    ).rejects.toMatchObject({ statusCode: 409 });
+    await refundService._syncRefundedLineQuantities({
+      invoiceId,
+      organizationId: orgId,
+      session: mockSession,
+    });
+    await refundService._syncRefundedLineQuantities({
+      invoiceId,
+      organizationId: orgId,
+      session: mockSession,
+    });
+
+    expect(invoice.lines[0].returnedQuantity).toBe(2);
+    expect(invoice.lines[1].returnedQuantity).toBe(1);
+    expect(invoice.lines[2].returnedQuantity).toBe(0);
+    expect(invoice.save).toHaveBeenCalledTimes(1);
   });
 });

@@ -831,7 +831,11 @@ export class SettlementFulfillmentEventService {
           lineItemId: allocation.lineItemId,
           entryType: "ACCRUAL",
           sourceType: {
-            $in: ["subscription_sale_commission", "membership_sale_commission"],
+            $in: [
+              "service_commission",
+              "subscription_sale_commission",
+              "membership_sale_commission",
+            ],
           },
         },
         null,

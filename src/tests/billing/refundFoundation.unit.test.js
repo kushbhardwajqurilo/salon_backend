@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, jest } from "@jest/globals";
 import mongoose from "mongoose";
+import { Appointment } from "../../../src/models/appointments/appointment.model.js";
 import { Invoice } from "../../../src/models/billing/invoice.model.js";
 import { Payment } from "../../../src/models/billing/payment.model.js";
 import { RefundCase } from "../../../src/models/billing/refundCase.model.js";
@@ -71,6 +72,32 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
     expect(ctx.eligibility.reasonCode).toBe("ELIGIBLE");
     expect(ctx.summary.refundableBalancePaise).toBe(100000);
     expect(ctx.summary.derivedRefundStatus).toBe("none");
+  });
+
+  it("fully returned invoice items remain ineligible after a later payment", () => {
+    const invoice = makeInvoice({
+      paymentStatus: "paid",
+      lines: [
+        {
+          _id: line1Id,
+          lineType: "membership",
+          quantity: 1,
+          returnedQuantity: 1,
+        },
+      ],
+    });
+
+    const eligibility = refundService._evaluateEligibility({
+      invoice,
+      completedPaymentsPaise: 12000000,
+      pendingReservedPaise: 0,
+      refundableBalancePaise: 6000000,
+    });
+
+    expect(eligibility).toMatchObject({
+      isEligible: false,
+      reasonCode: "ALL_ITEMS_RETURNED",
+    });
   });
 
   it("2. Draft, unpaid, partially paid, and cancelled invoices are rejected", async () => {
@@ -208,13 +235,16 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
     expect(payCreateSpy).not.toHaveBeenCalled();
   });
 
-  it("6. Completed service lines are blocked with COMPLETED_SERVICE_POLICY_PENDING", async () => {
-    const invoice = makeInvoice();
+  it("6. Service lines for completed appointments are not eligible for item-linked refunds", async () => {
+    const invoice = makeInvoice({ appointmentId: new mongoose.Types.ObjectId() });
     jest.spyOn(Invoice, "findOne").mockReturnValue(mockLeanChain(invoice));
     jest.spyOn(Payment, "find").mockReturnValue(
       mockLeanChain([{ amount: 1000, type: "payment", status: "completed" }])
     );
     jest.spyOn(RefundCase, "find").mockReturnValue(mockLeanChain([]));
+    jest.spyOn(Appointment, "findOne").mockReturnValue(
+      mockLeanChain({ status: "completed" }),
+    );
 
     await expect(
       refundService.previewRefund(
@@ -226,7 +256,61 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
         orgId,
         branchId
       )
-    ).rejects.toThrow(/COMPLETED_SERVICE_POLICY_PENDING/);
+    ).rejects.toThrow(/SERVICE_ALREADY_PERFORMED/);
+  });
+
+  it("7. Allows unperformed appointment services only when all remaining service lines are refunded", async () => {
+    const secondServiceLineId = new mongoose.Types.ObjectId();
+    const invoice = makeInvoice({
+      appointmentId: new mongoose.Types.ObjectId(),
+      lines: [
+        ...makeInvoice().lines,
+        {
+          _id: secondServiceLineId,
+          lineType: "service",
+          name: "Shave",
+          quantity: 1,
+          returnedQuantity: 0,
+          customerPayable: 200,
+        },
+      ],
+    });
+    jest.spyOn(Invoice, "findOne").mockReturnValue(mockLeanChain(invoice));
+    jest.spyOn(Payment, "find").mockReturnValue(
+      mockLeanChain([{ amount: 1000, type: "payment", status: "completed" }]),
+    );
+    jest.spyOn(RefundCase, "find").mockReturnValue(mockLeanChain([]));
+    jest.spyOn(Appointment, "findOne").mockReturnValue(
+      mockLeanChain({ status: "scheduled" }),
+    );
+
+    await expect(
+      refundService.previewRefund(
+        invoice._id,
+        {
+          refundMode: "item_linked",
+          items: [{ lineId: line2Id.toString(), quantity: 1 }],
+        },
+        orgId,
+        branchId,
+      ),
+    ).rejects.toThrow(/All remaining service lines must be refunded together/);
+
+    const preview = await refundService.previewRefund(
+      invoice._id,
+      {
+        refundMode: "item_linked",
+        items: [
+          { lineId: line2Id.toString(), quantity: 1 },
+          { lineId: secondServiceLineId.toString(), quantity: 1 },
+        ],
+      },
+      orgId,
+      branchId,
+    );
+
+    expect(preview.allocations).toHaveLength(2);
+    expect(preview.totalRefundAmountPaise).toBe(60000);
   });
 
   it("7. Cross-organization and unauthorized branch access are rejected", async () => {

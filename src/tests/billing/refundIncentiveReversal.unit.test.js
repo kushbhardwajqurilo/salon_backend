@@ -179,7 +179,7 @@ describe("refundService.reverseIncentivesForRefundCase (unit)", () => {
     expect(res.referenceIds).toEqual([clawbackId]);
   });
 
-  test("5. safely identifies unsupported-only service accruals as pending without inventing clawbacks", async () => {
+  test("5. routes service allocations to commission reversal without inventing clawbacks", async () => {
     const srvLineId = new mongoose.Types.ObjectId();
     const rc = makeRefundCase({
       allocations: [
@@ -187,6 +187,7 @@ describe("refundService.reverseIncentivesForRefundCase (unit)", () => {
       ],
     });
     mockRefundCaseFindOne.mockReturnValue({ session: () => Promise.resolve(rc) });
+    mockHandlePurchaseRefundProcessed.mockResolvedValue({ clawbacks: [] });
 
     const res = await refundService.reverseIncentivesForRefundCase({
       invoice: makeInvoice(),
@@ -196,15 +197,21 @@ describe("refundService.reverseIncentivesForRefundCase (unit)", () => {
       session: mockSession,
     });
 
-    expect(mockHandlePurchaseRefundProcessed).not.toHaveBeenCalled();
+    expect(mockHandlePurchaseRefundProcessed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        refundAllocations: [
+          { lineItemId: srvLineId, refundAmountInPaise: 25000 },
+        ],
+      }),
+    );
     expect(mockHandleProductReturnProcessed).not.toHaveBeenCalled();
-    expect(res.status).toBe("pending");
-    expect(rc.domainReversals.incentives.status).toBe("pending");
-    expect(res.unsupportedLineIds).toEqual([srvLineId]);
+    expect(res.status).toBe("completed");
+    expect(rc.domainReversals.incentives.status).toBe("completed");
+    expect(res.unsupportedLineIds).toEqual([]);
     expect(res.referenceIds).toEqual([]);
   });
 
-  test("5b. marks mixed supported and unsupported allocations as partially_completed and retries idempotently", async () => {
+  test("5b. reverses mixed membership and service commissions idempotently", async () => {
     const memLineId = new mongoose.Types.ObjectId();
     const srvLineId = new mongoose.Types.ObjectId();
     const clawbackId = new mongoose.Types.ObjectId();
@@ -227,12 +234,11 @@ describe("refundService.reverseIncentivesForRefundCase (unit)", () => {
       session: mockSession,
     });
 
-    expect(firstRes.status).toBe("partially_completed");
-    expect(rc.domainReversals.incentives.status).toBe("partially_completed");
+    expect(firstRes.status).toBe("completed");
+    expect(rc.domainReversals.incentives.status).toBe("completed");
     expect(firstRes.referenceIds).toEqual([clawbackId]);
-    expect(firstRes.unsupportedLineIds).toEqual([srvLineId]);
+    expect(firstRes.unsupportedLineIds).toEqual([]);
 
-    // Retry on partially_completed revisits without duplicating clawbacks
     const retryRes = await refundService.reverseIncentivesForRefundCase({
       invoice: makeInvoice(),
       refundCase: rc,
@@ -241,9 +247,10 @@ describe("refundService.reverseIncentivesForRefundCase (unit)", () => {
       session: mockSession,
     });
 
-    expect(retryRes.status).toBe("partially_completed");
+    expect(retryRes.status).toBe("completed");
     expect(retryRes.referenceIds).toEqual([clawbackId]);
-    expect(mockHandlePurchaseRefundProcessed).toHaveBeenCalledTimes(2);
+    expect(retryRes.alreadyReversed).toBe(true);
+    expect(mockHandlePurchaseRefundProcessed).toHaveBeenCalledTimes(1);
   });
 
   test("6. returns idempotently on retry after completed reversal and recovers from failed status", async () => {

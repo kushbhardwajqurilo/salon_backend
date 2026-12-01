@@ -5588,6 +5588,22 @@ export class BillingService {
         );
       }
 
+      const hasInvoiceLines =
+        Array.isArray(invoice.lines) && invoice.lines.length > 0;
+      const allInvoiceLinesReturned =
+        hasInvoiceLines &&
+        invoice.lines.every(
+          (line) =>
+            Number(line.quantity) > 0 &&
+            Number(line.returnedQuantity || 0) >= Number(line.quantity),
+        );
+      if (invoice.paymentStatus === "refunded" || allInvoiceLinesReturned) {
+        throw new AppError(
+          "Cannot record payment on a fully refunded invoice",
+          409,
+        );
+      }
+
       // If this is a subscription invoice, establish a shared transactional write boundary on Subscription.
       // Contending with cancellation ensures that if cancellation has claimed the subscription,
       // payment fails atomically; and if payment wins, cancellation's atomic claim or eligibility re-check will fail.
@@ -6377,11 +6393,51 @@ export class BillingService {
         { returnDocument: 'after', session },
       );
 
-      // Re-evaluate payment status
-      updatedInvoice.paymentStatus = this.derivePaymentStatus(
-        updatedInvoice.amountPaid,
-        updatedInvoice.amountDue,
-      );
+      const completedPayments = await Payment.find({
+        organizationId,
+        invoiceId: updatedInvoice._id,
+        isDeleted: false,
+        status: "completed",
+      })
+        .select("amount type")
+        .session(session)
+        .lean();
+      const totalPaidPaise = completedPayments
+        .filter((entry) => entry.type === "payment" && Number(entry.amount) > 0)
+        .reduce(
+          (sum, entry) => sum + Math.round(Number(entry.amount) * 100),
+          0,
+        );
+      const totalRefundedPaise = completedPayments
+        .filter((entry) => entry.type === "refund")
+        .reduce(
+          (sum, entry) => sum + Math.abs(Math.round(Number(entry.amount) * 100)),
+          0,
+        );
+
+      if (totalRefundedPaise > 0) {
+        const netRetainedPaise = Math.max(
+          0,
+          totalPaidPaise - totalRefundedPaise,
+        );
+        updatedInvoice.amountPaid = netRetainedPaise / 100;
+        if (netRetainedPaise === 0) {
+          updatedInvoice.amountDue = 0;
+          updatedInvoice.paymentStatus = "refunded";
+        } else {
+          updatedInvoice.amountDue = Math.max(
+            0,
+            Number(updatedInvoice.payableAmount || 0) -
+              updatedInvoice.amountPaid,
+          );
+          updatedInvoice.paymentStatus = "partially_refunded";
+        }
+      } else {
+        updatedInvoice.paymentStatus = this.derivePaymentStatus(
+          updatedInvoice.amountPaid,
+          updatedInvoice.amountDue,
+        );
+      }
       await updatedInvoice.save({ session });
 
       const auditLog = new AuditLog({
