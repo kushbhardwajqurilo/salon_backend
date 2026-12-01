@@ -167,6 +167,9 @@ export class BillingService {
     let totalSubscriptionCoverage = 0;
     let uncoveredTotal = 0;
 
+    const isNonDiscountablePlanLine = (line) =>
+      line.lineType === "membership" || line.lineType === "subscription";
+
     for (const line of lines) {
       subtotal = Number((subtotal + line.lineTotal).toFixed(2));
       if (line.isCoveredBySubscription) {
@@ -175,35 +178,34 @@ export class BillingService {
             2,
           ),
         );
-      } else {
+      } else if (!isNonDiscountablePlanLine(line)) {
         uncoveredTotal = Number((uncoveredTotal + line.lineTotal).toFixed(2));
       }
     }
 
-    // Discount applies strictly to uncovered services, capped at their total
+    // Discount applies strictly to uncovered, discountable lines, capped at their total
     const effectiveDiscount = Math.min(
       uncoveredTotal,
       Math.max(0, Number(Number(desiredDiscount || 0).toFixed(2))),
     );
 
     let remainingDiscountToDistribute = effectiveDiscount;
-    const uncoveredLines = lines.filter((l) => !l.isCoveredBySubscription);
+    const uncoveredLines = lines.filter(
+      (l) => !l.isCoveredBySubscription && !isNonDiscountablePlanLine(l),
+    );
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (line.isCoveredBySubscription) {
         line.discountAmount = 0;
         line.customerPayable = 0;
+      } else if (isNonDiscountablePlanLine(line)) {
+        line.discountAmount = 0;
+        line.customerPayable = line.lineTotal;
       } else {
         const isLastUncovered =
           uncoveredLines.length > 0 &&
-          ((line.appointmentServiceId &&
-            uncoveredLines[uncoveredLines.length - 1].appointmentServiceId &&
-            line.appointmentServiceId.toString() ===
-              uncoveredLines[
-                uncoveredLines.length - 1
-              ].appointmentServiceId.toString()) ||
-            i === lines.length - 1);
+          line === uncoveredLines[uncoveredLines.length - 1];
 
         if (uncoveredTotal === 0 || effectiveDiscount === 0) {
           line.discountAmount = 0;
