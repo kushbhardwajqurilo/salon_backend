@@ -7,6 +7,7 @@ import {
 } from "../billing/staffAttribution.service.js";
 import { logger } from "../../utils/logger.js";
 import { Sequence } from "../../models/sequence/sequence.model.js";
+import { Customer } from "../../models/customers/customer.model.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import {
   smsQueue,
@@ -642,9 +643,28 @@ export class SubscriptionService {
     }
 
     if (search) {
-      conditions.push({
-        subscriptionCode: { $regex: search, $options: "i" },
-      });
+      const escapedSearch = String(search)
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const searchRegex = new RegExp(escapedSearch, "i");
+      const matchingCustomers = await Customer.find(
+        {
+          organizationId,
+          $or: [{ name: searchRegex }, { phone: searchRegex }],
+        },
+        { _id: 1 },
+      ).lean();
+      const matchingCustomerIds = matchingCustomers.map((c) => c._id);
+
+      const searchOr = [{ subscriptionCode: searchRegex }];
+      if (matchingCustomerIds.length > 0) {
+        searchOr.push(
+          { customerId: { $in: matchingCustomerIds } },
+          { payerCustomerId: { $in: matchingCustomerIds } },
+          { "members.customerId": { $in: matchingCustomerIds } },
+        );
+      }
+      conditions.push({ $or: searchOr });
     }
 
     const filter =

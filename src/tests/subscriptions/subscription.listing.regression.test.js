@@ -42,7 +42,7 @@ describe("Subscription Listing - Customer, Payer, and Beneficiary Filters Regres
     await SubscriptionUsage.deleteMany({});
     await Subscription.deleteMany({});
     await SubscriptionPlan.deleteMany({});
-    await AuditLog.deleteMany({});
+    await AuditLog.collection.deleteMany({});
     await Service.deleteMany({});
     await ServiceCategory.deleteMany({});
     await Customer.deleteMany({});
@@ -58,7 +58,7 @@ describe("Subscription Listing - Customer, Payer, and Beneficiary Filters Regres
     await SubscriptionUsage.deleteMany({});
     await Subscription.deleteMany({});
     await SubscriptionPlan.deleteMany({});
-    await AuditLog.deleteMany({});
+    await AuditLog.collection.deleteMany({});
     await Service.deleteMany({});
     await ServiceCategory.deleteMany({});
     await Customer.deleteMany({});
