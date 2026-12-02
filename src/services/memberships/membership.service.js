@@ -455,7 +455,7 @@ class MembershipService {
       endDate: { $gte: now },
       isDeleted: false,
     })
-      .sort({ status: 1, createdAt: -1 })
+      .sort({ endDate: 1, createdAt: 1 })
       .session(session);
 
     const activeMemberships = await CustomerMembership.find({
@@ -686,7 +686,7 @@ class MembershipService {
       endDate: { $gte: now },
       isDeleted: false,
     })
-      .sort({ status: 1, createdAt: -1 })
+      .sort({ endDate: 1, createdAt: 1 })
       .session(session);
 
     const activeMemberships = await CustomerMembership.find({
@@ -913,7 +913,7 @@ class MembershipService {
       endDate: { $gte: now },
       isDeleted: false,
     })
-      .sort({ status: 1, createdAt: -1 })
+      .sort({ endDate: 1, createdAt: 1 })
       .session(session);
 
     const activeMemberships = await CustomerMembership.find({
