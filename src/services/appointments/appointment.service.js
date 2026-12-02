@@ -4738,10 +4738,21 @@ export class AppointmentService {
         });
         await auditLog.save({ session });
 
+        const { membershipService } =
+          await import("../memberships/membership.service.js");
+        await membershipService.syncUnbilledAppointmentsForCustomer(
+          appointment.customerId,
+          organizationId,
+          { session },
+        );
+        const syncedAppointment = await Appointment.findById(
+          appointment._id,
+        ).session(session);
+
         return {
           subscription: newSubscription,
           invoice,
-          appointment,
+          appointment: syncedAppointment || appointment,
           summary: {
             newlyCoveredServicesCount: newlyCoveredCount,
             appliedSubscriptionCode: subscriptionCode,
