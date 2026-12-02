@@ -1,7 +1,10 @@
 import mongoose from "mongoose";
 import { IncentiveScheme } from "../../models/incentives/incentiveScheme.model.js";
 import { SchemeAssignment } from "../../models/incentives/schemeAssignment.model.js";
-import { IncentiveLedger } from "../../models/incentives/incentiveLedger.model.js";
+import {
+  IncentiveLedger,
+  PAYABLE_FULFILLMENT_STATUSES,
+} from "../../models/incentives/incentiveLedger.model.js";
 import { IncentiveRecoveryObligation } from "../../models/incentives/incentiveRecoveryObligation.model.js";
 import { IncentiveRecoveryPayment } from "../../models/incentives/incentiveRecoveryPayment.model.js";
 import { PayrollIncentiveAllocation } from "../../models/payroll/payrollIncentiveAllocation.model.js";
@@ -1138,13 +1141,13 @@ export const getIncentivesSummary = async (req, res, next) => {
       openObligationsAgg,
       schemeCounts,
     ] = await Promise.all([
-      // Total confirmed accruals
+      // Total payable accruals (service-confirmed + non-gated sales/bonuses)
       IncentiveLedger.aggregate([
         {
           $match: {
             organizationId,
             entryType: "ACCRUAL",
-            fulfillmentStatus: "confirmed",
+            fulfillmentStatus: { $in: PAYABLE_FULFILLMENT_STATUSES },
             ...ledgerStaffMatch,
           },
         },

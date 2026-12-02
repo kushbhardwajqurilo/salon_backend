@@ -32,6 +32,7 @@ import jwt from "jsonwebtoken";
 
 import { env } from "../../config/env.js";
 import { schemeAssignmentService } from "../../services/incentives/schemeAssignment.service.js";
+import { appendOnlyWriteBoundaryService } from "../../services/incentives/appendOnlyWriteBoundary.service.js";
 
 describe("Stage 5 — Incentives Configuration & API Foundation Suite", () => {
   jest.setTimeout(30000);
@@ -953,6 +954,52 @@ describe("Stage 5 — Incentives Configuration & API Foundation Suite", () => {
           sourceType: "attendance_bonus",
           evaluationId: verifiedEvaluation.body.data._id,
         })).toBe(1);
+      });
+    });
+
+    describe("8. Non-gated Payable Accruals Summary & Ledger Filtering", () => {
+      it("includes fulfillmentStatus=not_applicable accruals in /summary, accepts it in /ledger filter, and persists calculationSnapshot", async () => {
+        const schemeId = new mongoose.Types.ObjectId();
+        const created = await appendOnlyWriteBoundaryService.appendLedgerEntry(
+          {
+            branchId,
+            staffId,
+            schemeId,
+            entryType: "ACCRUAL",
+            sourceType: "subscription_sale_commission",
+            settlementEventId: new mongoose.Types.ObjectId(),
+            invoiceId: new mongoose.Types.ObjectId(),
+            lineItemId: new mongoose.Types.ObjectId(),
+            fulfillmentStatus: "not_applicable",
+            sourceRevenueInPaise: 2000000,
+            attributedRevenueInPaise: 2000000,
+            amountInPaise: 160000,
+            calculationSnapshot: {
+              calculationBasis: "SUBSCRIPTION_NET_REVENUE",
+              schemeCode: "DEMO-SCH-SUB-MEM",
+              appliedRate: 8,
+              fixedAmountPaise: 0,
+            },
+            idempotencyKey: `ACCRUAL:SUB-SUMMARY:${Date.now()}`,
+          },
+          orgId,
+        );
+
+        expect(created.calculationSnapshot.calculationBasis).toBe("SUBSCRIPTION_NET_REVENUE");
+        expect(created.calculationSnapshot.schemeCode).toBe("DEMO-SCH-SUB-MEM");
+        expect(created.calculationSnapshot.appliedRate).toBe(8);
+
+        const ledgerRes = await request(app)
+          .get("/api/v1/incentives/ledger?fulfillmentStatus=not_applicable")
+          .set("Authorization", `Bearer ${managerToken}`);
+        expect(ledgerRes.status).toBe(200);
+        expect(ledgerRes.body.data.some((e) => e._id === created._id.toString())).toBe(true);
+
+        const summaryRes = await request(app)
+          .get(`/api/v1/incentives/summary?branchId=${branchId}`)
+          .set("Authorization", `Bearer ${managerToken}`);
+        expect(summaryRes.status).toBe(200);
+        expect(summaryRes.body.data.totalAccruedPaise).toBeGreaterThanOrEqual(160000);
       });
     });
   });

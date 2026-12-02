@@ -12,7 +12,10 @@ import { StaffBranch } from "../../models/staff/staffBranch.model.js";
 import { Attendance } from "../../models/attendance/attendance.model.js";
 import { AttendanceBranchConflict } from "../../models/attendance/AttendanceLeaveAppointmentConflict.model.js";
 import { IncentiveEvaluation } from "../../models/incentives/incentiveEvaluation.model.js";
-import { IncentiveLedger } from "../../models/incentives/incentiveLedger.model.js";
+import {
+  IncentiveLedger,
+  PAYABLE_FULFILLMENT_STATUSES,
+} from "../../models/incentives/incentiveLedger.model.js";
 import { Leave } from "../../models/leaves/leave.model.js";
 import { CalendarResolverService } from "../holidays/calendarResolver.service.js";
 import { runInTransaction } from "../../utils/transaction.js";
@@ -87,7 +90,7 @@ const getCommissionLedgerSnapshot = async ({
     staffId,
     sourceType: { $in: COMMISSION_LEDGER_SOURCE_TYPES },
     entryType: "ACCRUAL",
-    fulfillmentStatus: { $in: ["confirmed", "not_applicable"] },
+    fulfillmentStatus: { $in: PAYABLE_FULFILLMENT_STATUSES },
     amountInPaise: { $gt: 0 },
     createdAt: { $gte: startDate, $lte: endDate },
     ...(branchId ? { branchId } : {}),

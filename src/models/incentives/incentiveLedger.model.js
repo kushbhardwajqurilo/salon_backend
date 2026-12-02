@@ -230,6 +230,11 @@ incentiveLedgerSchema.index({
   createdAt: 1,
 });
 
+export const PAYABLE_FULFILLMENT_STATUSES = Object.freeze([
+  "confirmed",
+  "not_applicable",
+]);
+
 export const IncentiveLedger = mongoose.model(
   "IncentiveLedger",
   incentiveLedgerSchema
