@@ -2268,6 +2268,26 @@ export class SubscriptionService {
         );
       }
 
+      if (mongoose.connection?.readyState === 1) {
+        const affectedCustomerIds = [
+          ...new Set(
+            [
+              subscription.customerId?.toString(),
+              ...(subscription.members || []).map((m) =>
+                m.customerId?.toString(),
+              ),
+            ].filter(Boolean),
+          ),
+        ];
+        for (const cid of affectedCustomerIds) {
+          await membershipService.syncUnbilledAppointmentsForCustomer(
+            cid,
+            organizationId,
+            { session },
+          );
+        }
+      }
+
       return res;
     };
 
