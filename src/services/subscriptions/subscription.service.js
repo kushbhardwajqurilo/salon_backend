@@ -2100,6 +2100,12 @@ export class SubscriptionService {
           );
         }
 
+        await membershipService.syncUnbilledAppointmentsForCustomer(
+          subscription.customerId,
+          organizationId,
+          { session },
+        );
+
         return {
           subscription: updatedSubscription,
           operationId,
