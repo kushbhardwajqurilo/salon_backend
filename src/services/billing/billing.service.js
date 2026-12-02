@@ -158,14 +158,63 @@ export class BillingService {
     this.auditLogService = deps.auditLogService || new AuditLogService();
   }
   /**
-   * Option B: Allocates discount only to uncovered, customer-payable services.
-   * Enforces exact reconciliation between invoice header and line items.
-   * Compatible with legacy scalar desiredDiscount or structured two-pass calculation.
+   * Returns the clamped membership discount amount applicable to an invoice line.
+   * Subscription-covered lines are waived in full and never carry membership discounts.
    */
-  calculateInvoiceTotals(lines, desiredDiscount) {
+  getLineMembershipDiscount(line) {
+    if (!line || line.isCoveredBySubscription) {
+      return 0;
+    }
+    const lineTotal = Math.max(
+      0,
+      Number(Number(line.lineTotal ?? line.unitPrice * (line.quantity || 1) ?? 0).toFixed(2)),
+    );
+    const rawMembershipDisc = Math.max(
+      0,
+      Number(Number(line.membershipDiscountAmount || 0).toFixed(2)),
+    );
+    return Math.min(lineTotal, rawMembershipDisc);
+  }
+
+  /**
+   * Sums membership discounts across all uncovered invoice lines.
+   */
+  sumLineMembershipDiscounts(lines) {
+    return Number(
+      (lines || [])
+        .reduce((sum, l) => sum + this.getLineMembershipDiscount(l), 0)
+        .toFixed(2),
+    );
+  }
+
+  /**
+   * Builds a reconciled appointment pricing snapshot separating membership
+   * benefits from manual concessions.
+   */
+  buildAppointmentPricingSnapshot(appointment) {
+    const reconciledPricing = reconcileAppointmentPricing(appointment);
+    return {
+      subtotal: reconciledPricing.grossSubtotal,
+      grossSubtotal: reconciledPricing.grossSubtotal,
+      subscriptionWaivedAmount: reconciledPricing.subscriptionWaivedAmount,
+      membershipDiscountAmount: reconciledPricing.membershipDiscountAmount,
+      manualDiscountAmount: reconciledPricing.manualDiscountAmount,
+      discount: reconciledPricing.discount,
+      total: reconciledPricing.totalPayable,
+      totalPayable: reconciledPricing.totalPayable,
+    };
+  }
+
+  /**
+   * Option B: Allocates additional (manual/loyalty) discount only to uncovered,
+   * customer-payable lines while preserving per-line membershipDiscountAmount.
+   * Enforces exact reconciliation between invoice header and line items.
+   */
+  calculateInvoiceTotals(lines, desiredAdditionalDiscount) {
     let subtotal = 0;
     let totalSubscriptionCoverage = 0;
-    let uncoveredTotal = 0;
+    let totalMembershipDiscount = 0;
+    let uncoveredNetTotal = 0;
 
     const isNonDiscountablePlanLine = (line) =>
       line.lineType === "membership" || line.lineType === "subscription";
@@ -179,20 +228,41 @@ export class BillingService {
           ),
         );
       } else if (!isNonDiscountablePlanLine(line)) {
-        uncoveredTotal = Number((uncoveredTotal + line.lineTotal).toFixed(2));
+        const membershipDisc = this.getLineMembershipDiscount(line);
+        totalMembershipDiscount = Number(
+          (totalMembershipDiscount + membershipDisc).toFixed(2),
+        );
+        const netAfterMembership = Math.max(
+          0,
+          Number((line.lineTotal - membershipDisc).toFixed(2)),
+        );
+        uncoveredNetTotal = Number(
+          (uncoveredNetTotal + netAfterMembership).toFixed(2),
+        );
       }
     }
 
-    // Discount applies strictly to uncovered, discountable lines, capped at their total
-    const effectiveDiscount = Math.min(
-      uncoveredTotal,
-      Math.max(0, Number(Number(desiredDiscount || 0).toFixed(2))),
+    // Additional discount applies strictly to remaining net uncovered balance
+    // after membership discounts, capped at that remaining net total.
+    const effectiveAdditionalDiscount = Math.min(
+      uncoveredNetTotal,
+      Math.max(
+        0,
+        Number(Number(desiredAdditionalDiscount || 0).toFixed(2)),
+      ),
     );
 
-    let remainingDiscountToDistribute = effectiveDiscount;
-    const uncoveredLines = lines.filter(
-      (l) => !l.isCoveredBySubscription && !isNonDiscountablePlanLine(l),
-    );
+    let remainingDiscountToDistribute = effectiveAdditionalDiscount;
+    const discountablePoolLines = lines.filter((l) => {
+      if (l.isCoveredBySubscription || isNonDiscountablePlanLine(l)) {
+        return false;
+      }
+      return l.lineTotal - this.getLineMembershipDiscount(l) > 0;
+    });
+    const lastPoolLine =
+      discountablePoolLines.length > 0
+        ? discountablePoolLines[discountablePoolLines.length - 1]
+        : null;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -203,45 +273,59 @@ export class BillingService {
         line.discountAmount = 0;
         line.customerPayable = line.lineTotal;
       } else {
-        const isLastUncovered =
-          uncoveredLines.length > 0 &&
-          line === uncoveredLines[uncoveredLines.length - 1];
+        const membershipDisc = this.getLineMembershipDiscount(line);
+        const netAfterMembership = Math.max(
+          0,
+          Number((line.lineTotal - membershipDisc).toFixed(2)),
+        );
+        const isLastUncovered = lastPoolLine !== null && line === lastPoolLine;
 
-        if (uncoveredTotal === 0 || effectiveDiscount === 0) {
-          line.discountAmount = 0;
-          line.customerPayable = line.lineTotal;
+        let allocatedAdditional = 0;
+        if (
+          uncoveredNetTotal === 0 ||
+          effectiveAdditionalDiscount === 0 ||
+          netAfterMembership === 0
+        ) {
+          allocatedAdditional = 0;
         } else if (isLastUncovered) {
-          line.discountAmount = Number(
-            remainingDiscountToDistribute.toFixed(2),
-          );
-          line.customerPayable = Math.max(
-            0,
-            Number((line.lineTotal - line.discountAmount).toFixed(2)),
+          allocatedAdditional = Math.min(
+            netAfterMembership,
+            Number(remainingDiscountToDistribute.toFixed(2)),
           );
           remainingDiscountToDistribute = 0;
         } else {
           const proportional = Number(
-            ((line.lineTotal / uncoveredTotal) * effectiveDiscount).toFixed(2),
+            (
+              (netAfterMembership / uncoveredNetTotal) *
+              effectiveAdditionalDiscount
+            ).toFixed(2),
           );
-          const allocated = Math.min(
+          allocatedAdditional = Math.min(
             remainingDiscountToDistribute,
+            netAfterMembership,
             proportional,
           );
-          line.discountAmount = allocated;
-          line.customerPayable = Math.max(
-            0,
-            Number((line.lineTotal - allocated).toFixed(2)),
-          );
           remainingDiscountToDistribute = Number(
-            (remainingDiscountToDistribute - allocated).toFixed(2),
+            (remainingDiscountToDistribute - allocatedAdditional).toFixed(2),
           );
         }
+
+        line.discountAmount = Number(
+          (membershipDisc + allocatedAdditional).toFixed(2),
+        );
+        line.customerPayable = Math.max(
+          0,
+          Number((line.lineTotal - line.discountAmount).toFixed(2)),
+        );
       }
     }
 
+    const discountTotal = Number(
+      (totalMembershipDiscount + effectiveAdditionalDiscount).toFixed(2),
+    );
     const grossPayable = Math.max(
       0,
-      Number((subtotal - effectiveDiscount).toFixed(2)),
+      Number((subtotal - discountTotal).toFixed(2)),
     );
     const payableAmount = Math.max(
       0,
@@ -250,7 +334,7 @@ export class BillingService {
 
     return {
       subtotal: Number(subtotal.toFixed(2)),
-      discountTotal: Number(effectiveDiscount.toFixed(2)),
+      discountTotal,
       grossPayable,
       subscriptionCoveredAmount: Number(totalSubscriptionCoverage.toFixed(2)),
       payableAmount,
@@ -309,7 +393,11 @@ export class BillingService {
     const uncoveredLines = lines.filter((l) => !l.isCoveredBySubscription);
 
     for (const line of uncoveredLines) {
-      let remainingLineBase = line.lineTotal;
+      const membershipDisc = this.getLineMembershipDiscount(line);
+      let remainingLineBase = Math.max(
+        0,
+        Number((line.lineTotal - membershipDisc).toFixed(2)),
+      );
       let calculatedLineDiscount = 0;
       const appliedDiscounts = Array.isArray(line.appliedDiscounts)
         ? line.appliedDiscounts
@@ -405,9 +493,12 @@ export class BillingService {
         );
       }
 
+      const membershipDisc = this.getLineMembershipDiscount(line);
       line.discountAmount = Number(
         (
-          (line.lineDiscountTotal || 0) + (line.allocatedInvoiceDiscount || 0)
+          membershipDisc +
+          (line.lineDiscountTotal || 0) +
+          (line.allocatedInvoiceDiscount || 0)
         ).toFixed(2),
       );
       line.customerPayable = Math.max(
@@ -427,18 +518,7 @@ export class BillingService {
     );
 
     // Pass 5: Total aggregation & reconciliation
-    const membershipDiscountTotal = Number(
-      (lines || [])
-        .reduce(
-          (sum, l) =>
-            sum +
-            (l.isCoveredBySubscription
-              ? 0
-              : Math.max(0, Number(l.membershipDiscountAmount) || 0)),
-          0,
-        )
-        .toFixed(2),
-    );
+    const membershipDiscountTotal = this.sumLineMembershipDiscounts(lines);
     const discountTotal = Number(
       (
         lineDiscountsTotal +
@@ -623,17 +703,8 @@ export class BillingService {
     };
 
     // Construct immutable appointment pricing snapshot
-    const reconciledPricing = reconcileAppointmentPricing(appointment);
-    const appointmentPricingSnapshot = {
-      subtotal: reconciledPricing.grossSubtotal,
-      grossSubtotal: reconciledPricing.grossSubtotal,
-      subscriptionWaivedAmount: reconciledPricing.subscriptionWaivedAmount,
-      membershipDiscountAmount: reconciledPricing.membershipDiscountAmount,
-      manualDiscountAmount: reconciledPricing.manualDiscountAmount,
-      discount: reconciledPricing.discount,
-      total: reconciledPricing.totalPayable,
-      totalPayable: reconciledPricing.totalPayable,
-    };
+    const appointmentPricingSnapshot =
+      this.buildAppointmentPricingSnapshot(appointment);
 
     // Map service snapshots to invoice lines
     // Inspect linked subscriptions and ensure coverage is only granted if the subscription is:
@@ -1700,11 +1771,8 @@ export class BillingService {
       }
 
       targetCustomerId = appointment.customerId;
-      appointmentPricingSnapshot = {
-        subtotal: appointment.pricing?.subtotal ?? 0,
-        discount: appointment.pricing?.discount ?? 0,
-        total: appointment.pricing?.total ?? 0,
-      };
+      appointmentPricingSnapshot =
+        this.buildAppointmentPricingSnapshot(appointment);
     }
 
     // 1b. If legacy subscriptionId was passed without explicit customerId, derive customer from subscription
@@ -2781,9 +2849,17 @@ export class BillingService {
           (preSubCovered + (line.subscriptionCoveredAmount || 0)).toFixed(2),
         );
       }
+      const preMembershipDiscount = this.sumLineMembershipDiscounts(invoiceLines);
       const eligibleAmount = Math.max(
         0,
-        Number((preSubtotal - preSubCovered - manualDiscount).toFixed(2)),
+        Number(
+          (
+            preSubtotal -
+            preSubCovered -
+            preMembershipDiscount -
+            manualDiscount
+          ).toFixed(2),
+        ),
       );
 
       const preview = await loyaltyService.previewRedemption(
@@ -2798,44 +2874,12 @@ export class BillingService {
       loyaltyDiscountAmount = preview.appliedDiscount;
     }
 
-    // Line totals and customerPayable have already accounted for in-cart membership discounts.
-    // If additional manual discount or loyalty is applied, distribute across lines.
+    // Preserve per-line membership discounts and allocate any manual/loyalty discount
+    // proportionally across remaining uncovered line balances.
     const additionalDiscount = Number(
       (manualDiscount + loyaltyDiscountAmount).toFixed(2),
     );
-    let totals;
-
-    if (additionalDiscount > 0) {
-      totals = this.calculateInvoiceTotals(invoiceLines, additionalDiscount);
-    } else {
-      // Calculate totals directly from lines
-      let subtotal = 0;
-      let totalSubCovered = 0;
-      let totalDiscounts = 0;
-      let totalPayable = 0;
-
-      for (const line of invoiceLines) {
-        subtotal = Number((subtotal + line.lineTotal).toFixed(2));
-        totalSubCovered = Number(
-          (totalSubCovered + (line.subscriptionCoveredAmount || 0)).toFixed(2),
-        );
-        totalDiscounts = Number(
-          (
-            totalDiscounts +
-            (line.membershipDiscountAmount || line.discountAmount || 0)
-          ).toFixed(2),
-        );
-        totalPayable = Number((totalPayable + line.customerPayable).toFixed(2));
-      }
-
-      totals = {
-        subtotal,
-        discountTotal: totalDiscounts,
-        grossPayable: Number((subtotal - totalDiscounts).toFixed(2)),
-        subscriptionCoveredAmount: totalSubCovered,
-        payableAmount: totalPayable,
-      };
-    }
+    const totals = this.calculateInvoiceTotals(invoiceLines, additionalDiscount);
 
     const amountPaid = 0;
     const amountDue = totals.payableAmount;
@@ -3258,15 +3302,24 @@ export class BillingService {
         items: productItemsToReserve,
       });
 
-      // Recalculate totals
+      // Recalculate totals while preserving per-line membership discounts
       const lines = invoice.lines.map((l) =>
         l.toObject ? l.toObject() : { ...l },
       );
+      const membershipDiscountTotal = this.sumLineMembershipDiscounts(lines);
+      const existingAdditionalDiscount = Math.max(
+        0,
+        Number(
+          ((invoice.discountTotal || 0) - membershipDiscountTotal).toFixed(2),
+        ),
+      );
       const totals = this.calculateInvoiceTotals(
         lines,
-        invoice.discountTotal || 0,
+        existingAdditionalDiscount,
       );
+      invoice.lines = lines;
       invoice.subtotal = totals.subtotal;
+      invoice.discountTotal = totals.discountTotal;
       invoice.grossPayable = totals.grossPayable;
       invoice.payableAmount = totals.payableAmount;
       invoice.amountDue = Math.max(
@@ -3283,12 +3336,33 @@ export class BillingService {
       updates.discountTotal !== undefined ||
       updates.redeemLoyaltyPoints !== undefined
     ) {
+      const lines = invoice.lines.map((l) =>
+        l.toObject ? l.toObject() : { ...l },
+      );
+      const membershipDiscountTotal = this.sumLineMembershipDiscounts(lines);
+
       let standardDiscount =
         updates.discountTotal !== undefined
-          ? Number(Number(updates.discountTotal).toFixed(2))
-          : invoice.discountTotal - (invoice.loyaltyDiscountAmount || 0);
+          ? Math.max(
+              0,
+              Number(
+                (
+                  Number(updates.discountTotal) - membershipDiscountTotal
+                ).toFixed(2),
+              ),
+            )
+          : Math.max(
+              0,
+              Number(
+                (
+                  (invoice.discountTotal || 0) -
+                  membershipDiscountTotal -
+                  (invoice.loyaltyDiscountAmount || 0)
+                ).toFixed(2),
+              ),
+            );
 
-      if (standardDiscount < 0) {
+      if (updates.discountTotal !== undefined && Number(updates.discountTotal) < 0) {
         throw new AppError("Discount cannot be negative", 400);
       }
 
@@ -3299,10 +3373,6 @@ export class BillingService {
 
       let loyaltyDiscountAmount = 0;
       let loyaltyRedeemedPoints = 0;
-
-      const lines = invoice.lines.map((l) =>
-        l.toObject ? l.toObject() : { ...l },
-      );
 
       if (pointsToRedeem > 0) {
         const preTotals = this.calculateInvoiceTotals(lines, standardDiscount);
@@ -3542,8 +3612,22 @@ export class BillingService {
           (l) => l.appliedDiscounts && l.appliedDiscounts.length > 0,
         ));
 
-    if (!hasStructured && Number(invoice.discountTotal || 0) > 0) {
-      const legacyAmount = Number(invoice.discountTotal.toFixed(2));
+    const membershipDiscountTotal = this.sumLineMembershipDiscounts(
+      invoice.lines,
+    );
+    const nonStructuredAdditionalDiscount = Math.max(
+      0,
+      Number(
+        (
+          Number(invoice.discountTotal || 0) -
+          membershipDiscountTotal -
+          Number(invoice.loyaltyDiscountAmount || 0)
+        ).toFixed(2),
+      ),
+    );
+
+    if (!hasStructured && nonStructuredAdditionalDiscount > 0) {
+      const legacyAmount = nonStructuredAdditionalDiscount;
       const legacyId = new mongoose.Types.ObjectId();
       invoice.appliedDiscounts = [
         {

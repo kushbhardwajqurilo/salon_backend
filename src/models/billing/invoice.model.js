@@ -28,8 +28,13 @@ const invoiceCouponSnapshotSchema = new mongoose.Schema(
 const appointmentPricingSnapshotSchema = new mongoose.Schema(
   {
     subtotal: { type: Number, required: true, min: 0 },
+    grossSubtotal: { type: Number, min: 0 },
+    subscriptionWaivedAmount: { type: Number, min: 0 },
+    membershipDiscountAmount: { type: Number, min: 0 },
+    manualDiscountAmount: { type: Number, min: 0 },
     discount: { type: Number, required: true, min: 0 },
     total: { type: Number, required: true, min: 0 },
+    totalPayable: { type: Number, min: 0 },
   },
   { _id: false }
 );

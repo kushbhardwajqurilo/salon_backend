@@ -565,4 +565,185 @@ describe("Phase 2: Unified Billing Engine & Same-Appointment Upsell Suite", () =
       expect(activatedMem.planSnapshot.benefits.serviceDiscountPercentage).toBe(15);
     });
   });
+
+  describe("4. Combined Appointment + Retail Product Membership Discount Reconciliation", () => {
+    it("does not misclassify appointment membership discount as manual discount and sums service + product membership discounts into discountTotal", async () => {
+      const now = new Date();
+      const end = new Date(now.getTime() + 90 * 60000);
+
+      // Appointment with 2 services discounted by active membership (15%):
+      // Facial (1500 -> 225) + Massage (2000 -> 300) = 525 membership discount, 0 manual discount.
+      // Legacy-style pricing object stores only { subtotal, discount, total } without manualDiscountAmount.
+      const combinedApt = await Appointment.create({
+        organizationId: orgId,
+        branchId,
+        customerId,
+        staffId: new mongoose.Types.ObjectId(),
+        appointmentCode: `APT-COMB-${Date.now().toString().slice(-4)}`,
+        bookingType: "walk_in",
+        status: "completed",
+        startAt: now,
+        endAt: end,
+        appointmentDate: now.toISOString().slice(0, 10),
+        startTime: "14:00",
+        endTime: "15:30",
+        totalDuration: 90,
+        services: [
+          {
+            serviceType: "registered",
+            serviceId: facialService._id,
+            name: "Hydra Facial",
+            price: 1500,
+            duration: 45,
+            membershipDiscountAmount: 225,
+          },
+          {
+            serviceType: "registered",
+            serviceId: massageService._id,
+            name: "Aromatherapy Massage",
+            price: 2000,
+            duration: 45,
+            membershipDiscountAmount: 300,
+          },
+        ],
+        pricing: {
+          subtotal: 3500,
+          discount: 525,
+          total: 2975,
+        },
+      });
+
+      const res = await request(app)
+        .post("/api/v1/billing/invoices")
+        .set("Authorization", `Bearer ${token}`)
+        .set("X-Branch-Id", branchId.toString())
+        .send({
+          branchId: branchId.toString(),
+          appointmentId: combinedApt._id.toString(),
+          productLines: [{ productId: retailProduct._id.toString(), quantity: 1 }],
+        });
+
+      expect(res.status).toBe(201);
+      const invoice = res.body.data;
+
+      expect(invoice.invoiceType).toBe("combined");
+      expect(invoice.appointmentPricingSnapshot.membershipDiscountAmount).toBe(525);
+      expect(invoice.appointmentPricingSnapshot.manualDiscountAmount).toBe(0);
+
+      const svc1 = invoice.lines.find((l) => l.name === "Hydra Facial");
+      const svc2 = invoice.lines.find((l) => l.name === "Aromatherapy Massage");
+      const prod = invoice.lines.find((l) => l.lineType === "product");
+
+      expect(svc1.membershipDiscountAmount).toBe(225);
+      expect(svc1.discountAmount).toBe(225);
+      expect(svc1.customerPayable).toBe(1275);
+
+      expect(svc2.membershipDiscountAmount).toBe(300);
+      expect(svc2.discountAmount).toBe(300);
+      expect(svc2.customerPayable).toBe(1700);
+
+      // Retail product (1200) receives 10% membership discount = 120
+      expect(prod.membershipDiscountAmount).toBe(120);
+      expect(prod.discountAmount).toBe(120);
+      expect(prod.customerPayable).toBe(1080);
+
+      // Total subtotal: 1500 + 2000 + 1200 = 4700
+      // Total discount: 225 + 300 + 120 = 645 (NOT 525!)
+      // Payable: 4700 - 645 = 4055
+      expect(invoice.subtotal).toBe(4700);
+      expect(invoice.discountTotal).toBe(645);
+      expect(invoice.grossPayable).toBe(4055);
+      expect(invoice.payableAmount).toBe(4055);
+      expect(invoice.amountDue).toBe(4055);
+
+      const sumLinePayables = invoice.lines.reduce((s, l) => s + l.customerPayable, 0);
+      expect(sumLinePayables).toBe(invoice.payableAmount);
+
+      // Applying an additional structured manual invoice discount must NOT double-count membership discount
+      const discRes = await request(app)
+        .post(`/api/v1/billing/invoices/${invoice._id}/discounts`)
+        .set("Authorization", `Bearer ${token}`)
+        .set("X-Branch-Id", branchId.toString())
+        .send({
+          branchId: branchId.toString(),
+          discountLevel: "invoice",
+          name: "VIP Courtesy",
+          discountType: "fixed",
+          enteredValue: 55,
+          reason: "Courtesy concession",
+        });
+
+      expect(discRes.status).toBe(200);
+      const discountedInv = discRes.body.data.invoice;
+      expect(discountedInv.invoiceDiscountsTotal).toBe(55);
+      expect(discountedInv.discountTotal).toBe(700); // 645 membership + 55 manual
+      expect(discountedInv.payableAmount).toBe(4000);
+      const discountedLineSum = discountedInv.lines.reduce(
+        (s, l) => s + l.customerPayable,
+        0,
+      );
+      expect(Number(discountedLineSum.toFixed(2))).toBe(4000);
+    });
+
+    it("preserves membership discounts when an explicit manual discount is also provided on checkout", async () => {
+      const now = new Date();
+      const end = new Date(now.getTime() + 60 * 60000);
+
+      const apt = await Appointment.create({
+        organizationId: orgId,
+        branchId,
+        customerId,
+        staffId: new mongoose.Types.ObjectId(),
+        appointmentCode: `APT-MAN-${Date.now().toString().slice(-4)}`,
+        bookingType: "walk_in",
+        status: "completed",
+        startAt: now,
+        endAt: end,
+        appointmentDate: now.toISOString().slice(0, 10),
+        startTime: "16:00",
+        endTime: "17:00",
+        totalDuration: 60,
+        services: [
+          {
+            serviceType: "registered",
+            serviceId: massageService._id,
+            name: "Aromatherapy Massage",
+            price: 2000,
+            duration: 60,
+            membershipDiscountAmount: 300,
+          },
+        ],
+        pricing: {
+          subtotal: 2000,
+          membershipDiscountAmount: 300,
+          manualDiscountAmount: 100,
+          discount: 400,
+          total: 1600,
+        },
+      });
+
+      const res = await request(app)
+        .post("/api/v1/billing/invoices")
+        .set("Authorization", `Bearer ${token}`)
+        .set("X-Branch-Id", branchId.toString())
+        .send({
+          branchId: branchId.toString(),
+          appointmentId: apt._id.toString(),
+          productLines: [{ productId: retailProduct._id.toString(), quantity: 1 }],
+        });
+
+      expect(res.status).toBe(201);
+      const invoice = res.body.data;
+      // Subtotal: 2000 + 1200 = 3200
+      // Membership discounts: 300 (service) + 120 (product) = 420
+      // Manual discount from appointment: 100
+      // Total discount: 520; Payable: 2680
+      expect(invoice.subtotal).toBe(3200);
+      expect(invoice.discountTotal).toBe(520);
+      expect(invoice.payableAmount).toBe(2680);
+
+      const sumLinePayables = invoice.lines.reduce((s, l) => s + l.customerPayable, 0);
+      expect(Number(sumLinePayables.toFixed(2))).toBe(2680);
+    });
+  });
 });
