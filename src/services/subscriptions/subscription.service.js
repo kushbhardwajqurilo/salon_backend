@@ -8,6 +8,7 @@ import {
 import { logger } from "../../utils/logger.js";
 import { Sequence } from "../../models/sequence/sequence.model.js";
 import { Customer } from "../../models/customers/customer.model.js";
+import { membershipService } from "../memberships/membership.service.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import {
   smsQueue,
@@ -1297,7 +1298,7 @@ export class SubscriptionService {
    * service lines, invoices, and expected financial rebilling impact.
    * Modifies no data.
    */
-  async previewCancellationImpact(id, organizationId, userId) {
+  async previewCancellationImpact(id, organizationId, userId, options = {}) {
     const callerSession = options.session || null;
     const subscription = await this.subscriptionRepo.findOne(
       {
@@ -2627,6 +2628,11 @@ export class SubscriptionService {
                 await rebillAudit.save(session ? { session } : undefined);
               }
             }
+            await membershipService.syncUnbilledAppointmentsForCustomer(
+              subscription.customerId,
+              organizationId,
+              { session },
+            );
           },
           { requireTransaction: true },
         );

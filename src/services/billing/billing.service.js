@@ -2755,7 +2755,12 @@ export class BillingService {
         : data.discount !== undefined && data.discount !== null
           ? data.discount
           : appointmentPricingSnapshot
-            ? appointmentPricingSnapshot.discount
+            ? (appointmentPricingSnapshot.manualDiscountAmount ??
+              Math.max(
+                0,
+                (appointmentPricingSnapshot.discount || 0) -
+                  (appointmentPricingSnapshot.membershipDiscountAmount || 0),
+              ))
             : 0;
     let manualDiscount = Number(Number(effectiveDiscountInput || 0).toFixed(2));
     if (manualDiscount < 0) {
