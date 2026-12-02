@@ -417,7 +417,9 @@ class MembershipService {
       organizationId,
       customerId,
       isDeleted: { $ne: true },
-      status: { $in: ["booked", "confirmed", "in_progress", "completed"] },
+      status: {
+        $in: ["scheduled", "booked", "confirmed", "in_progress", "completed"],
+      },
     }).session(session);
 
     if (candidateAppointments.length === 0) return;
@@ -646,7 +648,9 @@ class MembershipService {
       organizationId,
       customerId,
       isDeleted: { $ne: true },
-      status: { $in: ["booked", "confirmed", "in_progress", "completed"] },
+      status: {
+        $in: ["scheduled", "booked", "confirmed", "in_progress", "completed"],
+      },
     }).session(session);
 
     if (candidateAppointments.length === 0) return;
@@ -871,7 +875,9 @@ class MembershipService {
       organizationId,
       customerId,
       isDeleted: { $ne: true },
-      status: { $in: ["booked", "confirmed", "in_progress", "completed"] },
+      status: {
+        $in: ["scheduled", "booked", "confirmed", "in_progress", "completed"],
+      },
     }).session(session);
 
     if (candidateAppointments.length === 0) return;
