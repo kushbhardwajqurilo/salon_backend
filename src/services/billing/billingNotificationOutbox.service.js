@@ -34,6 +34,10 @@ export async function emitBillingOutboxEvent({
         payerCustomerId: resolvedPayer ? String(resolvedPayer) : null,
         beneficiaryCustomerId: resolvedBeneficiary ? String(resolvedBeneficiary) : null,
         amountInPaise: typeof amountInPaise === "number" ? amountInPaise : null,
+        amount:
+          typeof amountInPaise === "number" && Number.isFinite(amountInPaise)
+            ? `₹${(amountInPaise / 100).toFixed(2)}`
+            : null,
         paymentStatus: invoice.paymentStatus || null,
       },
     },

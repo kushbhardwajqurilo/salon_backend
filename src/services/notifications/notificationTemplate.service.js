@@ -215,12 +215,12 @@ const BUILTIN_DEFAULTS = {
     email: {
       subject: "{{brandName}} — Invoice Settled ({{invoiceNumber}})",
       body: "<p>Hello {{customerName}},</p><p>Your invoice <strong>{{invoiceNumber}}</strong> is now fully settled. Thank you for your business!</p>",
-      allowedVariables: ["brandName", "customerName", "invoiceNumber"],
+      allowedVariables: ["brandName", "customerName", "invoiceNumber", "amount"],
     },
     sms: {
       subject: "",
       body: "{{brandName}}: Invoice {{invoiceNumber}} is now fully settled. Thank you!",
-      allowedVariables: ["brandName", "invoiceNumber"],
+      allowedVariables: ["brandName", "invoiceNumber", "amount"],
     },
   },
   "invoice.payment_reversed": {
@@ -597,16 +597,27 @@ export function renderTemplateString(
     if (!allowSet.has(key)) return "";
     const raw = variables[key];
     if (raw === null || raw === undefined) return "";
-    let str = String(raw);
-    if (
-      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(str) &&
-      !Number.isNaN(Date.parse(str))
-    ) {
-      str = new Intl.DateTimeFormat("en-IN", {
-        dateStyle: "medium",
-        timeStyle: "short",
-        timeZone: "Asia/Kolkata",
-      }).format(new Date(str));
+    let str;
+    if (raw instanceof Date) {
+      str = Number.isNaN(raw.getTime())
+        ? ""
+        : new Intl.DateTimeFormat("en-IN", {
+            dateStyle: "medium",
+            timeStyle: "short",
+            timeZone: "Asia/Kolkata",
+          }).format(raw);
+    } else {
+      str = String(raw);
+      if (
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(str) &&
+        !Number.isNaN(Date.parse(str))
+      ) {
+        str = new Intl.DateTimeFormat("en-IN", {
+          dateStyle: "medium",
+          timeStyle: "short",
+          timeZone: "Asia/Kolkata",
+        }).format(new Date(str));
+      }
     }
     return escapeHtmlValues ? escapeHtml(str) : str;
   });
@@ -659,8 +670,19 @@ export async function resolveAndRenderNotificationTemplate({
   const brandName =
     settings?.profile?.displayName || settings?.businessName || "Saloon ERP";
 
+  const resolvedAmount =
+    variables.amount !== undefined &&
+    variables.amount !== null &&
+    variables.amount !== ""
+      ? variables.amount
+      : typeof variables.amountInPaise === "number" &&
+          Number.isFinite(variables.amountInPaise)
+        ? `₹${(variables.amountInPaise / 100).toFixed(2)}`
+        : undefined;
+
   const mergedVars = {
     ...variables,
+    ...(resolvedAmount !== undefined ? { amount: resolvedAmount } : {}),
     brandName,
   };
 
