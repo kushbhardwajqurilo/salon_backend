@@ -169,9 +169,22 @@ export class InventoryService {
     });
 
     let resultBalances = balances;
+    if (options.search && typeof options.search === "string" && options.search.trim()) {
+      const q = options.search.trim().toLowerCase();
+      resultBalances = resultBalances.filter(
+        (b) =>
+          b.productId &&
+          ((b.productId.name && b.productId.name.toLowerCase().includes(q)) ||
+            (b.productId.sku && b.productId.sku.toLowerCase().includes(q))),
+      );
+    }
     if (options.lowStock === "true") {
-      resultBalances = balances.filter(
+      resultBalances = resultBalances.filter(
         (b) => b.productId && b.onHand <= (b.productId.reorderLevel || 0),
+      );
+    } else if (options.lowStock === "false") {
+      resultBalances = resultBalances.filter(
+        (b) => b.productId && b.onHand > (b.productId.reorderLevel || 0),
       );
     }
 

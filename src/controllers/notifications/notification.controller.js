@@ -60,7 +60,21 @@ export const listNotifications = asyncHandler(async (req, res) => {
   if (req.branchId) filter.branchId = req.branchId;
   if (req.query.channel) filter.channel = String(req.query.channel);
   if (req.query.status) filter.status = String(req.query.status);
-  if (req.query.purpose) filter.purpose = String(req.query.purpose);
+  if (req.query.purpose || req.query.event) {
+    filter.purpose = String(req.query.purpose || req.query.event);
+  }
+  if (req.query.search && String(req.query.search).trim()) {
+    const escaped = String(req.query.search)
+      .trim()
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = new RegExp(escaped, "i");
+    filter.$or = [
+      { recipient: regex },
+      { subject: regex },
+      { message: regex },
+      { purpose: regex },
+    ];
+  }
 
   const [items, total] = await Promise.all([
     Notification.find(filter)

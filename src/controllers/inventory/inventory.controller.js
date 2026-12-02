@@ -66,11 +66,11 @@ export const listProducts = async (req, res, next) => {
 export const listBranchStock = async (req, res, next) => {
   try {
     const branchId = req.query.branchId || req.branchId;
-    const { page, limit, lowStock } = req.query;
+    const { page, limit, lowStock, search } = req.query;
     const result = await inventoryService.listBranchStock(
       req.user.organizationId,
       branchId,
-      { page: parseInt(page) || 1, limit: parseInt(limit) || 20, lowStock }
+      { page: parseInt(page) || 1, limit: parseInt(limit) || 20, lowStock, search }
     );
     return sendResponse(res, 200, "Branch stock retrieved successfully", result.balances, result.pagination);
   } catch (error) {
