@@ -71,6 +71,7 @@ describe("Phase 2: Unified Billing Engine & Same-Appointment Upsell Suite", () =
       "billing.checkout",
       "billing.view",
       "billing.void",
+      "billing.attribution.correct",
       "payments.receive",
       "inventory.view",
       "memberships.view",
@@ -744,6 +745,27 @@ describe("Phase 2: Unified Billing Engine & Same-Appointment Upsell Suite", () =
 
       const sumLinePayables = invoice.lines.reduce((s, l) => s + l.customerPayable, 0);
       expect(Number(sumLinePayables.toFixed(2))).toBe(2680);
+
+      // Verify PATCH /attributions succeeds cleanly without ReferenceError
+      const prodLine = invoice.lines.find((l) => l.lineType === "product");
+      const attrRes = await request(app)
+        .patch(`/api/v1/billing/invoices/${invoice._id}/attributions`)
+        .set("Authorization", `Bearer ${token}`)
+        .set("X-Branch-Id", branchId.toString())
+        .send({
+          branchId: branchId.toString(),
+          lineId: prodLine._id.toString(),
+          sourceRole: "seller",
+          staffId: null,
+          reason: "Clear seller attribution before finalization",
+        });
+
+      expect(attrRes.status).toBe(200);
+      expect(attrRes.body.success).toBe(true);
+      const updatedProd = attrRes.body.data.lines.find(
+        (l) => l._id.toString() === prodLine._id.toString(),
+      );
+      expect(updatedProd.attribution.soldBy).toBeNull();
     });
   });
 });

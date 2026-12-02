@@ -3513,14 +3513,6 @@ export class BillingService {
         },
       });
       await auditLog.save({ session });
-
-      await emitBillingOutboxEvent({
-        eventType: "invoice.payment_reversed",
-        invoice: updatedInvoice,
-        operationId: String(payment._id),
-        amountInPaise: Math.round((payment.amount || 0) * 100),
-        session,
-      });
       return invoice;
     });
   }
