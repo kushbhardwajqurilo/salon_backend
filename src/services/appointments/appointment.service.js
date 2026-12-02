@@ -1156,7 +1156,7 @@ export class AppointmentService {
         endAt,
         null,
         registeredServiceIds,
-        { allowAfterHours: Boolean(payload.allowAfterHours) },
+        { allowAfterHours: Boolean(data.allowAfterHours) },
       );
     }
 
