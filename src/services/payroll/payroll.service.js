@@ -425,6 +425,15 @@ export class PayrollService {
     }
 
     const calculatedRecords = [];
+    const skippedStaff = [];
+    const recordSkip = (staff, reason) => {
+      skippedStaff.push({
+        staffId: staff._id.toString(),
+        name: staff.name,
+        staffCode: staff.staffCode || null,
+        reason,
+      });
+    };
 
     for (const staff of staffList) {
       // 1. Determine staff's primary branch
@@ -438,11 +447,13 @@ export class PayrollService {
 
       // Filter by branchId if specified
       if (branchId && assignedBranchId && assignedBranchId.toString() !== branchId.toString()) {
+        recordSkip(staff, "Primary branch is different from the selected payroll branch");
         continue;
       }
 
       if (!assignedBranchId) {
         // Cannot process payroll without branch cost-center ownership
+        recordSkip(staff, "No active branch assignment found");
         continue;
       }
 
@@ -458,6 +469,7 @@ export class PayrollService {
       if (existingRecord) {
         if (existingRecord.status === "paid"
           || existingRecord.manualPaymentStatus === "recorded") {
+          recordSkip(staff, "Payroll already paid or manual payment recorded for this period");
           continue;
         }
         if (existingRecord.status === "approved") {
@@ -522,7 +534,6 @@ export class PayrollService {
         evaluationType: "ATTENDANCE_BONUS",
         status: "finalized",
         bonusAwardedInPaise: { $gt: 0 },
-        ...branchCondition(branchId),
       }).select("_id bonusAwardedInPaise").lean();
       const attendanceIncentiveAmountInPaise = approvedIncentiveEvaluations.reduce(
         (total, evaluation) => total + evaluation.bonusAwardedInPaise,
@@ -534,10 +545,11 @@ export class PayrollService {
       const incentiveEvaluationIds = approvedIncentiveEvaluations.map(
         (evaluation) => evaluation._id,
       );
+      // Consolidate all-branch commissions into the staff member's primary-branch payslip
       const commissionLedger = await getCommissionLedgerSnapshot({
         organizationId,
         staffId: staff._id,
-        branchId,
+        branchId: null,
         startDate: period.startDate,
         endDate: period.endDate,
       });
@@ -556,7 +568,8 @@ export class PayrollService {
       });
 
       if (!salaryStructure) {
-        // Staff has no salary structure configured; skip or flag
+        // Staff has no salary structure configured; skip and report
+        recordSkip(staff, "No active salary structure configured for this period");
         continue;
       }
 
@@ -912,7 +925,7 @@ export class PayrollService {
         },
         incentiveEvaluationIds,
         incentiveAmountInPaise,
-        incentiveLedgerScopeBranchId: branchId || null,
+        incentiveLedgerScopeBranchId: null,
         incentiveLedgerEntries: commissionLedger.entries,
         incentiveLedgerEntryIds: commissionLedger.ledgerEntryIds,
         incentiveLedgerClawbackEntryIds: commissionLedger.clawbackEntryIds,
@@ -959,6 +972,10 @@ export class PayrollService {
       calculatedRecords.push(record);
     }
 
+    Object.defineProperty(calculatedRecords, "skippedStaff", {
+      value: skippedStaff,
+      enumerable: false,
+    });
     return calculatedRecords;
   }
 

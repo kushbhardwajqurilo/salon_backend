@@ -139,6 +139,7 @@ export class PayrollController {
     res.status(200).json({
       success: true,
       data: records,
+      skippedStaff: records.skippedStaff || [],
       message: `Calculated payroll for ${records.length} staff member(s)`,
     });
   });
