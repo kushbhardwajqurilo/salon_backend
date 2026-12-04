@@ -405,75 +405,82 @@ class MembershipService {
     organizationId,
     userId,
   ) {
-    const membership = await CustomerMembership.findOne({
-      $or: [{ _id: membershipId }, { "members._id": membershipId }],
-      organizationId,
-      isDeleted: false,
-    });
-
-    if (!membership) {
-      throw new AppError("Customer membership not found", 404);
-    }
-
-    const matchedSubMember =
-      membership._id.toString() !== membershipId.toString() &&
-      Array.isArray(membership.members)
-        ? membership.members.find(
-            (m) => m._id && m._id.toString() === membershipId.toString(),
-          )
-        : null;
-
-    if (matchedSubMember && !matchedSubMember.isPrimary) {
-      if (matchedSubMember.status === "cancelled") {
-        throw new AppError("Beneficiary is already cancelled", 400);
-      }
-      matchedSubMember.status = "cancelled";
-      await membership.save();
-      await this.syncUnbilledAppointmentsForCustomer(
-        matchedSubMember.customerId,
+    return runInTransaction(async (session) => {
+      const membership = await CustomerMembership.findOne({
+        $or: [{ _id: membershipId }, { "members._id": membershipId }],
         organizationId,
+        isDeleted: false,
+      }).session(session);
+
+      if (!membership) {
+        throw new AppError("Customer membership not found", 404);
+      }
+
+      const matchedSubMember =
+        membership._id.toString() !== membershipId.toString() &&
+        Array.isArray(membership.members)
+          ? membership.members.find(
+              (m) => m._id && m._id.toString() === membershipId.toString(),
+            )
+          : null;
+
+      if (matchedSubMember && !matchedSubMember.isPrimary) {
+        if (matchedSubMember.status === "cancelled") {
+          throw new AppError("Beneficiary is already cancelled", 400);
+        }
+        matchedSubMember.status = "cancelled";
+        await membership.save({ session });
+        await this.syncUnbilledAppointmentsForCustomer(
+          matchedSubMember.customerId,
+          organizationId,
+          { session },
+        );
+        return membership;
+      }
+
+      if (membership.status === "cancelled") {
+        throw new AppError("Membership is already cancelled", 400);
+      }
+
+      membership.status = "cancelled";
+      membership.cancelledAt = new Date();
+      membership.cancelledBy = userId;
+      membership.cancellationReason = reason;
+      if (Array.isArray(membership.members)) {
+        membership.members.forEach((m) => {
+          m.status = "cancelled";
+        });
+      }
+
+      await membership.save({ session });
+
+      if (membership.invoiceId) {
+        const linkedInvoice = await Invoice.findOne({
+          _id: membership.invoiceId,
+          organizationId,
+        }).session(session);
+        if (
+          linkedInvoice &&
+          linkedInvoice.paymentStatus === "unpaid" &&
+          linkedInvoice.status !== "cancelled" &&
+          (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
+          (!linkedInvoice.subscriptionLines ||
+            linkedInvoice.subscriptionLines.length === 0) &&
+          (!linkedInvoice.membershipLines ||
+            linkedInvoice.membershipLines.length <= 1)
+        ) {
+          linkedInvoice.status = "cancelled";
+          await linkedInvoice.save({ session });
+        }
+      }
+
+      await this.syncUnbilledAppointmentsForMembership(
+        membership,
+        organizationId,
+        { session },
       );
       return membership;
-    }
-
-    if (membership.status === "cancelled") {
-      throw new AppError("Membership is already cancelled", 400);
-    }
-
-    membership.status = "cancelled";
-    membership.cancelledAt = new Date();
-    membership.cancelledBy = userId;
-    membership.cancellationReason = reason;
-    if (Array.isArray(membership.members)) {
-      membership.members.forEach((m) => {
-        m.status = "cancelled";
-      });
-    }
-
-    await membership.save();
-
-    if (membership.invoiceId) {
-      const linkedInvoice = await Invoice.findOne({
-        _id: membership.invoiceId,
-        organizationId,
-      });
-      if (
-        linkedInvoice &&
-        linkedInvoice.paymentStatus === "unpaid" &&
-        linkedInvoice.status !== "cancelled" &&
-        (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
-        (!linkedInvoice.subscriptionLines ||
-          linkedInvoice.subscriptionLines.length === 0) &&
-        (!linkedInvoice.membershipLines ||
-          linkedInvoice.membershipLines.length <= 1)
-      ) {
-        linkedInvoice.status = "cancelled";
-        await linkedInvoice.save();
-      }
-    }
-
-    await this.syncUnbilledAppointmentsForMembership(membership, organizationId);
-    return membership;
+    });
   }
 
   async syncUnbilledAppointmentsForMembership(
