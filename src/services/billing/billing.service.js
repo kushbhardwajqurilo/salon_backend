@@ -3148,6 +3148,16 @@ export class BillingService {
           }
           createdMemberships.push(newMembership);
 
+          const { membershipService } =
+            await import("../memberships/membership.service.js");
+          for (const bId of beneficiaryIds) {
+            await membershipService.syncUnbilledAppointmentsForCustomer(
+              bId,
+              organizationId,
+              { session },
+            );
+          }
+
           if (createdMemberships.length > 0) {
             const firstMembership = createdMemberships[0];
             mLine.customerMembershipId = firstMembership._id;
@@ -6188,6 +6198,21 @@ export class BillingService {
                   (em.notes ? em.notes + "; " : "") +
                   `Activated upon payment of Invoice #${updatedInvoice.invoiceNumber}`;
                 await em.save({ session });
+                const { membershipService } =
+                  await import("../memberships/membership.service.js");
+                const memberIdsToSync =
+                  Array.isArray(em.members) && em.members.length > 0
+                    ? em.members
+                        .filter((m) => m.status === "active")
+                        .map((m) => m.customerId)
+                    : [em.customerId];
+                for (const bId of memberIdsToSync) {
+                  await membershipService.syncUnbilledAppointmentsForCustomer(
+                    bId,
+                    organizationId,
+                    { session },
+                  );
+                }
               }
             }
             const firstMembership = existingMemberships[0];
@@ -6290,6 +6315,16 @@ export class BillingService {
 
               await newMembership.save({ session });
               createdMemberships.push(newMembership);
+
+          const { membershipService } =
+            await import("../memberships/membership.service.js");
+          for (const bId of beneficiaryIds) {
+            await membershipService.syncUnbilledAppointmentsForCustomer(
+              bId,
+              organizationId,
+              { session },
+            );
+          }
               allCreatedMemberships.push(newMembership);
             }
 
