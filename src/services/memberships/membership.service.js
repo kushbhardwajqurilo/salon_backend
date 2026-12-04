@@ -1560,6 +1560,11 @@ class MembershipService {
       }
 
       await referenceMembership.save({ session });
+      await this.syncUnbilledAppointmentsForCustomer(
+        candidateCustomer._id,
+        organizationId,
+        { session },
+      );
       return referenceMembership;
     });
   }
@@ -1928,6 +1933,11 @@ class MembershipService {
       });
 
       await newMembership.save({ session });
+      for (const bId of uniqueBeneficiaryIds) {
+        await this.syncUnbilledAppointmentsForCustomer(bId, organizationId, {
+          session,
+        });
+      }
       const createdMemberships = [newMembership];
 
       // 7. Generate unified invoice if billImmediately is requested (or if branch context is available)
