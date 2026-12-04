@@ -451,6 +451,27 @@ class MembershipService {
     }
 
     await membership.save();
+
+    if (membership.invoiceId) {
+      const linkedInvoice = await Invoice.findOne({
+        _id: membership.invoiceId,
+        organizationId,
+      });
+      if (
+        linkedInvoice &&
+        linkedInvoice.paymentStatus === "unpaid" &&
+        linkedInvoice.status !== "cancelled" &&
+        (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
+        (!linkedInvoice.subscriptionLines ||
+          linkedInvoice.subscriptionLines.length === 0) &&
+        (!linkedInvoice.membershipLines ||
+          linkedInvoice.membershipLines.length <= 1)
+      ) {
+        linkedInvoice.status = "cancelled";
+        await linkedInvoice.save();
+      }
+    }
+
     await this.syncUnbilledAppointmentsForCustomer(
       membership.customerId,
       organizationId,
@@ -672,6 +693,27 @@ class MembershipService {
     membership.suspensionReason = reason;
 
     await membership.save();
+
+    if (membership.invoiceId) {
+      const linkedInvoice = await Invoice.findOne({
+        _id: membership.invoiceId,
+        organizationId,
+      });
+      if (
+        linkedInvoice &&
+        linkedInvoice.paymentStatus === "unpaid" &&
+        linkedInvoice.status !== "cancelled" &&
+        (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
+        (!linkedInvoice.subscriptionLines ||
+          linkedInvoice.subscriptionLines.length === 0) &&
+        (!linkedInvoice.membershipLines ||
+          linkedInvoice.membershipLines.length <= 1)
+      ) {
+        linkedInvoice.status = "cancelled";
+        await linkedInvoice.save();
+      }
+    }
+
     await this.syncUnbilledAppointmentsForCustomer(
       membership.customerId,
       organizationId,
@@ -682,6 +724,27 @@ class MembershipService {
     membership.suspensionReason = reason;
 
     await membership.save();
+
+    if (membership.invoiceId) {
+      const linkedInvoice = await Invoice.findOne({
+        _id: membership.invoiceId,
+        organizationId,
+      });
+      if (
+        linkedInvoice &&
+        linkedInvoice.paymentStatus === "unpaid" &&
+        linkedInvoice.status !== "cancelled" &&
+        (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
+        (!linkedInvoice.subscriptionLines ||
+          linkedInvoice.subscriptionLines.length === 0) &&
+        (!linkedInvoice.membershipLines ||
+          linkedInvoice.membershipLines.length <= 1)
+      ) {
+        linkedInvoice.status = "cancelled";
+        await linkedInvoice.save();
+      }
+    }
+
     await this.syncUnbilledAppointmentsForCustomer(
       membership.customerId,
       organizationId,
@@ -909,6 +972,27 @@ class MembershipService {
     membership.suspensionReason = null;
 
     await membership.save();
+
+    if (membership.invoiceId) {
+      const linkedInvoice = await Invoice.findOne({
+        _id: membership.invoiceId,
+        organizationId,
+      });
+      if (
+        linkedInvoice &&
+        linkedInvoice.paymentStatus === "unpaid" &&
+        linkedInvoice.status !== "cancelled" &&
+        (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
+        (!linkedInvoice.subscriptionLines ||
+          linkedInvoice.subscriptionLines.length === 0) &&
+        (!linkedInvoice.membershipLines ||
+          linkedInvoice.membershipLines.length <= 1)
+      ) {
+        linkedInvoice.status = "cancelled";
+        await linkedInvoice.save();
+      }
+    }
+
     await this.syncUnbilledAppointmentsForCustomer(
       membership.customerId,
       organizationId,
