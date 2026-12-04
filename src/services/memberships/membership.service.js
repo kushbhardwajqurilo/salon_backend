@@ -406,13 +406,34 @@ class MembershipService {
     userId,
   ) {
     const membership = await CustomerMembership.findOne({
-      _id: membershipId,
+      $or: [{ _id: membershipId }, { "members._id": membershipId }],
       organizationId,
       isDeleted: false,
     });
 
     if (!membership) {
       throw new AppError("Customer membership not found", 404);
+    }
+
+    const matchedSubMember =
+      membership._id.toString() !== membershipId.toString() &&
+      Array.isArray(membership.members)
+        ? membership.members.find(
+            (m) => m._id && m._id.toString() === membershipId.toString(),
+          )
+        : null;
+
+    if (matchedSubMember && !matchedSubMember.isPrimary) {
+      if (matchedSubMember.status === "cancelled") {
+        throw new AppError("Beneficiary is already cancelled", 400);
+      }
+      matchedSubMember.status = "cancelled";
+      await membership.save();
+      await this.syncUnbilledAppointmentsForCustomer(
+        matchedSubMember.customerId,
+        organizationId,
+      );
+      return membership;
     }
 
     if (membership.status === "cancelled") {
@@ -423,6 +444,11 @@ class MembershipService {
     membership.cancelledAt = new Date();
     membership.cancelledBy = userId;
     membership.cancellationReason = reason;
+    if (Array.isArray(membership.members)) {
+      membership.members.forEach((m) => {
+        m.status = "cancelled";
+      });
+    }
 
     await membership.save();
     await this.syncUnbilledAppointmentsForCustomer(
@@ -1187,7 +1213,7 @@ class MembershipService {
     // 3. Prioritize latest purchase/created membership
     const andConditions = [
       {
-        $or: [{ customerId }, { payerCustomerId: customerId }],
+        $or: [{ customerId }, { "members.customerId": customerId }],
       },
     ];
 
@@ -1794,7 +1820,7 @@ class MembershipService {
 
       const newMembership = new CustomerMembership({
         organizationId,
-        customerId: payer._id,
+        customerId: uniqueBeneficiaryIds[0],
         payerCustomerId: payer._id,
         membershipPurchaseId,
         membershipPlanId: plan._id,

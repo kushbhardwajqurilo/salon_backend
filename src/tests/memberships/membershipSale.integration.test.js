@@ -189,16 +189,18 @@ describe("Membership Standalone Sale & Audit Trail Integration Tests", () => {
 
     expect(res.status).toBe(201);
     expect(res.body.success).toBe(true);
-    expect(res.body.data.customerMemberships).toHaveLength(2);
+    expect(res.body.data.customerMemberships).toHaveLength(1);
+    expect(res.body.data.customerMemberships[0].members).toHaveLength(2);
 
     const purchaseId = res.body.data.membershipPurchaseId;
     expect(purchaseId).toBeDefined();
 
-    // Verify persisted CustomerMembership records
+    // Verify persisted CustomerMembership record (single-document model)
     const memberships = await CustomerMembership.find({ membershipPurchaseId: purchaseId });
-    expect(memberships).toHaveLength(2);
+    expect(memberships).toHaveLength(1);
     expect(memberships[0].status).toBe("pending_payment");
-    expect(memberships[1].status).toBe("pending_payment");
+    expect(memberships[0].members).toHaveLength(2);
+    expect(memberships[0].members.every((m) => m.status === "pending_payment")).toBe(true);
     expect(memberships[0].payerCustomerId.toString()).toBe(payerCustomer._id.toString());
 
     // Verify linked invoice exists
@@ -368,10 +370,10 @@ describe("Membership Standalone Sale & Audit Trail Integration Tests", () => {
       ownerUser._id
     );
 
-    // Verify both memberships transitioned to active without creating duplicates
+    // Verify membership transitioned to active without creating duplicates
     mems = await CustomerMembership.find({ membershipPurchaseId: purchaseId });
-    expect(mems).toHaveLength(2);
-    expect(mems.every((m) => m.status === "active")).toBe(true);
+    expect(mems).toHaveLength(1);
+    expect(mems[0].status).toBe("active");
   });
 
   it("9. Enforces temporal validity and branch scope: future-dated and expired memberships do NOT grant benefits in billing or membership services", async () => {
