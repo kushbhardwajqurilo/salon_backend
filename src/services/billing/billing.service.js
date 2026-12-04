@@ -6170,6 +6170,13 @@ export class BillingService {
             for (const em of existingMemberships) {
               if (em.status === "pending_payment") {
                 em.status = "active";
+                if (Array.isArray(em.members)) {
+                  em.members.forEach((m) => {
+                    if (m.status === "pending_payment") {
+                      m.status = "active";
+                    }
+                  });
+                }
                 em.notes =
                   (em.notes ? em.notes + "; " : "") +
                   `Activated upon payment of Invoice #${updatedInvoice.invoiceNumber}`;
