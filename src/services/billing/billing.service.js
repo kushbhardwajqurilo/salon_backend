@@ -2209,7 +2209,14 @@ export class BillingService {
       const now = new Date(Date.now());
       const candidateCmQuery = {
         organizationId,
-        customerId: targetCustomerId,
+        $and: [
+          {
+            $or: [
+              { customerId: targetCustomerId },
+              { "members.customerId": targetCustomerId },
+            ],
+          },
+        ],
         status: { $in: ["active", "pending_payment"] },
         startDate: { $lte: now },
         endDate: { $gte: now },
@@ -2217,11 +2224,13 @@ export class BillingService {
       };
 
       if (branchId) {
-        candidateCmQuery.$or = [
-          { permittedBranchIds: { $exists: false } },
-          { permittedBranchIds: { $size: 0 } },
-          { permittedBranchIds: branchId },
-        ];
+        candidateCmQuery.$and.push({
+          $or: [
+            { permittedBranchIds: { $exists: false } },
+            { permittedBranchIds: { $size: 0 } },
+            { permittedBranchIds: branchId },
+          ],
+        });
       }
 
       let cmFindQuery = CustomerMembership.find(candidateCmQuery).sort({

@@ -2,6 +2,66 @@ import mongoose from "mongoose";
 import { auditPlugin } from "../../database/plugins/audit.js";
 import { sourceAttributionSchema } from "../staff/staffAttribution.schema.js";
 
+const membershipMemberSchema = new mongoose.Schema(
+  {
+    customerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Customer",
+      required: true,
+    },
+    status: {
+      type: String,
+      enum: ["pending_payment", "active", "suspended", "expired", "cancelled"],
+      default: "pending_payment",
+    },
+    isPrimary: {
+      type: Boolean,
+      default: false,
+    },
+    permittedBranchIds: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "Branch",
+      },
+    ],
+    benefits: {
+      serviceDiscountPercentage: { type: Number },
+      productDiscountPercentage: { type: Number },
+      complimentaryPerks: { type: [String] },
+      eligibleServiceCategoryIds: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "ServiceCategory",
+        },
+      ],
+      eligibleServiceIds: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "Service",
+        },
+      ],
+      excludedServiceCategoryIds: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "ServiceCategory",
+        },
+      ],
+      excludedServiceIds: [
+        {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "Service",
+        },
+      ],
+    },
+    notes: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+  },
+  { _id: true }
+);
+
 const customerMembershipSchema = new mongoose.Schema(
   {
     organizationId: {
@@ -177,6 +237,10 @@ const customerMembershipSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+    members: {
+      type: [membershipMemberSchema],
+      default: [],
+    },
     isDeleted: {
       type: Boolean,
       default: false,
@@ -191,6 +255,7 @@ const customerMembershipSchema = new mongoose.Schema(
 // Indexes for tenant isolation and quick active lookup
 customerMembershipSchema.index({ organizationId: 1, membershipCode: 1 }, { unique: true });
 customerMembershipSchema.index({ organizationId: 1, customerId: 1, status: 1 });
+customerMembershipSchema.index({ organizationId: 1, "members.customerId": 1, status: 1 });
 customerMembershipSchema.index({ organizationId: 1, payerCustomerId: 1 });
 customerMembershipSchema.index({ organizationId: 1, membershipPurchaseId: 1 });
 customerMembershipSchema.index({ organizationId: 1, endDate: 1, status: 1 });

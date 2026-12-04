@@ -304,10 +304,41 @@ class MembershipService {
       query.membershipPlanId = filter.membershipPlanId;
     }
     if (filter.search) {
-      query.$or = [
-        { membershipCode: { $regex: filter.search, $options: "i" } },
-        { "planSnapshot.name": { $regex: filter.search, $options: "i" } },
+      const searchRegex = new RegExp(
+        filter.search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        "i",
+      );
+      const matchingCustomers = await Customer.find({
+        organizationId,
+        isDeleted: false,
+        $or: [
+          { name: searchRegex },
+          { phone: searchRegex },
+          { email: searchRegex },
+        ],
+      })
+        .select("_id")
+        .lean();
+      const matchingCustomerIds = matchingCustomers.map((c) => c._id);
+
+      const searchOr = [
+        { membershipCode: searchRegex },
+        { "planSnapshot.name": searchRegex },
       ];
+      if (matchingCustomerIds.length > 0) {
+        searchOr.push(
+          { customerId: { $in: matchingCustomerIds } },
+          { payerCustomerId: { $in: matchingCustomerIds } },
+          { "members.customerId": { $in: matchingCustomerIds } },
+        );
+      }
+
+      if (query.$or) {
+        query.$and = [{ $or: query.$or }, { $or: searchOr }];
+        delete query.$or;
+      } else {
+        query.$or = searchOr;
+      }
     }
 
     const page = Math.max(1, parseInt(filter.page, 10) || 1);
@@ -318,6 +349,7 @@ class MembershipService {
       CustomerMembership.find(query)
         .populate("customerId", "name phone email")
         .populate("payerCustomerId", "name phone email")
+        .populate("members.customerId", "name phone email")
         .populate("membershipPlanId", "name code tier price maxBeneficiaries")
         .populate(
           "invoiceId",
@@ -1332,14 +1364,26 @@ class MembershipService {
         );
       }
 
-      // 2. Fetch all memberships sharing this membershipPurchaseId
-      const purchaseId = referenceMembership.membershipPurchaseId;
-      const enrolledMembers = await CustomerMembership.find({
-        organizationId,
-        membershipPurchaseId: purchaseId,
-        isDeleted: false,
-        status: { $in: ["active", "pending_payment", "suspended"] },
-      }).session(session);
+      // 2. Build embedded members array from existing members (or root doc if legacy)
+      const existingMembers =
+        Array.isArray(referenceMembership.members) &&
+        referenceMembership.members.length > 0
+          ? referenceMembership.members
+          : [
+              {
+                customerId: referenceMembership.customerId,
+                status: referenceMembership.status,
+                isPrimary: true,
+                permittedBranchIds:
+                  referenceMembership.permittedBranchIds || [],
+                benefits: referenceMembership.planSnapshot?.benefits,
+                notes: referenceMembership.notes || "",
+              },
+            ];
+
+      const activeMembers = existingMembers.filter((m) =>
+        ["active", "pending_payment", "suspended"].includes(m.status),
+      );
 
       // 3. Resolve max capacity from planSnapshot or original plan
       let maxCapacity = referenceMembership.planSnapshot?.maxBeneficiaries;
@@ -1351,9 +1395,9 @@ class MembershipService {
       }
 
       // Check capacity
-      if (enrolledMembers.length >= maxCapacity) {
+      if (activeMembers.length >= maxCapacity) {
         throw new AppError(
-          `Membership capacity reached (${enrolledMembers.length} of ${maxCapacity} members). Cannot add more beneficiaries.`,
+          `Membership capacity reached (${activeMembers.length} of ${maxCapacity} members). Cannot add more beneficiaries.`,
           400,
         );
       }
@@ -1369,8 +1413,8 @@ class MembershipService {
         throw new AppError("Customer to add not found in organization", 404);
       }
 
-      // 5. Prevent duplicate customer within the same membership purchase
-      const alreadyEnrolled = enrolledMembers.some(
+      // 5. Prevent duplicate customer within the same membership
+      const alreadyEnrolled = activeMembers.some(
         (m) => m.customerId.toString() === customerId.toString(),
       );
       if (alreadyEnrolled) {
@@ -1380,10 +1424,6 @@ class MembershipService {
         );
       }
 
-      // 6. Inherit planSnapshot, dates, branches and payer from reference membership
-      const newIndex = enrolledMembers.length + 1;
-      const memCode = `MEM-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}-${newIndex}`;
-
       const effectiveBenefits = benefitsOverride
         ? {
             ...referenceMembership.planSnapshot.benefits,
@@ -1391,32 +1431,26 @@ class MembershipService {
           }
         : referenceMembership.planSnapshot.benefits;
 
-      const newBeneficiaryMembership = new CustomerMembership({
-        organizationId,
+      const newMemberEntry = {
         customerId: candidateCustomer._id,
-        payerCustomerId: referenceMembership.payerCustomerId,
-        membershipPurchaseId: purchaseId,
-        membershipPlanId: referenceMembership.membershipPlanId,
-        attribution: referenceMembership.attribution || {},
-        membershipCode: memCode,
-        planSnapshot: {
-          name: referenceMembership.planSnapshot.name,
-          tier: referenceMembership.planSnapshot.tier || "Standard",
-          price: referenceMembership.planSnapshot.price || 0,
-          validityMonths: referenceMembership.planSnapshot.validityMonths || 12,
-          maxBeneficiaries: maxCapacity,
-          benefits: effectiveBenefits,
-        },
-        status: referenceMembership.status, // matches primary status (active or pending_payment)
-        startDate: referenceMembership.startDate,
-        endDate: referenceMembership.endDate,
+        status: referenceMembership.status,
+        isPrimary: false,
         permittedBranchIds: referenceMembership.permittedBranchIds || [],
-        invoiceId: referenceMembership.invoiceId || null,
-        notes: `Beneficiary added to membership purchase #${purchaseId.toString().slice(-6)} by user #${userId}`,
-      });
+        benefits: effectiveBenefits,
+        notes: `Beneficiary added by user #${userId}`,
+      };
 
-      await newBeneficiaryMembership.save({ session });
-      return newBeneficiaryMembership;
+      if (
+        !Array.isArray(referenceMembership.members) ||
+        referenceMembership.members.length === 0
+      ) {
+        referenceMembership.members = [...existingMembers, newMemberEntry];
+      } else {
+        referenceMembership.members.push(newMemberEntry);
+      }
+
+      await referenceMembership.save({ session });
+      return referenceMembership;
     });
   }
 
@@ -1430,21 +1464,65 @@ class MembershipService {
       _id: membershipId,
       organizationId,
       isDeleted: false,
-    });
+    })
+      .populate("customerId", "name phone email")
+      .populate("payerCustomerId", "name phone email")
+      .populate("members.customerId", "name phone email")
+      .populate("planSnapshot.benefits.eligibleServiceIds", "name")
+      .populate("planSnapshot.benefits.eligibleServiceCategoryIds", "name")
+      .populate("planSnapshot.benefits.excludedServiceIds", "name")
+      .populate("planSnapshot.benefits.excludedServiceCategoryIds", "name")
+      .populate("members.benefits.eligibleServiceIds", "name")
+      .populate("members.benefits.eligibleServiceCategoryIds", "name")
+      .populate("members.benefits.excludedServiceIds", "name")
+      .populate("members.benefits.excludedServiceCategoryIds", "name");
 
     if (!target) {
       throw new AppError("Customer membership not found", 404);
     }
 
     const purchaseId = target.membershipPurchaseId;
-    const allMembers = await CustomerMembership.find({
-      organizationId,
-      membershipPurchaseId: purchaseId,
-      isDeleted: false,
-    })
-      .populate("customerId", "name phone email")
-      .populate("payerCustomerId", "name phone email")
-      .sort({ createdAt: 1 });
+    let allMembers = [];
+
+    if (Array.isArray(target.members) && target.members.length > 0) {
+      allMembers = target.members.map((m) => ({
+        _id: m._id || target._id,
+        id: (m._id || target._id).toString(),
+        customerId: m.customerId,
+        payerCustomerId: target.payerCustomerId,
+        membershipPurchaseId: purchaseId,
+        membershipPlanId: target.membershipPlanId,
+        attribution: target.attribution,
+        membershipCode: target.membershipCode,
+        status: m.status || target.status,
+        isPrimary: m.isPrimary,
+        startDate: target.startDate,
+        endDate: target.endDate,
+        permittedBranchIds: m.permittedBranchIds?.length
+          ? m.permittedBranchIds
+          : target.permittedBranchIds,
+        invoiceId: target.invoiceId,
+        notes: m.notes || target.notes,
+        planSnapshot: {
+          ...target.planSnapshot,
+          benefits: m.benefits || target.planSnapshot?.benefits,
+        },
+      }));
+    } else {
+      allMembers = await CustomerMembership.find({
+        organizationId,
+        membershipPurchaseId: purchaseId,
+        isDeleted: false,
+      })
+        .populate("customerId", "name phone email")
+        .populate("payerCustomerId", "name phone email")
+        .populate("members.customerId", "name phone email")
+        .populate("planSnapshot.benefits.eligibleServiceIds", "name")
+        .populate("planSnapshot.benefits.eligibleServiceCategoryIds", "name")
+        .populate("planSnapshot.benefits.excludedServiceIds", "name")
+        .populate("planSnapshot.benefits.excludedServiceCategoryIds", "name")
+        .sort({ createdAt: 1 });
+    }
 
     const activeOrEnrolled = allMembers.filter((m) =>
       ["active", "pending_payment", "suspended"].includes(m.status),
@@ -1696,14 +1774,7 @@ class MembershipService {
       const initialStatus =
         Number(plan.price) > 0 ? "pending_payment" : "active";
       const membershipPurchaseId = new mongoose.Types.ObjectId();
-      const createdMemberships = [];
-
-      for (let i = 0; i < uniqueBeneficiaryIds.length; i++) {
-        const bId = uniqueBeneficiaryIds[i];
-        const memCode =
-          uniqueBeneficiaryIds.length === 1
-            ? baseMembershipCode
-            : `${baseMembershipCode}-${i + 1}`;
+      const membersPayload = uniqueBeneficiaryIds.map((bId, i) => {
         const overrideConfig = Array.isArray(beneficiaryOverrides)
           ? beneficiaryOverrides.find(
               (o) =>
@@ -1711,34 +1782,43 @@ class MembershipService {
                 bId.toString(),
             )
           : null;
-        const effectiveBenefits = overrideConfig?.benefits || plan.benefits;
-
-        const newMembership = new CustomerMembership({
-          organizationId,
+        return {
           customerId: bId,
-          payerCustomerId: payer._id,
-          membershipPurchaseId,
-          membershipPlanId: plan._id,
-          attribution: { soldBy },
-          membershipCode: memCode,
-          planSnapshot: {
-            name: plan.name,
-            tier: plan.tier || "Standard",
-            price: Number(plan.price),
-            validityMonths: plan.validityMonths || 12,
-            maxBeneficiaries: maxBeneficiaries,
-            benefits: effectiveBenefits,
-          },
           status: initialStatus,
-          startDate,
-          endDate,
+          isPrimary: bId.toString() === payer._id.toString() || i === 0,
           permittedBranchIds: plan.permittedBranchIds || [],
-          notes: notes || `Membership sold for ${plan.name} (${memCode})`,
-        });
+          benefits: overrideConfig?.benefits || plan.benefits,
+          notes: notes || "",
+        };
+      });
 
-        await newMembership.save({ session });
-        createdMemberships.push(newMembership);
-      }
+      const newMembership = new CustomerMembership({
+        organizationId,
+        customerId: payer._id,
+        payerCustomerId: payer._id,
+        membershipPurchaseId,
+        membershipPlanId: plan._id,
+        attribution: { soldBy },
+        membershipCode: baseMembershipCode,
+        planSnapshot: {
+          name: plan.name,
+          tier: plan.tier || "Standard",
+          price: Number(plan.price),
+          validityMonths: plan.validityMonths || 12,
+          maxBeneficiaries: maxBeneficiaries,
+          benefits: plan.benefits,
+        },
+        status: initialStatus,
+        startDate,
+        endDate,
+        permittedBranchIds: plan.permittedBranchIds || [],
+        members: membersPayload,
+        notes:
+          notes || `Membership sold for ${plan.name} (${baseMembershipCode})`,
+      });
+
+      await newMembership.save({ session });
+      const createdMemberships = [newMembership];
 
       // 7. Generate unified invoice if billImmediately is requested (or if branch context is available)
       let invoice = null;
