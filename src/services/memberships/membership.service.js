@@ -472,10 +472,19 @@ class MembershipService {
       }
     }
 
-    await this.syncUnbilledAppointmentsForCustomer(
-      membership.customerId,
-      organizationId,
-    );
+    const customerIdsToSync =
+      Array.isArray(membership.members) && membership.members.length > 0
+        ? [
+            ...new Set(
+              [membership.customerId, ...membership.members.map((m) => m.customerId)]
+                .filter(Boolean)
+                .map((id) => id.toString()),
+            ),
+          ]
+        : [membership.customerId];
+    for (const cId of customerIdsToSync) {
+      await this.syncUnbilledAppointmentsForCustomer(cId, organizationId);
+    }
     return membership;
   }
 
@@ -714,10 +723,19 @@ class MembershipService {
       }
     }
 
-    await this.syncUnbilledAppointmentsForCustomer(
-      membership.customerId,
-      organizationId,
-    );
+    const customerIdsToSync =
+      Array.isArray(membership.members) && membership.members.length > 0
+        ? [
+            ...new Set(
+              [membership.customerId, ...membership.members.map((m) => m.customerId)]
+                .filter(Boolean)
+                .map((id) => id.toString()),
+            ),
+          ]
+        : [membership.customerId];
+    for (const cId of customerIdsToSync) {
+      await this.syncUnbilledAppointmentsForCustomer(cId, organizationId);
+    }
     return membership;
     membership.suspendedAt = new Date();
     membership.suspendedBy = userId;
@@ -745,10 +763,19 @@ class MembershipService {
       }
     }
 
-    await this.syncUnbilledAppointmentsForCustomer(
-      membership.customerId,
-      organizationId,
-    );
+    const customerIdsToSync =
+      Array.isArray(membership.members) && membership.members.length > 0
+        ? [
+            ...new Set(
+              [membership.customerId, ...membership.members.map((m) => m.customerId)]
+                .filter(Boolean)
+                .map((id) => id.toString()),
+            ),
+          ]
+        : [membership.customerId];
+    for (const cId of customerIdsToSync) {
+      await this.syncUnbilledAppointmentsForCustomer(cId, organizationId);
+    }
     return membership;
   }
 
@@ -993,10 +1020,19 @@ class MembershipService {
       }
     }
 
-    await this.syncUnbilledAppointmentsForCustomer(
-      membership.customerId,
-      organizationId,
-    );
+    const customerIdsToSync =
+      Array.isArray(membership.members) && membership.members.length > 0
+        ? [
+            ...new Set(
+              [membership.customerId, ...membership.members.map((m) => m.customerId)]
+                .filter(Boolean)
+                .map((id) => id.toString()),
+            ),
+          ]
+        : [membership.customerId];
+    for (const cId of customerIdsToSync) {
+      await this.syncUnbilledAppointmentsForCustomer(cId, organizationId);
+    }
     return membership;
   }
 
