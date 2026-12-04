@@ -1153,22 +1153,30 @@ class MembershipService {
     // 1. Prioritize 'active' over 'pending_payment'
     // 2. Prioritize higher tier discount percentages
     // 3. Prioritize latest purchase/created membership
+    const andConditions = [
+      {
+        $or: [{ customerId }, { payerCustomerId: customerId }],
+      },
+    ];
+
+    if (branchId) {
+      andConditions.push({
+        $or: [
+          { permittedBranchIds: { $exists: false } },
+          { permittedBranchIds: { $size: 0 } },
+          { permittedBranchIds: branchId },
+        ],
+      });
+    }
+
     const candidateQuery = {
       organizationId,
-      customerId,
+      $and: andConditions,
       status: { $in: ["active", "pending_payment"] },
       startDate: { $lte: now },
       endDate: { $gte: now },
       isDeleted: false,
     };
-
-    if (branchId) {
-      candidateQuery.$or = [
-        { permittedBranchIds: { $exists: false } },
-        { permittedBranchIds: { $size: 0 } },
-        { permittedBranchIds: branchId },
-      ];
-    }
 
     let query = CustomerMembership.find(candidateQuery).sort({
       status: 1, // 'active' comes alphabetically before 'pending_payment'
