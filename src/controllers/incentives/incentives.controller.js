@@ -16,6 +16,14 @@ import { AuditLog, AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import { AuditLogService } from "../../services/audit/auditLog.service.js";
 
 const auditLogService = new AuditLogService();
+const parsePagination = (query, defaultLimit = 20, maxLimit = 100) => {
+  const page = Math.max(parseInt(query.page, 10) || 1, 1);
+  const limit = Math.min(
+    Math.max(parseInt(query.limit, 10) || defaultLimit, 1),
+    maxLimit,
+  );
+  return { page, limit, skip: (page - 1) * limit };
+};
 const logIncentiveAudit = (req, payload) =>
   auditLogService
     .createAuditLog(
@@ -271,7 +279,8 @@ export const createScheme = async (req, res, next) => {
 export const listSchemes = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
-    const { page = 1, limit = 20, status, schemeType, search } = req.query;
+    const { status, schemeType, search } = req.query;
+    const { page, limit, skip } = parsePagination(req.query, 20);
 
     const filter = { organizationId };
     if (status) filter.status = status;
@@ -283,12 +292,11 @@ export const listSchemes = async (req, res, next) => {
       ];
     }
 
-    const skip = (Number(page) - 1) * Number(limit);
     const [schemes, total] = await Promise.all([
       IncentiveScheme.find(filter)
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit))
+        .limit(limit)
         .lean(),
       IncentiveScheme.countDocuments(filter),
     ]);
@@ -297,8 +305,8 @@ export const listSchemes = async (req, res, next) => {
       success: true,
       data: schemes,
       meta: {
-        page: Number(page),
-        limit: Number(limit),
+        page,
+        limit,
         total,
         totalPages: Math.ceil(total / Number(limit)),
       },
@@ -537,9 +545,8 @@ export const listAssignments = async (req, res, next) => {
       scopeType,
       scopeId,
       status,
-      page = 1,
-      limit = 50,
     } = req.query;
+    const { page, limit, skip } = parsePagination(req.query, 15);
 
     const filter = { organizationId };
     if (schemeId) filter.schemeId = schemeId;
@@ -547,13 +554,12 @@ export const listAssignments = async (req, res, next) => {
     if (scopeId) filter.scopeId = scopeId;
     if (status) filter.status = status;
 
-    const skip = (Number(page) - 1) * Number(limit);
     const [assignments, total] = await Promise.all([
       SchemeAssignment.find(filter)
         .populate("schemeId", "name code schemeType")
-        .sort({ priority: -1, startDate: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
-        .limit(Number(limit))
+        .limit(limit)
         .lean(),
       SchemeAssignment.countDocuments(filter),
     ]);
@@ -562,10 +568,10 @@ export const listAssignments = async (req, res, next) => {
       success: true,
       data: assignments,
       meta: {
-        page: Number(page),
-        limit: Number(limit),
+        page,
+        limit,
         total,
-        totalPages: Math.ceil(total / Number(limit)),
+        totalPages: Math.ceil(total / limit),
       },
     });
   } catch (err) {
@@ -744,9 +750,8 @@ export const listLedgerEntries = async (req, res, next) => {
       branchId,
       entryType,
       fulfillmentStatus,
-      page = 1,
-      limit = 20,
     } = req.query;
+    const { page, limit, skip } = parsePagination(req.query, 20);
 
     const canViewAll = await hasUserPermission(req.user, "incentives.view.all");
     const filter = { organizationId };
@@ -763,8 +768,8 @@ export const listLedgerEntries = async (req, res, next) => {
           success: true,
           data: [],
           meta: {
-            page: Number(page),
-            limit: Number(limit),
+            page,
+            limit,
             total: 0,
             totalPages: 0,
           },
@@ -782,7 +787,6 @@ export const listLedgerEntries = async (req, res, next) => {
     if (entryType) filter.entryType = entryType;
     if (fulfillmentStatus) filter.fulfillmentStatus = fulfillmentStatus;
 
-    const skip = (Number(page) - 1) * Number(limit);
     const [entries, total] = await Promise.all([
       IncentiveLedger.find(filter)
         .populate("staffId", "name staffCode")
@@ -791,7 +795,7 @@ export const listLedgerEntries = async (req, res, next) => {
         .populate("invoiceId", "invoiceNumber status totalAmount")
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit))
+        .limit(limit)
         .lean(),
       IncentiveLedger.countDocuments(filter),
     ]);
@@ -815,7 +819,8 @@ export const listLedgerEntries = async (req, res, next) => {
 export const listRecoveryObligations = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
-    const { staffId, status, page = 1, limit = 20 } = req.query;
+    const { staffId, status } = req.query;
+    const { page, limit, skip } = parsePagination(req.query, 20);
 
     const canViewAll = await hasUserPermission(req.user, "incentives.view.all");
     const filter = { organizationId };
@@ -830,8 +835,8 @@ export const listRecoveryObligations = async (req, res, next) => {
           success: true,
           data: [],
           meta: {
-            page: Number(page),
-            limit: Number(limit),
+            page,
+            limit,
             total: 0,
             totalPages: 0,
           },
@@ -848,7 +853,6 @@ export const listRecoveryObligations = async (req, res, next) => {
 
     if (status) filter.status = status;
 
-    const skip = (Number(page) - 1) * Number(limit);
     const [obligations, total] = await Promise.all([
       IncentiveRecoveryObligation.find(filter)
         .populate("staffId", "name staffCode")
@@ -858,7 +862,7 @@ export const listRecoveryObligations = async (req, res, next) => {
         )
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit))
+        .limit(limit)
         .lean(),
       IncentiveRecoveryObligation.countDocuments(filter),
     ]);
