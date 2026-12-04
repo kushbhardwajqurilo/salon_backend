@@ -539,7 +539,7 @@ class MembershipService {
 
     const activeMemberships = await CustomerMembership.find({
       organizationId,
-      customerId,
+      $or: [{ customerId }, { "members.customerId": customerId }],
       status: { $in: ["active", "pending_payment"] },
       startDate: { $lte: now },
       endDate: { $gte: now },
@@ -812,7 +812,7 @@ class MembershipService {
 
     const activeMemberships = await CustomerMembership.find({
       organizationId,
-      customerId,
+      $or: [{ customerId }, { "members.customerId": customerId }],
       status: { $in: ["active", "pending_payment"] },
       startDate: { $lte: now },
       endDate: { $gte: now },
@@ -1060,7 +1060,7 @@ class MembershipService {
 
     const activeMemberships = await CustomerMembership.find({
       organizationId,
-      customerId,
+      $or: [{ customerId }, { "members.customerId": customerId }],
       status: { $in: ["active", "pending_payment"] },
       startDate: { $lte: now },
       endDate: { $gte: now },
