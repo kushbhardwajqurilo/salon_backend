@@ -4961,47 +4961,53 @@ export class AppointmentService {
         const membershipPurchaseId = new mongoose.Types.ObjectId();
         const createdMemberships = [];
 
-        for (let i = 0; i < uniqueBeneficiaryIds.length; i++) {
-          const bId = uniqueBeneficiaryIds[i];
-          const memCode =
-            uniqueBeneficiaryIds.length === 1
-              ? baseMembershipCode
-              : `${baseMembershipCode}-${i + 1}`;
+        const membersPayload = uniqueBeneficiaryIds.map((bId, i) => {
           const overrideConfig = beneficiaryOverridesList.find(
             (o) =>
               (o.customerId?._id || o.customerId)?.toString() ===
               bId.toString(),
           );
-          const effectiveBenefits = overrideConfig?.benefits || plan.benefits;
-
-          const newMembership = new CustomerMembership({
-            organizationId,
+          return {
             customerId: bId,
-            payerCustomerId: effectivePayerId,
-            membershipPurchaseId,
-            membershipPlanId: plan._id,
-            attribution: { soldBy },
-            membershipCode: memCode,
-            planSnapshot: {
-              name: plan.name,
-              tier: plan.tier || "Standard",
-              price: Number(plan.price),
-              validityMonths: plan.validityMonths || 12,
-              maxBeneficiaries: plan.maxBeneficiaries || 1,
-              benefits: effectiveBenefits,
-            },
             status: initialStatus,
-            startDate,
-            endDate,
+            isPrimary:
+              bId.toString() === effectivePayerId.toString() || i === 0,
             permittedBranchIds: plan.permittedBranchIds || [],
+            benefits: overrideConfig?.benefits || plan.benefits,
             notes:
               notes ||
               `Upsold during appointment ${appointment.appointmentCode}`,
-          });
+          };
+        });
 
-          await newMembership.save({ session });
-          createdMemberships.push(newMembership);
-        }
+        const newMembership = new CustomerMembership({
+          organizationId,
+          customerId: uniqueBeneficiaryIds[0],
+          payerCustomerId: effectivePayerId,
+          membershipPurchaseId,
+          membershipPlanId: plan._id,
+          attribution: { soldBy },
+          membershipCode: baseMembershipCode,
+          planSnapshot: {
+            name: plan.name,
+            tier: plan.tier || "Standard",
+            price: Number(plan.price),
+            validityMonths: plan.validityMonths || 12,
+            maxBeneficiaries: plan.maxBeneficiaries || 1,
+            benefits: plan.benefits,
+          },
+          status: initialStatus,
+          startDate,
+          endDate,
+          permittedBranchIds: plan.permittedBranchIds || [],
+          members: membersPayload,
+          notes:
+            notes ||
+            `Upsold during appointment ${appointment.appointmentCode}`,
+        });
+
+        await newMembership.save({ session });
+        createdMemberships.push(newMembership);
 
         // 5. Generate unified invoice if billImmediately is true
         let invoice = null;

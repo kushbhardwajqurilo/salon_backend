@@ -3097,9 +3097,8 @@ export class BillingService {
           invoiceDoc.membershipPurchaseId = membershipPurchaseId;
 
           const createdMemberships = [];
-          for (let i = 0; i < beneficiaryIds.length; i++) {
-            const bId = beneficiaryIds[i];
-            const memCode = `MEM-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}${i > 0 ? `-${i + 1}` : ""}`;
+          const memCode = `MEM-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+          const membersPayload = beneficiaryIds.map((bId, i) => {
             const overrideConfig = Array.isArray(mLine.beneficiaryOverrides)
               ? mLine.beneficiaryOverrides.find(
                   (o) =>
@@ -3107,39 +3106,47 @@ export class BillingService {
                     bId.toString(),
                 )
               : null;
-            const effectiveBenefits = overrideConfig?.benefits || plan.benefits;
-
-            const newMembership = new CustomerMembership({
-              organizationId,
+            return {
               customerId: bId,
-              payerCustomerId: payerId,
-              membershipPurchaseId,
-              membershipPlanId: plan._id,
-              attribution: mLine.attribution || {},
-              membershipCode: memCode,
-              planSnapshot: {
-                name: plan.name,
-                tier: plan.tier || "Standard",
-                price: mLine.unitPrice,
-                validityMonths: plan.validityMonths || 12,
-                maxBeneficiaries: plan.maxBeneficiaries || 1,
-                benefits: effectiveBenefits,
-              },
               status: "pending_payment",
-              startDate,
-              endDate,
+              isPrimary: bId.toString() === payerId.toString() || i === 0,
               permittedBranchIds: plan.permittedBranchIds || [],
-              invoiceId: invoiceDoc._id,
+              benefits: overrideConfig?.benefits || plan.benefits,
               notes: `Created via Invoice #${invoiceDoc.invoiceNumber} (Pending Payment)`,
-            });
+            };
+          });
 
-            if (session) {
-              await newMembership.save({ session });
-            } else {
-              await newMembership.save();
-            }
-            createdMemberships.push(newMembership);
+          const newMembership = new CustomerMembership({
+            organizationId,
+            customerId: beneficiaryIds[0],
+            payerCustomerId: payerId,
+            membershipPurchaseId,
+            membershipPlanId: plan._id,
+            attribution: mLine.attribution || {},
+            membershipCode: memCode,
+            planSnapshot: {
+              name: plan.name,
+              tier: plan.tier || "Standard",
+              price: mLine.unitPrice,
+              validityMonths: plan.validityMonths || 12,
+              maxBeneficiaries: plan.maxBeneficiaries || 1,
+              benefits: plan.benefits,
+            },
+            status: "pending_payment",
+            startDate,
+            endDate,
+            permittedBranchIds: plan.permittedBranchIds || [],
+            invoiceId: invoiceDoc._id,
+            members: membersPayload,
+            notes: `Created via Invoice #${invoiceDoc.invoiceNumber} (Pending Payment)`,
+          });
+
+          if (session) {
+            await newMembership.save({ session });
+          } else {
+            await newMembership.save();
           }
+          createdMemberships.push(newMembership);
 
           if (createdMemberships.length > 0) {
             const firstMembership = createdMemberships[0];
