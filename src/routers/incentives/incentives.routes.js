@@ -46,6 +46,7 @@ const withIdParam = (schema = z.object({})) =>
 router.get(
   "/schemes",
   authenticate,
+  requireBranchScope,
   authorize(["incentives.view", "incentives.view.all"]),
   validate(listSchemesSchema),
   incentivesController.listSchemes
@@ -55,6 +56,7 @@ router.get(
 router.post(
   "/schemes",
   authenticate,
+  requireBranchScope,
   authorize("incentives.rules.manage"),
   validate(createSchemeSchema),
   incentivesController.createScheme
@@ -64,6 +66,7 @@ router.post(
 router.get(
   "/schemes/:id",
   authenticate,
+  requireBranchScope,
   authorize(["incentives.view", "incentives.view.all"]),
   validate(withIdParam()),
   incentivesController.getSchemeById
@@ -73,6 +76,7 @@ router.get(
 router.patch(
   "/schemes/:id",
   authenticate,
+  requireBranchScope,
   authorize("incentives.rules.manage"),
   validate(updateSchemeSchema),
   incentivesController.updateScheme
@@ -82,6 +86,7 @@ router.patch(
 router.post(
   "/schemes/:id/activate",
   authenticate,
+  requireBranchScope,
   authorize("incentives.rules.manage"),
   validate(withIdParam()),
   incentivesController.activateScheme
@@ -91,6 +96,7 @@ router.post(
 router.post(
   "/schemes/:id/pause",
   authenticate,
+  requireBranchScope,
   authorize("incentives.rules.manage"),
   validate(withIdParam()),
   incentivesController.pauseScheme
@@ -100,6 +106,7 @@ router.post(
 router.post(
   "/schemes/:id/archive",
   authenticate,
+  requireBranchScope,
   authorize("incentives.rules.manage"),
   validate(withIdParam()),
   incentivesController.archiveScheme
@@ -113,6 +120,7 @@ router.post(
 router.get(
   "/assignments",
   authenticate,
+  requireBranchScope,
   authorize(["incentives.view", "incentives.view.all"]),
   validate(listAssignmentsSchema),
   incentivesController.listAssignments
@@ -122,6 +130,7 @@ router.get(
 router.post(
   "/assignments",
   authenticate,
+  requireBranchScope,
   authorize("incentives.rules.manage"),
   validate(createAssignmentSchema),
   incentivesController.createAssignment
@@ -133,6 +142,7 @@ router.post(
 router.post(
   "/preview",
   authenticate,
+  requireBranchScope,
   authorize(["incentives.view", "incentives.view.all", "incentives.rules.manage"]),
   validate(previewCalculationSchema),
   incentivesController.previewCalculation
@@ -162,6 +172,7 @@ router.post(
 router.get(
   "/summary",
   authenticate,
+  requireBranchScope,
   authorize(["incentives.view", "incentives.view.all"]),
   validate(listSummarySchema),
   incentivesController.getIncentivesSummary
@@ -173,6 +184,7 @@ router.get(
 router.get(
   "/ledger",
   authenticate,
+  requireBranchScope,
   authorize(["incentives.view", "incentives.view.all"]),
   validate(listLedgerSchema),
   incentivesController.listLedgerEntries

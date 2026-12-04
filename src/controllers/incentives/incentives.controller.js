@@ -778,7 +778,7 @@ export const listLedgerEntries = async (req, res, next) => {
       filter.staffId = staffId;
     }
 
-    applyRequestedBranchFilter(filter, branchId);
+    applyRequestedBranchFilter(filter, req.branchId || branchId);
     if (entryType) filter.entryType = entryType;
     if (fulfillmentStatus) filter.fulfillmentStatus = fulfillmentStatus;
 
@@ -1090,12 +1090,13 @@ export const getIncentivesSummary = async (req, res, next) => {
     const organizationId = req.user.organizationId;
     const canViewAll = await hasUserPermission(req.user, "incentives.view.all");
     let branchScope = branchScopeFilterFor(req.user);
-    if (req.query.branchId) {
-      if (!isBranchAuthorized(req.user, req.query.branchId)) {
+    const requestedBranchId = req.branchId || req.query.branchId;
+    if (requestedBranchId) {
+      if (!isBranchAuthorized(req.user, requestedBranchId)) {
         throw new AppError("Access denied for the selected branch", 403);
       }
       const branch = await Branch.findOne({
-        _id: req.query.branchId,
+        _id: requestedBranchId,
         organizationId,
         isActive: true,
       })
