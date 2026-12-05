@@ -237,48 +237,7 @@ export class InvoiceRepository extends BaseRepository {
                     },
                   },
                 },
-                totalOutstanding: {
-                  $sum: {
-                    $let: {
-                      vars: {
-                        netPaid: {
-                          $reduce: {
-                            input: "$__completedPayments",
-                            initialValue: 0,
-                            in: {
-                              $add: [
-                                "$$value",
-                                {
-                                  $cond: [
-                                    { $eq: ["$$this.type", "payment"] },
-                                    { $ifNull: ["$$this.amount", 0] },
-                                    {
-                                      $multiply: [
-                                        -1,
-                                        { $abs: { $ifNull: ["$$this.amount", 0] } },
-                                      ],
-                                    },
-                                  ],
-                                },
-                              ],
-                            },
-                          },
-                        },
-                      },
-                      in: {
-                        $max: [
-                          0,
-                          {
-                            $subtract: [
-                              { $ifNull: ["$payableAmount", 0] },
-                              { $max: [0, "$$netPaid"] },
-                            ],
-                          },
-                        ],
-                      },
-                    },
-                  },
-                },
+                totalOutstanding: { $sum: { $ifNull: ["$amountDue", 0] } },
               },
             },
           ],
