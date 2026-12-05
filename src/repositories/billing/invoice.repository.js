@@ -177,7 +177,12 @@ export class InvoiceRepository extends BaseRepository {
           ],
           totalCount: [{ $count: "count" }],
           summary: [
-            { $match: { status: { $ne: "cancelled" } } },
+            {
+              $match: {
+                status: "finalized",
+                paymentStatus: { $ne: "refunded" },
+              },
+            },
             {
               $lookup: {
                 from: "payments",
