@@ -355,7 +355,7 @@ export class AppointmentService {
   /**
    * MANUAL REMINDER TRIGGER API
    */
-  async triggerReminder(id, branchId, organizationId) {
+  async triggerReminder(id, branchId, organizationId, userId = null) {
     const appointment = await appointmentRepo.findById(id, organizationId);
     if (!appointment) {
       throw new AppError("Appointment not found", 404);
@@ -474,7 +474,7 @@ export class AppointmentService {
           metadata: { channel, aggregateStatus },
         },
         organizationId,
-        null,
+        userId,
       )
       .catch(() => {});
 
@@ -872,7 +872,7 @@ export class AppointmentService {
   /**
    * CREATE APPOINTMENT
    */
-  async createAppointment(data, organizationId) {
+  async createAppointment(data, organizationId, userId = null) {
     const {
       branchId,
       customerId,
@@ -1300,7 +1300,7 @@ export class AppointmentService {
             },
           },
           organizationId,
-          null,
+          userId,
         )
         .catch(() => {});
 
@@ -1369,7 +1369,7 @@ export class AppointmentService {
   /**
    * UPDATE GENERAL METADATA / SERVICES / DISCOUNT
    */
-  async updateAppointment(id, data, organizationId) {
+  async updateAppointment(id, data, organizationId, userId = null) {
     const {
       branchId,
       serviceIds,
@@ -1738,7 +1738,7 @@ export class AppointmentService {
             metadata: { updatedFields: Object.keys(updates) },
           },
           organizationId,
-          null,
+          userId,
         )
         .catch(() => {});
       await flushAppointmentOutboxEntry(
@@ -3544,7 +3544,7 @@ export class AppointmentService {
   /**
    * ADMINISTRATIVE SOFT DELETE
    */
-  async deleteAppointment(id, branchId, organizationId) {
+  async deleteAppointment(id, branchId, organizationId, userId = null) {
     const appointment = await appointmentRepo.findById(id, organizationId);
     if (!appointment) {
       throw new AppError("Appointment not found", 404);
@@ -3573,7 +3573,7 @@ export class AppointmentService {
           description: `Appointment ${appointment.appointmentCode || id} deleted`,
         },
         organizationId,
-        null,
+        userId,
       )
       .catch(() => {});
 

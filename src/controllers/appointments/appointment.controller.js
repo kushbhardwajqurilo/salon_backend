@@ -9,6 +9,7 @@ export const createAppointment = asyncHandler(async (req, res) => {
   const appointment = await appointmentService.createAppointment(
     req.body,
     req.organizationId,
+    req.user?._id || null,
   );
   return sendResponse(
     res,
@@ -119,6 +120,7 @@ export const updateAppointment = asyncHandler(async (req, res) => {
     req.params.id,
     req.body,
     req.organizationId,
+    req.user?._id || null,
   );
   return sendResponse(
     res,
@@ -174,6 +176,7 @@ export const deleteAppointment = asyncHandler(async (req, res) => {
     req.params.id,
     branchId,
     req.organizationId,
+    req.user?._id || null,
   );
   return sendResponse(res, 200, "Appointment deleted successfully");
 });
@@ -184,6 +187,7 @@ export const triggerReminder = asyncHandler(async (req, res) => {
     req.params.id,
     branchId,
     req.organizationId,
+    req.user?._id || null,
   );
   return sendResponse(
     res,
