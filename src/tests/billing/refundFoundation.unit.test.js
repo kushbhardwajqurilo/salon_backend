@@ -235,7 +235,7 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
     expect(payCreateSpy).not.toHaveBeenCalled();
   });
 
-  it("6. Service lines for completed appointments are not eligible for item-linked refunds", async () => {
+  it("6. Service lines for completed appointments are eligible for item-linked refunds", async () => {
     const invoice = makeInvoice({ appointmentId: new mongoose.Types.ObjectId() });
     jest.spyOn(Invoice, "findOne").mockReturnValue(mockLeanChain(invoice));
     jest.spyOn(Payment, "find").mockReturnValue(
@@ -246,17 +246,17 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
       mockLeanChain({ status: "completed" }),
     );
 
-    await expect(
-      refundService.previewRefund(
-        invoice._id,
-        {
-          refundMode: "item_linked",
-          items: [{ lineId: line2Id.toString(), quantity: 1 }],
-        },
-        orgId,
-        branchId
-      )
-    ).rejects.toThrow(/SERVICE_ALREADY_PERFORMED/);
+    const preview = await refundService.previewRefund(
+      invoice._id,
+      {
+        refundMode: "item_linked",
+        items: [{ lineId: line2Id.toString(), quantity: 1 }],
+      },
+      orgId,
+      branchId
+    );
+    expect(preview.totalRefundAmountPaise).toBe(40000);
+    expect(preview.remainingRefundableBalancePaise).toBe(60000);
   });
 
   it("7. Allows unperformed appointment services only when all remaining service lines are refunded", async () => {

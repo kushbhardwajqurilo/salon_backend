@@ -380,6 +380,7 @@ class RefundService {
       this._validateServiceRefundAllocations(
         context.refundableItems,
         allocations,
+        context.appointmentStatus,
       );
 
       if (totalRefundAmountPaise <= 0) {
@@ -780,11 +781,16 @@ class RefundService {
         })
           .select("payableAmount")
           .session(session);
+        const refundedAmount = totalRefundedPaise / 100;
         const amountDue =
           nextPaymentStatus === "refunded"
             ? 0
             : invoice
-              ? Math.max(0, Number(invoice.payableAmount || 0) - netPaidAmount)
+              ? Math.max(
+                  0,
+                  Number(invoice.payableAmount || 0) -
+                    (netPaidAmount + refundedAmount),
+                )
               : 0;
         await Invoice.updateOne(
           { _id: refundCase.invoiceId, organizationId, isDeleted: false },
@@ -1584,13 +1590,6 @@ class RefundService {
       throw new AppError("Appointment not found", 404);
     }
 
-    if (["completed", "in_progress"].includes(appointment.status)) {
-      throw new AppError(
-        "Performed service item-linked refunds are blocked under current policy",
-        409,
-      );
-    }
-
     this._validateServiceRefundAllocations(
       (invoice.lines || []).map((line) => ({
         lineId: String(line._id),
@@ -1601,9 +1600,10 @@ class RefundService {
         ),
       })),
       freshRefundCase.allocations,
+      appointment.status,
     );
 
-    if (appointment.status !== "cancelled") {
+    if (!["cancelled", "completed", "in_progress"].includes(appointment.status)) {
       appointment.status = "cancelled";
       appointment.cancelledAt = new Date();
       appointment.cancelledBy = userId;
@@ -1872,7 +1872,7 @@ class RefundService {
         message: "Partially paid invoices cannot be refunded until fully paid.",
       };
     }
-    if (invoice.paymentStatus !== "paid") {
+    if (!["paid", "partially_refunded"].includes(invoice.paymentStatus)) {
       return {
         isEligible: false,
         reasonCode: "NOT_PAID",
@@ -2049,11 +2049,6 @@ class RefundService {
         } else if (!serviceAppointment) {
           isEligible = false;
           ineligibilityReason = "APPOINTMENT_NOT_FOUND";
-        } else if (
-          ["completed", "in_progress"].includes(serviceAppointment.status)
-        ) {
-          isEligible = false;
-          ineligibilityReason = "SERVICE_ALREADY_PERFORMED";
         }
         if (!isEligible) maxRefundablePaise = 0;
       }
@@ -2073,6 +2068,7 @@ class RefundService {
     });
 
     return {
+      appointmentStatus: serviceAppointment?.status || null,
       refundableItems,
       netLinePaidByLineId,
       benefitAccounting,
@@ -2081,7 +2077,12 @@ class RefundService {
     };
   }
 
-  _validateServiceRefundAllocations(refundableItems, allocations) {
+  _validateServiceRefundAllocations(
+    refundableItems,
+    allocations,
+    appointmentStatus,
+  ) {
+    if (appointmentStatus !== "cancelled") return;
     const serviceAllocations = allocations.filter(
       (allocation) => allocation.lineType === "service",
     );
