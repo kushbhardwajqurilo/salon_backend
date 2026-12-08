@@ -6945,8 +6945,11 @@ export class BillingService {
 
     if (date) {
       matchStage.$or = [{ appointmentDate: date }, { date: date }];
-    } else {
-      // Default to today's date in YYYY-MM-DD interpreted in Branch Timezone
+    } else if (!customerId) {
+      // When no customer is selected, default to today's date in YYYY-MM-DD interpreted in Branch Timezone
+      // so the general POS queue stays focused on today's walk-ins/appointments.
+      // When a customer IS selected, we intentionally omit the date filter so any past unbilled
+      // appointments for that customer are surfaced and not silently missed.
       let tz = "Asia/Kolkata";
       if (branchId) {
         const branchDoc = await Branch.findOne({
@@ -7030,6 +7033,16 @@ export class BillingService {
         },
       },
 
+      // Populate Service docs to resolve categoryId for membership exclusion checks
+      {
+        $lookup: {
+          from: "services",
+          localField: "services.serviceId",
+          foreignField: "_id",
+          as: "serviceDocs",
+        },
+      },
+
       // Sort: 'completed' first, then startTime descending
       {
         $addFields: {
@@ -7082,6 +7095,37 @@ export class BillingService {
               as: "svc",
               in: {
                 serviceId: { $toString: "$$svc.serviceId" },
+                categoryId: {
+                  $let: {
+                    vars: {
+                      matchedSvc: {
+                        $arrayElemAt: [
+                          {
+                            $filter: {
+                              input: "$serviceDocs",
+                              as: "sd",
+                              cond: { $eq: ["$$sd._id", "$$svc.serviceId"] },
+                            },
+                          },
+                          0,
+                        ],
+                      },
+                    },
+                    in: {
+                      $cond: [
+                        { $ifNull: ["$$matchedSvc.categoryId", false] },
+                        { $toString: "$$matchedSvc.categoryId" },
+                        {
+                          $cond: [
+                            { $ifNull: ["$$svc.categoryId", false] },
+                            { $toString: "$$svc.categoryId" },
+                            null,
+                          ],
+                        },
+                      ],
+                    },
+                  },
+                },
                 name: "$$svc.name",
                 duration: "$$svc.duration",
                 price: "$$svc.price",

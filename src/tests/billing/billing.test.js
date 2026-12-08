@@ -67,7 +67,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
-    await AuditLog.deleteMany({});
+    await AuditLog.collection.deleteMany({});
     await mongoose.connection.close();
   });
 
@@ -84,7 +84,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
     await Appointment.deleteMany({});
     await Subscription.deleteMany({});
     await SubscriptionUsage.deleteMany({});
-    await AuditLog.deleteMany({});
+    await AuditLog.collection.deleteMany({});
 
     // 1. Setup Organization A & Branches
     const orgA = await Organization.create({ name: "Glamour Salon A" });
