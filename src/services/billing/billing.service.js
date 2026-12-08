@@ -517,6 +517,35 @@ export class BillingService {
       Math.max(0, Number(Number(existingLoyaltyDiscount || 0).toFixed(2))),
     );
 
+    // Distribute loyaltyDiscountAmount proportionally across remaining customerPayable lines
+    // so line.discountAmount and line.customerPayable stay reconciled with header payableAmount.
+    if (loyaltyDiscountAmount > 0 && postInvoiceDiscountPool > 0) {
+      const loyaltyEligibleLines = uncoveredLines.filter(
+        (l) => (l.customerPayable || 0) > 0,
+      );
+      let remainingLoyalty = loyaltyDiscountAmount;
+      loyaltyEligibleLines.forEach((line, idx) => {
+        const isLast = idx === loyaltyEligibleLines.length - 1;
+        const share = isLast
+          ? Number(remainingLoyalty.toFixed(2))
+          : Math.min(
+              line.customerPayable,
+              Number(
+                (
+                  (line.customerPayable / postInvoiceDiscountPool) *
+                  loyaltyDiscountAmount
+                ).toFixed(2),
+              ),
+            );
+        remainingLoyalty = Number((remainingLoyalty - share).toFixed(2));
+        line.discountAmount = Number(((line.discountAmount || 0) + share).toFixed(2));
+        line.customerPayable = Math.max(
+          0,
+          Number((line.customerPayable - share).toFixed(2)),
+        );
+      });
+    }
+
     // Pass 5: Total aggregation & reconciliation
     const membershipDiscountTotal = this.sumLineMembershipDiscounts(lines);
     const discountTotal = Number(
