@@ -33,6 +33,7 @@ export const VERIFIED_EVENT_TYPES = Object.freeze([
   "subscription.redemption_otp",
   "subscription.redeemed",
   "membership.activated",
+  "membership.renewal_reminder",
 
   // Coupons (billing.service.js)
   "coupon.redeemed",

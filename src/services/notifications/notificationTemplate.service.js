@@ -307,6 +307,30 @@ const BUILTIN_DEFAULTS = {
       allowedVariables: ["brandName", "planName"],
     },
   },
+  "membership.renewal_reminder": {
+    email: {
+      subject: "{{brandName}} — Membership Renewal Reminder",
+      body: "<p>Hello {{customerName}},</p><p>Your <strong>{{planName}}</strong> membership (<code>{{membershipCode}}</code>) at {{brandName}} is scheduled to expire on <strong>{{expiryDate}}</strong>.</p><p>Renew today to continue enjoying your exclusive member benefits without interruption.</p>",
+      allowedVariables: [
+        "brandName",
+        "customerName",
+        "planName",
+        "membershipCode",
+        "expiryDate",
+      ],
+    },
+    sms: {
+      subject: "",
+      body: "{{brandName}}: Dear {{customerName}}, your {{planName}} membership ({{membershipCode}}) expires on {{expiryDate}}. Renew today to keep enjoying member benefits!",
+      allowedVariables: [
+        "brandName",
+        "customerName",
+        "planName",
+        "membershipCode",
+        "expiryDate",
+      ],
+    },
+  },
   "coupon.redeemed": {
     email: {
       subject: "{{brandName}} — Coupon Redeemed",

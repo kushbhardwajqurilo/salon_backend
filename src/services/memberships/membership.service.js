@@ -2308,18 +2308,68 @@ class MembershipService {
     const message = `Dear ${recipient.name || "Customer"}, your ${planName} membership (${membership.membershipCode}) expires on ${expiryDateStr}. Renew today to continue enjoying exclusive member benefits!`;
 
     try {
-      const { SmsService } = await import("../notifications/sms.service.js");
-      const smsService = new SmsService();
+      const { resolveAndRenderNotificationTemplate } = await import(
+        "../notifications/notificationTemplate.service.js"
+      );
+
+      const templateVariables = {
+        customerName: recipient.name || "Customer",
+        planName,
+        membershipCode: membership.membershipCode || "",
+        expiryDate: expiryDateStr,
+      };
 
       let dispatchResult = null;
-      if (channel === "sms" || channel === "both") {
-        if (recipient.phone) {
-          dispatchResult = await smsService.sendSms({
-            phone: recipient.phone,
-            message,
-          });
-        }
+      const sentChannels = [];
+
+      if ((channel === "sms" || channel === "both") && recipient.phone) {
+        const { SmsService } = await import("../notifications/sms.service.js");
+        const smsService = new SmsService();
+        const renderedSms = await resolveAndRenderNotificationTemplate({
+          organizationId,
+          eventType: "membership.renewal_reminder",
+          channel: "sms",
+          variables: templateVariables,
+        });
+        dispatchResult = await smsService.sendSms({
+          phone: recipient.phone,
+          message: renderedSms.body || message,
+        });
+        sentChannels.push("sms");
       }
+
+      if ((channel === "email" || channel === "both") && recipient.email) {
+        const { EmailService } = await import("../notifications/email.service.js");
+        const emailService = new EmailService();
+        const renderedEmail = await resolveAndRenderNotificationTemplate({
+          organizationId,
+          eventType: "membership.renewal_reminder",
+          channel: "email",
+          variables: templateVariables,
+        });
+        const emailResult = await emailService.sendMail({
+          to: recipient.email,
+          subject:
+            renderedEmail.subject ||
+            `Membership Renewal Reminder — ${planName}`,
+          text: message,
+          html: renderedEmail.body || `<p>${message}</p>`,
+        });
+        if (!dispatchResult) {
+          dispatchResult = emailResult;
+        }
+        sentChannels.push("email");
+      }
+
+      if (sentChannels.length === 0) {
+        throw new AppError(
+          `Recipient has no contact info for requested channel '${channel}'`,
+          400,
+        );
+      }
+
+      const effectiveChannel =
+        sentChannels.length === 2 ? "both" : sentChannels[0];
 
       await CustomerMembership.updateOne(
         { _id: membership._id },
@@ -2329,15 +2379,20 @@ class MembershipService {
             "renewalReminder.sentAt": new Date(),
             "renewalReminder.failedAt": null,
             "renewalReminder.failureReason": null,
-            "renewalReminder.channel": channel,
+            "renewalReminder.channel": effectiveChannel,
           },
         },
       );
 
       return {
         success: true,
-        channel,
-        sentTo: recipient.phone || recipient.email,
+        channel: effectiveChannel,
+        sentTo: [
+          sentChannels.includes("sms") ? recipient.phone : null,
+          sentChannels.includes("email") ? recipient.email : null,
+        ]
+          .filter(Boolean)
+          .join(", "),
         expiryDate: membership.endDate,
         deliveryOutcome: dispatchResult?.devMode
           ? "simulated_dev_mode"
