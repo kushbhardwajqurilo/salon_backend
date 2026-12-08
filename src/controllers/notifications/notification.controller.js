@@ -7,7 +7,10 @@ import { User } from "../../models/users/user.model.js";
 import { NotificationTemplate } from "../../models/notifications/notificationTemplate.model.js";
 import { NotificationAutomation } from "../../models/notifications/notificationAutomation.model.js";
 import { SENSITIVE_PAYLOAD_KEYS } from "../../services/notifications/notificationEventContract.js";
-import { resolveAndRenderNotificationTemplate } from "../../services/notifications/notificationTemplate.service.js";
+import {
+  resolveAndRenderNotificationTemplate,
+  getNotificationCatalog,
+} from "../../services/notifications/notificationTemplate.service.js";
 import {
   createAutomation,
   setAutomationEnabled,
@@ -121,6 +124,11 @@ export const listTemplates = asyncHandler(async (req, res) => {
     .lean();
 
   res.json({ success: true, data: templates });
+});
+
+export const getCatalog = asyncHandler(async (req, res) => {
+  const catalog = await getNotificationCatalog(req.organizationId);
+  res.json({ success: true, data: catalog });
 });
 
 export const upsertOrgTemplate = asyncHandler(async (req, res) => {

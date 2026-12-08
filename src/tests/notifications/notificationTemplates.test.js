@@ -5,6 +5,7 @@ import { OrganizationSettings } from "../../models/settings/organizationSettings
 import {
   renderTemplateString,
   resolveAndRenderNotificationTemplate,
+  getNotificationCatalog,
 } from "../../services/notifications/notificationTemplate.service.js";
 
 describe("Stage 2H — Notification Templates & Branding Foundation", () => {
@@ -116,5 +117,40 @@ describe("Stage 2H — Notification Templates & Branding Foundation", () => {
       variables: { recipientName: "Priya" },
     });
     expect(staffRes.body).toContain("Hello Priya,");
+  });
+
+  it("returns complete catalog with Billing & Invoices and rich metadata", async () => {
+    jest.spyOn(NotificationTemplate, "find").mockReturnValue({
+      lean: jest.fn().mockResolvedValue([]),
+    });
+
+    const catalog = await getNotificationCatalog(orgId);
+    expect(catalog.length).toBe(46);
+
+    const billingEvents = catalog.filter(
+      (item) => item.category === "Billing & Invoices",
+    );
+    expect(billingEvents.map((e) => e.eventType)).toEqual(
+      expect.arrayContaining([
+        "invoice.created",
+        "invoice.payment_recorded",
+        "invoice.partial_payment",
+        "invoice.settled",
+        "invoice.payment_reversed",
+        "invoice.refunded",
+        "invoice.voided",
+        "coupon.redeemed",
+        "coupon.usage_limit_exhausted",
+      ]),
+    );
+
+    const paymentReceipt = catalog.find(
+      (e) => e.eventType === "invoice.payment_recorded",
+    );
+    expect(paymentReceipt?.label).toBe("Payment Receipt");
+    expect(paymentReceipt?.description).toBe(
+      "Sent when a payment is recorded against an invoice.",
+    );
+    expect(paymentReceipt?.recipient).toBe("Customer");
   });
 });

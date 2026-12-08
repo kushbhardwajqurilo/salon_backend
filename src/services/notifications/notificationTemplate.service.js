@@ -713,12 +713,18 @@ export async function resolveAndRenderNotificationTemplate({
     variables.customerName || variables.name || variables.recipientName;
   const resolvedStaffName =
     variables.staffName || variables.name || variables.recipientName;
+  const resolvedEmployeeName =
+    variables.employeeName ||
+    variables.staffName ||
+    variables.name ||
+    variables.recipientName;
 
   const mergedVars = {
     ...variables,
     ...(resolvedName ? { name: resolvedName } : {}),
     ...(resolvedCustomerName ? { customerName: resolvedCustomerName } : {}),
     ...(resolvedStaffName ? { staffName: resolvedStaffName } : {}),
+    ...(resolvedEmployeeName ? { employeeName: resolvedEmployeeName } : {}),
     ...(resolvedAmount !== undefined ? { amount: resolvedAmount } : {}),
     brandName,
   };
@@ -763,4 +769,446 @@ export async function resolveAndRenderNotificationTemplate({
     html: channel === "email" ? finalBody : undefined,
     source,
   };
+}
+
+const VARIABLE_DISPLAY_META = {
+  brandName: { label: "Salon Name", sampleValue: "Luxe Unisex Parlour" },
+  customerName: { label: "Customer Name", sampleValue: "Aarav Sharma" },
+  staffName: { label: "Staff Name", sampleValue: "Priya Verma" },
+  employeeName: { label: "Employee Name", sampleValue: "Priya Verma" },
+  appointmentCode: { label: "Appointment Code", sampleValue: "APT-1042" },
+  startAt: { label: "Date & Time", sampleValue: "Tomorrow at 11:30 AM" },
+  invoiceNumber: { label: "Invoice Number", sampleValue: "INV-2026-089" },
+  amount: { label: "Amount", sampleValue: "₹1,450" },
+  planName: { label: "Plan / Membership", sampleValue: "Gold Wellness Plan" },
+  membershipCode: { label: "Membership Code", sampleValue: "MEM-2026-041" },
+  expiryDate: { label: "Expiry Date", sampleValue: "31 Dec 2026" },
+  couponCode: { label: "Coupon Code", sampleValue: "SAVE20" },
+  expenseCode: { label: "Expense Code", sampleValue: "EXP-2026-019" },
+  businessDate: { label: "Business Date", sampleValue: "08 Dec 2026" },
+  leaveDates: { label: "Leave Dates", sampleValue: "12 Dec – 14 Dec" },
+  attendanceDate: { label: "Attendance Date", sampleValue: "26 Nov 2026" },
+  status: { label: "Status", sampleValue: "Present" },
+  itemName: { label: "Item Name", sampleValue: "Hair Colour – Black" },
+  stockDomain: { label: "Stock Domain", sampleValue: "Salon Consumables" },
+  branchName: { label: "Branch", sampleValue: "Main Branch" },
+  quantity: { label: "Quantity", sampleValue: "4" },
+  poNumber: { label: "PO Number", sampleValue: "PO-1042" },
+  supplierName: { label: "Supplier Name", sampleValue: "ABC Distributors" },
+};
+
+const CATEGORY_BY_PREFIX = {
+  appointment: "Appointments",
+  invoice: "Billing & Invoices",
+  billing: "Billing & Invoices",
+  coupon: "Billing & Invoices",
+  expense: "Finance & Expenses",
+  finance: "Finance & Expenses",
+  subscription: "Memberships & Subscriptions",
+  membership: "Memberships & Subscriptions",
+  loyalty: "Memberships & Subscriptions",
+  leave: "Staff & HR",
+  attendance: "Staff & HR",
+  payroll: "Staff & HR",
+  user: "Account & Security",
+  auth: "Account & Security",
+  customer: "Customers",
+  inventory: "Inventory",
+  procurement: "Supplier & Procurement",
+};
+
+const EVENT_DISPLAY_META = {
+  "appointment.created": {
+    label: "Appointment Confirmed",
+    category: "Appointments",
+    description: "Sent when a new appointment is booked for a customer.",
+    recipient: "Customer",
+  },
+  "appointment.reminder_due": {
+    label: "Appointment Reminder",
+    category: "Appointments",
+    description: "Sent before a scheduled appointment to reduce no-shows.",
+    recipient: "Customer",
+  },
+  "appointment.rescheduled": {
+    label: "Appointment Rescheduled",
+    category: "Appointments",
+    description: "Sent when an appointment date or time is changed.",
+    recipient: "Customer",
+  },
+  "appointment.service_completed": {
+    label: "Service Completed & Thank You",
+    category: "Appointments",
+    description: "Sent after a customer's appointment is marked completed.",
+    recipient: "Customer",
+  },
+  "appointment.cancelled": {
+    label: "Appointment Cancelled",
+    category: "Appointments",
+    description: "Sent when an appointment is cancelled.",
+    recipient: "Customer",
+  },
+  "appointment.no_show": {
+    label: "Missed Appointment (No-Show)",
+    category: "Appointments",
+    description: "Sent when a customer misses a scheduled appointment.",
+    recipient: "Customer",
+  },
+  "invoice.created": {
+    label: "Invoice Generated",
+    category: "Billing & Invoices",
+    description: "Sent when a new bill or invoice is created.",
+    recipient: "Customer",
+  },
+  "invoice.payment_recorded": {
+    label: "Payment Receipt",
+    category: "Billing & Invoices",
+    description: "Sent when a payment is recorded against an invoice.",
+    recipient: "Customer",
+  },
+  "invoice.partial_payment": {
+    label: "Partial Payment Received",
+    category: "Billing & Invoices",
+    description: "Sent when a partial payment is recorded.",
+    recipient: "Customer",
+  },
+  "invoice.settled": {
+    label: "Invoice Settled",
+    category: "Billing & Invoices",
+    description: "Sent when an invoice balance reaches zero.",
+    recipient: "Customer",
+  },
+  "invoice.payment_reversed": {
+    label: "Payment Reversed",
+    category: "Billing & Invoices",
+    description: "Sent when a recorded payment is reversed.",
+    recipient: "Customer",
+  },
+  "invoice.refunded": {
+    label: "Refund Processed",
+    category: "Billing & Invoices",
+    description: "Sent when a refund is issued to a customer.",
+    recipient: "Customer",
+  },
+  "invoice.voided": {
+    label: "Invoice Voided",
+    category: "Billing & Invoices",
+    description: "Sent when an invoice is voided.",
+    recipient: "Customer",
+  },
+  "coupon.redeemed": {
+    label: "Coupon Redeemed",
+    category: "Billing & Invoices",
+    description: "Sent when a customer redeems a discount coupon on an invoice.",
+    recipient: "Customer",
+  },
+  "coupon.usage_limit_exhausted": {
+    label: "Coupon Usage Limit Reached",
+    category: "Billing & Invoices",
+    description: "Sent to managers when a coupon reaches its configured usage limit.",
+    recipient: "Manager / Admin",
+  },
+  "expense.submitted": {
+    label: "Expense Submitted",
+    category: "Finance & Expenses",
+    description: "Sent to approvers when a new expense is submitted for approval.",
+    recipient: "Approver / Manager",
+  },
+  "expense.approved": {
+    label: "Expense Approved",
+    category: "Finance & Expenses",
+    description: "Sent to staff when their submitted expense is approved.",
+    recipient: "Staff Member",
+  },
+  "expense.rejected": {
+    label: "Expense Rejected",
+    category: "Finance & Expenses",
+    description: "Sent to staff when their submitted expense is rejected.",
+    recipient: "Staff Member",
+  },
+  "expense.payout_reversed": {
+    label: "Petty Cash Payout Reversed",
+    category: "Finance & Expenses",
+    description: "Sent when a petty cash expense payout reversal is recorded.",
+    recipient: "Manager / Admin",
+  },
+  "finance.day_closure_submitted": {
+    label: "Day Closure Submitted",
+    category: "Finance & Expenses",
+    description: "Sent when a branch daily cash/finance closure is submitted.",
+    recipient: "Approver / Manager",
+  },
+  "finance.day_closure_approved": {
+    label: "Day Closure Approved",
+    category: "Finance & Expenses",
+    description: "Sent when a branch daily cash/finance closure is approved.",
+    recipient: "Branch Manager",
+  },
+  "subscription.created": {
+    label: "Subscription Activated",
+    category: "Memberships & Subscriptions",
+    description: "Sent when a customer purchases a service subscription.",
+    recipient: "Customer",
+  },
+  "subscription.redemption_otp": {
+    label: "Subscription Redemption Verification",
+    category: "Memberships & Subscriptions",
+    description: "Sent when a customer redeems a subscription benefit.",
+    recipient: "Customer",
+  },
+  "subscription.redeemed": {
+    label: "Subscription Redeemed",
+    category: "Memberships & Subscriptions",
+    description: "Sent after a subscription session is redeemed.",
+    recipient: "Customer",
+  },
+  "membership.activated": {
+    label: "Membership Activated",
+    category: "Memberships & Subscriptions",
+    description: "Sent when a customer's salon membership is activated.",
+    recipient: "Customer",
+  },
+  "membership.renewal_reminder": {
+    label: "Membership Renewal Reminder",
+    category: "Memberships & Subscriptions",
+    description: "Sent before a customer's salon membership expires.",
+    recipient: "Customer",
+  },
+  "customer.created": {
+    label: "Customer Welcome",
+    category: "Customers",
+    description: "Sent when a new customer profile is created.",
+    recipient: "Customer",
+  },
+  "leave.approved": {
+    label: "Leave Request Approved",
+    category: "Staff & HR",
+    description: "Sent to staff when their leave request is approved.",
+    recipient: "Staff Member",
+  },
+  "leave.rejected": {
+    label: "Leave Request Declined",
+    category: "Staff & HR",
+    description: "Sent to staff when their leave request is declined.",
+    recipient: "Staff Member",
+  },
+  "leave.cancelled": {
+    label: "Leave Request Cancelled",
+    category: "Staff & HR",
+    description: "Sent to staff when a leave request is cancelled.",
+    recipient: "Staff Member",
+  },
+  "payroll.payslip_published": {
+    label: "Payslip Published (Portal Only)",
+    category: "Staff & HR",
+    description: "Notifies staff that their payslip is ready in the portal. Salary details are never included.",
+    recipient: "Staff Member",
+  },
+  "attendance.marked": {
+    label: "Attendance Recorded",
+    category: "Staff & HR",
+    description: "Sent when a staff member's daily attendance is marked.",
+    recipient: "Staff Member",
+  },
+  "attendance.corrected": {
+    label: "Attendance Updated",
+    category: "Staff & HR",
+    description: "Sent when a staff member's attendance record is corrected.",
+    recipient: "Staff Member",
+  },
+  "auth.email_verification": {
+    label: "Email Verification",
+    category: "Account & Security",
+    description: "Sent when a user needs to verify their email address.",
+    recipient: "User",
+  },
+  "auth.password_reset": {
+    label: "Password Reset Request",
+    category: "Account & Security",
+    description: "Sent when a user requests a password reset.",
+    recipient: "User",
+  },
+  "auth.otp_requested": {
+    label: "One-Time Verification Alert",
+    category: "Account & Security",
+    description: "Sent when a one-time verification code is requested.",
+    recipient: "User",
+  },
+  "user.welcome_credentials": {
+    label: "Staff Account Welcome",
+    category: "Account & Security",
+    description: "Sent when a new staff user account is created.",
+    recipient: "Staff Member",
+  },
+  "inventory.low_stock": {
+    label: "Low Stock Alert",
+    category: "Inventory",
+    description: "Sent when a Salon Consumable or Retail Product reaches its low-stock threshold.",
+    recipient: "Branch / Inventory Manager",
+  },
+  "inventory.out_of_stock": {
+    label: "Out of Stock Alert",
+    category: "Inventory",
+    description: "Sent when a Salon Consumable or Retail Product reaches zero stock.",
+    recipient: "Branch / Inventory Manager",
+  },
+  "inventory.stock_received": {
+    label: "Stock Received",
+    category: "Inventory",
+    description: "Sent when inventory stock is received into a branch.",
+    recipient: "Branch / Inventory Manager",
+  },
+  "inventory.stock_adjusted": {
+    label: "Stock Adjustment Recorded",
+    category: "Inventory",
+    description: "Sent when a manual stock adjustment is recorded for a branch item.",
+    recipient: "Branch / Inventory Manager",
+  },
+  "procurement.po_created": {
+    label: "Purchase Order Created",
+    category: "Supplier & Procurement",
+    description: "Sent when a new purchase order is drafted for a supplier.",
+    recipient: "Procurement Manager",
+  },
+  "procurement.po_submitted": {
+    label: "Purchase Order Awaiting Approval",
+    category: "Supplier & Procurement",
+    description: "Sent to approvers when a purchase order is submitted for approval.",
+    recipient: "Approver / Manager",
+  },
+  "procurement.po_approved": {
+    label: "Purchase Order Approved",
+    category: "Supplier & Procurement",
+    description: "Sent when a submitted purchase order is approved.",
+    recipient: "Purchaser",
+  },
+  "procurement.po_rejected": {
+    label: "Purchase Order Declined",
+    category: "Supplier & Procurement",
+    description: "Sent when a submitted purchase order is declined.",
+    recipient: "Purchaser",
+  },
+  "procurement.goods_received": {
+    label: "Goods Received (GRN)",
+    category: "Supplier & Procurement",
+    description: "Sent when goods are received against a purchase order.",
+    recipient: "Procurement & Inventory Team",
+  },
+};
+
+function deriveEventMeta(eventType, emailVars = [], smsVars = []) {
+  const [prefix = "", action = ""] = String(eventType).split(".");
+  const humanize = (s) =>
+    s
+      .split("_")
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(" ");
+
+  const curated = EVENT_DISPLAY_META[eventType];
+  const label = curated?.label || humanize(action) || eventType;
+  const category =
+    curated?.category || CATEGORY_BY_PREFIX[prefix] || "Account & Security";
+  const description =
+    curated?.description || `Notification sent for ${eventType}.`;
+  const recipient =
+    curated?.recipient ||
+    (["leave", "attendance", "payroll", "user"].includes(prefix)
+      ? "Staff Member"
+      : ["inventory", "procurement", "expense", "finance"].includes(prefix)
+        ? "Manager / Admin"
+        : "Customer");
+
+  const varKeys = Array.from(new Set([...emailVars, ...smsVars]));
+  const variables = varKeys.map((key) => ({
+    key,
+    label: VARIABLE_DISPLAY_META[key]?.label || humanize(key),
+    sampleValue: VARIABLE_DISPLAY_META[key]?.sampleValue || key,
+  }));
+
+  return {
+    label,
+    category,
+    description,
+    recipient,
+    variables,
+  };
+}
+
+/**
+ * Returns the full notification event catalog for an organization, merging
+ * DB overrides (org_override -> global_default) with BUILTIN_DEFAULTS.
+ */
+export async function getNotificationCatalog(organizationId) {
+  const dbTemplates = await NotificationTemplate.find({
+    organizationId: { $in: [organizationId, null] },
+    isActive: true,
+  }).lean();
+
+  const orgMap = new Map();
+  const globalMap = new Map();
+  for (const tpl of dbTemplates) {
+    const key = `${tpl.eventType}:${tpl.channel}`;
+    if (tpl.organizationId) {
+      orgMap.set(key, tpl);
+    } else {
+      globalMap.set(key, tpl);
+    }
+  }
+
+  const eventTypes = new Set([
+    ...Object.keys(BUILTIN_DEFAULTS),
+    ...dbTemplates.map((t) => t.eventType),
+  ]);
+
+  const resolveChannel = (eventType, channel) => {
+    const key = `${eventType}:${channel}`;
+    const orgTpl = orgMap.get(key);
+    if (orgTpl) {
+      return {
+        subject: orgTpl.subject || "",
+        body: orgTpl.body || "",
+        allowedVariables: orgTpl.allowedVariables || [],
+        source: "org_override",
+      };
+    }
+    const globalTpl = globalMap.get(key);
+    if (globalTpl) {
+      return {
+        subject: globalTpl.subject || "",
+        body: globalTpl.body || "",
+        allowedVariables: globalTpl.allowedVariables || [],
+        source: "global_default",
+      };
+    }
+    const builtin = BUILTIN_DEFAULTS[eventType]?.[channel];
+    if (builtin) {
+      return {
+        subject: builtin.subject || "",
+        body: builtin.body || "",
+        allowedVariables: builtin.allowedVariables || [],
+        source: "builtin_default",
+      };
+    }
+    return null;
+  };
+
+  return Array.from(eventTypes)
+    .sort()
+    .map((eventType) => {
+      const email = resolveChannel(eventType, "email");
+      const sms = resolveChannel(eventType, "sms");
+      const meta = deriveEventMeta(
+        eventType,
+        email?.allowedVariables || [],
+        sms?.allowedVariables || [],
+      );
+      return {
+        eventType,
+        ...meta,
+        portalLinkOnly: eventType.startsWith("payroll."),
+        email,
+        sms,
+      };
+    });
 }

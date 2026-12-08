@@ -16,6 +16,11 @@ router.get(
   notificationController.listNotifications,
 );
 router.get(
+  "/catalog",
+  authorize("notifications.templates.view"),
+  notificationController.getCatalog,
+);
+router.get(
   "/templates",
   authorize("notifications.templates.view"),
   notificationController.listTemplates,
