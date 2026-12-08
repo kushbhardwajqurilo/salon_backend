@@ -30,6 +30,7 @@ export const listAppointments = asyncHandler(async (req, res) => {
     customerName,
     customerId,
     staffId,
+    serviceId,
     date,
     startDate,
     endDate,
@@ -39,6 +40,7 @@ export const listAppointments = asyncHandler(async (req, res) => {
   if (status) filter.status = status;
   if (customerId) filter.customerId = customerId;
   if (staffId) filter.staffId = staffId;
+  if (serviceId) filter["services.serviceId"] = serviceId;
   if (date) {
     filter.appointmentDate = date;
   } else if (startDate && endDate) {
