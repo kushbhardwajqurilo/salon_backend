@@ -704,8 +704,21 @@ export async function resolveAndRenderNotificationTemplate({
         ? `₹${(variables.amountInPaise / 100).toFixed(2)}`
         : undefined;
 
+  const resolvedName =
+    variables.name ||
+    variables.customerName ||
+    variables.staffName ||
+    variables.recipientName;
+  const resolvedCustomerName =
+    variables.customerName || variables.name || variables.recipientName;
+  const resolvedStaffName =
+    variables.staffName || variables.name || variables.recipientName;
+
   const mergedVars = {
     ...variables,
+    ...(resolvedName ? { name: resolvedName } : {}),
+    ...(resolvedCustomerName ? { customerName: resolvedCustomerName } : {}),
+    ...(resolvedStaffName ? { staffName: resolvedStaffName } : {}),
     ...(resolvedAmount !== undefined ? { amount: resolvedAmount } : {}),
     brandName,
   };

@@ -19,19 +19,19 @@ let smsWorker = null;
  * Resolves contact info (email or phone) for an orchestrated notification recipient.
  */
 async function resolveRecipientContact({ recipientType, recipientId, organizationId }) {
-  if (!recipientId) return { email: null, phone: null };
+  if (!recipientId) return { email: null, phone: null, name: null };
 
   if (recipientType === "customer" || recipientType === "payer" || recipientType === "beneficiary") {
     const { Customer } = await import("../models/customers/customer.model.js");
     const cust = await Customer.findOne({ _id: recipientId, organizationId }).lean();
-    if (cust) return { email: cust.email || null, phone: cust.phone || null };
+    if (cust) return { email: cust.email || null, phone: cust.phone || null, name: cust.name || null };
   }
 
   const { User } = await import("../models/users/user.model.js");
   const user = await User.findOne({ _id: recipientId, organizationId }).lean();
-  if (user) return { email: user.email || null, phone: user.phone || null };
+  if (user) return { email: user.email || null, phone: user.phone || null, name: user.name || null };
 
-  return { email: null, phone: null };
+  return { email: null, phone: null, name: null };
 }
 
 /**
@@ -92,11 +92,17 @@ export async function processOrchestratedNotificationJob(job, channel) {
     return false;
   }
 
+  const rawMetadata = metadata || claimed.metadata || {};
+  const templateVariables = {
+    ...(contact.name ? { name: contact.name } : {}),
+    ...rawMetadata,
+  };
+
   const rendered = await resolveAndRenderNotificationTemplate({
     organizationId,
     eventType: job.name,
     channel,
-    variables: metadata || claimed.metadata || {},
+    variables: templateVariables,
   });
 
   if (rendered.source === "none" || !rendered.body) {

@@ -88,4 +88,33 @@ describe("Stage 2H — Notification Templates & Branding Foundation", () => {
     expect(res.body).toContain("Luxe Salon");
     expect(res.body).toContain("portal");
   });
+
+  it("falls back to name/recipientName for customerName and staffName", async () => {
+    jest.spyOn(OrganizationSettings, "findOne").mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ businessName: "Luxe Salon" }),
+    });
+    jest.spyOn(NotificationTemplate, "findOne")
+      .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue(null) })
+      .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue(null) });
+
+    const customerRes = await resolveAndRenderNotificationTemplate({
+      organizationId: orgId,
+      eventType: "appointment.created",
+      channel: "email",
+      variables: { name: "Aarav", appointmentCode: "APT-99", startAt: "10:00 AM" },
+    });
+    expect(customerRes.body).toContain("Hello Aarav,");
+
+    jest.spyOn(NotificationTemplate, "findOne")
+      .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue(null) })
+      .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue(null) });
+
+    const staffRes = await resolveAndRenderNotificationTemplate({
+      organizationId: orgId,
+      eventType: "user.welcome_credentials",
+      channel: "email",
+      variables: { recipientName: "Priya" },
+    });
+    expect(staffRes.body).toContain("Hello Priya,");
+  });
 });
