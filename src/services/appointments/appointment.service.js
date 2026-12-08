@@ -1851,12 +1851,12 @@ export class AppointmentService {
       const rescheduledEntry = {
         eventType: "appointment.rescheduled",
         idempotencyKey: `appointment-rescheduled:${appointment._id}:${startIso}:${Date.now()}`,
-        branchId: appointment.branchId || branchId || null,
+        branchId: appointment.branchId?._id || appointment.branchId || branchId || null,
         payload: {
           appointmentId: String(appointment._id),
           appointmentCode:
             appointment.appointmentCode || String(appointment._id),
-          customerId: String(appointment.customerId),
+          customerId: String(appointment.customerId?._id || appointment.customerId),
           startAt: startIso,
         },
         failedAt: new Date(),
