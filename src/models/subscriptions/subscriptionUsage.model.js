@@ -123,10 +123,16 @@ subscriptionUsageSchema.index({ organizationId: 1, subscriptionId: 1, isReversed
 subscriptionUsageSchema.index({ organizationId: 1, customerId: 1, createdAt: -1 });
 subscriptionUsageSchema.index({ organizationId: 1, branchId: 1, createdAt: -1 });
 
-// Unique index enforcing that a specific appointment service line can only be redeemed once
+// Unique index enforcing that a specific appointment service line can only have one active (non-reversed) redemption
 subscriptionUsageSchema.index(
   { appointmentId: 1, appointmentServiceId: 1 },
-  { unique: true, partialFilterExpression: { appointmentServiceId: { $type: "objectId" } } }
+  {
+    unique: true,
+    partialFilterExpression: {
+      appointmentServiceId: { $type: "objectId" },
+      isReversed: false,
+    },
+  }
 );
 
 subscriptionUsageSchema.plugin(auditPlugin);

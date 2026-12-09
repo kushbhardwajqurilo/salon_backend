@@ -3691,6 +3691,9 @@ export class SubscriptionService {
 
         // If appointmentId provided, update the Appointment's service line item status
         if (appointmentId && matchingAptService) {
+          matchingAptService.isRedeemedViaSubscription = true;
+          matchingAptService.appliedSubscriptionId = subscription._id;
+          matchingAptService.subscriptionUsageId = usageRecord._id;
           const AppointmentModel = mongoose.model("Appointment");
           await AppointmentModel.updateOne(
             {
@@ -3701,6 +3704,7 @@ export class SubscriptionService {
             {
               $set: {
                 "services.$.isRedeemedViaSubscription": true,
+                "services.$.appliedSubscriptionId": subscription._id,
                 "services.$.subscriptionUsageId": usageRecord._id,
               },
             },

@@ -644,6 +644,321 @@ export class BillingService {
   }
 
   /**
+   * Loads active (non-reversed) SubscriptionUsage records for an appointment keyed by appointmentServiceId.
+   */
+  async loadActiveAppointmentUsageMap(
+    appointmentId,
+    organizationId,
+    session = null,
+  ) {
+    const usageMap = new Map();
+    if (!appointmentId) return usageMap;
+
+    let query = SubscriptionUsage.find({
+      organizationId,
+      appointmentId,
+      appointmentServiceId: { $ne: null },
+      isReversed: { $ne: true },
+      isDeleted: false,
+    });
+    if (session) query = query.session(session);
+
+    const usages = await query.exec();
+    for (const usage of usages) {
+      if (usage.appointmentServiceId) {
+        usageMap.set(usage.appointmentServiceId.toString(), usage);
+      }
+    }
+    return usageMap;
+  }
+
+  /**
+   * Saves a SubscriptionUsage document while translating duplicate appointment-service redemption
+   * index collisions into a domain-specific 409 Conflict error.
+   */
+  async saveSubscriptionUsageWithConflictGuard(usageDoc, session = null) {
+    try {
+      if (session) {
+        return await usageDoc.save({ session });
+      }
+      return await usageDoc.save();
+    } catch (err) {
+      if (
+        err?.code === 11000 &&
+        (err.keyPattern?.appointmentServiceId ||
+          err.keyValue?.appointmentServiceId)
+      ) {
+        throw new AppError(
+          "Subscription entitlement has already been redeemed for this appointment service line.",
+          409,
+        );
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Settles invoice service lines covered by pre-existing subscriptions without double-deducting
+   * lines whose appointment service already has an active SubscriptionUsage record.
+   */
+  async settlePreExistingSubscriptionLines({
+    invoice,
+    organizationId,
+    userId,
+    session,
+  }) {
+    const existingCoveredLines = (invoice.lines || []).filter(
+      (l) =>
+        l.lineType === "service" &&
+        l.isCoveredBySubscription &&
+        l.appliedSubscriptionId &&
+        !l.subscriptionUsageId,
+    );
+
+    if (existingCoveredLines.length === 0) return;
+
+    const existingUsageMap = invoice.appointmentId
+      ? await this.loadActiveAppointmentUsageMap(
+          invoice.appointmentId,
+          organizationId,
+          session,
+        )
+      : new Map();
+
+    for (const ecLine of existingCoveredLines) {
+      const aptServiceKey = ecLine.appointmentServiceId
+        ? ecLine.appointmentServiceId.toString()
+        : null;
+      const existingActiveUsage = aptServiceKey
+        ? existingUsageMap.get(aptServiceKey)
+        : null;
+
+      if (existingActiveUsage) {
+        ecLine.subscriptionUsageId = existingActiveUsage._id;
+        if (!ecLine.appliedSubscriptionId) {
+          ecLine.appliedSubscriptionId = existingActiveUsage.subscriptionId;
+        }
+        continue;
+      }
+
+      const targetSub = await Subscription.findOne({
+        _id: ecLine.appliedSubscriptionId,
+        organizationId,
+        isDeleted: false,
+      }).session(session);
+
+      if (!targetSub) {
+        throw new AppError(
+          `Subscription ${ecLine.appliedSubscriptionId} referenced on service line '${ecLine.name}' was not found.`,
+          404,
+        );
+      }
+
+      const qtyToDeduct = ecLine.quantity || 1;
+      let member = null;
+      if (
+        Array.isArray(targetSub.members) &&
+        targetSub.members.length > 0 &&
+        invoice.customerId
+      ) {
+        member = targetSub.members.find(
+          (m) => m.customerId.toString() === invoice.customerId.toString(),
+        );
+      }
+
+      const entList = member ? member.entitlements : targetSub.entitlements;
+      const targetEnt = (entList || []).find(
+        (e) =>
+          e.serviceId &&
+          e.serviceId.toString() === ecLine.serviceId.toString(),
+      );
+
+      if (!targetEnt || (targetEnt.remainingQuantity || 0) < qtyToDeduct) {
+        throw new AppError(
+          `Insufficient subscription entitlement balance for '${ecLine.name}'. Required: ${qtyToDeduct}, Available: ${targetEnt?.remainingQuantity ?? 0}. Entitlement may have been consumed by a concurrent transaction.`,
+          409,
+        );
+      }
+
+      if (member) {
+        targetEnt.usedQuantity = (targetEnt.usedQuantity || 0) + qtyToDeduct;
+        targetEnt.remainingQuantity = Math.max(
+          0,
+          targetEnt.remainingQuantity - qtyToDeduct,
+        );
+        if (member.entitlements.every((e) => e.remainingQuantity === 0)) {
+          member.status = "exhausted";
+        }
+        // Also synchronize root entitlements if present
+        const rootEnt = (targetSub.entitlements || []).find(
+          (e) =>
+            e.serviceId &&
+            e.serviceId.toString() === ecLine.serviceId.toString(),
+        );
+        if (rootEnt) {
+          rootEnt.usedQuantity = (rootEnt.usedQuantity || 0) + qtyToDeduct;
+          rootEnt.remainingQuantity = Math.max(
+            0,
+            rootEnt.remainingQuantity - qtyToDeduct,
+          );
+        }
+      } else {
+        targetEnt.usedQuantity = (targetEnt.usedQuantity || 0) + qtyToDeduct;
+        targetEnt.remainingQuantity = Math.max(
+          0,
+          targetEnt.remainingQuantity - qtyToDeduct,
+        );
+      }
+
+      const allMemberEntsExhausted =
+        Array.isArray(targetSub.members) && targetSub.members.length > 0
+          ? targetSub.members.every((m) =>
+              (m.entitlements || []).every((e) => e.remainingQuantity === 0),
+            )
+          : true;
+      const allRootEntsExhausted =
+        Array.isArray(targetSub.entitlements) &&
+        targetSub.entitlements.length > 0
+          ? targetSub.entitlements.every((e) => e.remainingQuantity === 0)
+          : true;
+
+      if (allMemberEntsExhausted && allRootEntsExhausted) {
+        targetSub.status = "exhausted";
+      }
+      await targetSub.save({ session });
+
+      const existingUsage = new SubscriptionUsage({
+        organizationId,
+        branchId: invoice.branchId,
+        subscriptionId: targetSub._id,
+        customerId: invoice.customerId,
+        serviceId: ecLine.serviceId,
+        serviceName: ecLine.name,
+        quantity: qtyToDeduct,
+        verifiedBy: userId,
+        verificationMethod: "manual",
+        attribution: {
+          performedBy: ecLine.attribution?.performedBy || null,
+        },
+        reason: `Service coverage on Invoice #${invoice.invoiceNumber}`,
+        appointmentId: invoice.appointmentId || null,
+        appointmentServiceId: ecLine.appointmentServiceId || null,
+        appointmentCode: invoice.appointmentCode || null,
+        subscriptionInvoiceId: invoice._id,
+      });
+      await this.saveSubscriptionUsageWithConflictGuard(existingUsage, session);
+      ecLine.subscriptionUsageId = existingUsage._id;
+      if (existingUsage.appointmentServiceId) {
+        existingUsageMap.set(
+          existingUsage.appointmentServiceId.toString(),
+          existingUsage,
+        );
+      }
+    }
+  }
+
+  /**
+   * Reverses SubscriptionUsage records created during zero-due invoice finalization when that invoice is cancelled.
+   */
+  async reverseInvoiceCreatedSubscriptionUsages({
+    invoice,
+    organizationId,
+    userId,
+    reason,
+    session,
+  }) {
+    if (invoice.status !== "finalized") return;
+
+    const lineUsageIds = (invoice.lines || [])
+      .map((l) => l.subscriptionUsageId)
+      .filter(Boolean);
+    if (lineUsageIds.length === 0) return;
+
+    const invoiceCreatedUsages = await SubscriptionUsage.find({
+      _id: { $in: lineUsageIds },
+      organizationId,
+      subscriptionInvoiceId: invoice._id,
+      reason: { $regex: /^Service coverage on Invoice #/ },
+      isReversed: { $ne: true },
+      isDeleted: false,
+    }).session(session);
+
+    for (const usage of invoiceCreatedUsages) {
+      usage.isReversed = true;
+      usage.reversedAt = new Date();
+      usage.reversedBy = userId;
+      usage.reversalReason = reason || `Invoice #${invoice.invoiceNumber} cancelled`;
+      await usage.save({ session });
+
+      const targetSub = await Subscription.findOne({
+        _id: usage.subscriptionId,
+        organizationId,
+        isDeleted: false,
+      }).session(session);
+
+      if (targetSub) {
+        const qtyToRestore = usage.quantity || 1;
+        const member =
+          Array.isArray(targetSub.members) &&
+          targetSub.members.length > 0 &&
+          usage.customerId
+            ? targetSub.members.find(
+                (m) => m.customerId.toString() === usage.customerId.toString(),
+              )
+            : null;
+
+        const restoreEntitlement = (ent) => {
+          if (!ent) return;
+          ent.usedQuantity = Math.max(0, (ent.usedQuantity || 0) - qtyToRestore);
+          ent.remainingQuantity = Math.min(
+            ent.totalQuantity ?? (ent.remainingQuantity || 0) + qtyToRestore,
+            (ent.remainingQuantity || 0) + qtyToRestore,
+          );
+        };
+
+        if (member) {
+          const memberEnt = (member.entitlements || []).find(
+            (e) =>
+              e.serviceId &&
+              e.serviceId.toString() === usage.serviceId.toString(),
+          );
+          restoreEntitlement(memberEnt);
+          if (member.status === "exhausted") {
+            member.status = "active";
+          }
+          const rootEnt = (targetSub.entitlements || []).find(
+            (e) =>
+              e.serviceId &&
+              e.serviceId.toString() === usage.serviceId.toString(),
+          );
+          restoreEntitlement(rootEnt);
+        } else {
+          const rootEnt = (targetSub.entitlements || []).find(
+            (e) =>
+              e.serviceId &&
+              e.serviceId.toString() === usage.serviceId.toString(),
+          );
+          restoreEntitlement(rootEnt);
+        }
+
+        if (targetSub.status === "exhausted") {
+          targetSub.status = "active";
+        }
+        await targetSub.save({ session });
+      }
+
+      for (const invLine of invoice.lines || []) {
+        if (
+          invLine.subscriptionUsageId &&
+          invLine.subscriptionUsageId.toString() === usage._id.toString()
+        ) {
+          invLine.subscriptionUsageId = null;
+        }
+      }
+    }
+  }
+
+  /**
    * 1. CREATE DRAFT INVOICE FROM APPOINTMENT
    */
   async createInvoiceFromAppointment(
@@ -764,18 +1079,31 @@ export class BillingService {
     const now = new Date();
     // Track simulated consumption per subscription & service during invoice line generation to prevent duplicate coverage
     const allocatedEntitlementCounts = new Map(); // key: `${subId}_${serviceId}` -> number of lines covered
+    const existingAptUsageMap = await this.loadActiveAppointmentUsageMap(
+      appointment._id,
+      organizationId,
+      session,
+    );
 
     const invoiceLines = (appointment.services || []).map((s) => {
       const unitPrice = Number(s.price); // Authoritative snapshot price from appointment
       const quantity = 1;
       const lineTotal = Number((unitPrice * quantity).toFixed(2));
 
+      const hydratedUsage =
+        !s.subscriptionUsageId && s._id
+          ? existingAptUsageMap.get(s._id.toString())
+          : null;
+      const resolvedUsageId = s.subscriptionUsageId || hydratedUsage?._id || null;
+      const resolvedAppliedSubId =
+        s.appliedSubscriptionId || hydratedUsage?.subscriptionId || null;
+
       let isCovered = false;
-      if (s.isRedeemedViaSubscription || s.subscriptionUsageId) {
+      if (s.isRedeemedViaSubscription || resolvedUsageId) {
         // Line was already redeemed and verified at appointment completion
         isCovered = true;
-      } else if (s.appliedSubscriptionId) {
-        const sub = subscriptionMap.get(s.appliedSubscriptionId.toString());
+      } else if (resolvedAppliedSubId) {
+        const sub = subscriptionMap.get(resolvedAppliedSubId.toString());
         if (sub) {
           const isCorrectOrg =
             sub.organizationId.toString() === organizationId.toString();
@@ -869,8 +1197,8 @@ export class BillingService {
         unitPrice,
         lineTotal,
         isCoveredBySubscription: isCovered,
-        appliedSubscriptionId: s.appliedSubscriptionId || null,
-        subscriptionUsageId: s.subscriptionUsageId || null,
+        appliedSubscriptionId: resolvedAppliedSubId,
+        subscriptionUsageId: resolvedUsageId,
         subscriptionCoveredAmount,
         discountAmount: 0,
         customerPayable: Math.max(
@@ -2349,24 +2677,36 @@ export class BillingService {
     }
 
     if (appointment && Array.isArray(appointment.services)) {
+      const existingAptUsageMap = await this.loadActiveAppointmentUsageMap(
+        appointment._id,
+        organizationId,
+        session,
+      );
+
       for (const s of appointment.services) {
         const unitPrice = Number(s.price); // Authoritative snapshot price
         const quantity = 1;
         const lineTotal = Number((unitPrice * quantity).toFixed(2));
 
+        const hydratedUsage =
+          !s.subscriptionUsageId && s._id
+            ? existingAptUsageMap.get(s._id.toString())
+            : null;
         let isCovered = false;
-        let appliedSubscriptionId = s.appliedSubscriptionId || null;
-        let subscriptionUsageId = s.subscriptionUsageId || null;
+        let appliedSubscriptionId =
+          s.appliedSubscriptionId || hydratedUsage?.subscriptionId || null;
+        let subscriptionUsageId =
+          s.subscriptionUsageId || hydratedUsage?._id || null;
 
         // Check if pre-redeemed
-        if (s.isRedeemedViaSubscription || s.subscriptionUsageId) {
+        if (s.isRedeemedViaSubscription || subscriptionUsageId) {
           isCovered = true;
         } else if (
-          s.appliedSubscriptionId &&
-          existingSubMap.has(s.appliedSubscriptionId.toString())
+          appliedSubscriptionId &&
+          existingSubMap.has(appliedSubscriptionId.toString())
         ) {
           // Check existing active subscription linked to appointment
-          const sub = existingSubMap.get(s.appliedSubscriptionId.toString());
+          const sub = existingSubMap.get(appliedSubscriptionId.toString());
           let member = null;
           let isCustomerEnrolled = false;
           if (Array.isArray(sub.members) && sub.members.length > 0) {
@@ -5073,124 +5413,12 @@ export class BillingService {
 
       // If an invoice is fully covered by subscription / zero-due upon finalization, settle subscriptions atomically
       if (invoice.paymentStatus === "paid") {
-        const existingCoveredLines = invoice.lines.filter(
-          (l) =>
-            l.lineType === "service" &&
-            l.isCoveredBySubscription &&
-            l.appliedSubscriptionId &&
-            !l.subscriptionUsageId,
-        );
-
-        for (const ecLine of existingCoveredLines) {
-          const targetSub = await Subscription.findOne({
-            _id: ecLine.appliedSubscriptionId,
-            organizationId,
-            isDeleted: false,
-          }).session(session);
-
-          if (!targetSub) {
-            throw new AppError(
-              `Subscription ${ecLine.appliedSubscriptionId} referenced on service line '${ecLine.name}' was not found.`,
-              404,
-            );
-          }
-
-          const qtyToDeduct = ecLine.quantity || 1;
-          let member = null;
-          if (
-            Array.isArray(targetSub.members) &&
-            targetSub.members.length > 0 &&
-            invoice.customerId
-          ) {
-            member = targetSub.members.find(
-              (m) => m.customerId.toString() === invoice.customerId.toString(),
-            );
-          }
-
-          const entList = member ? member.entitlements : targetSub.entitlements;
-          const targetEnt = (entList || []).find(
-            (e) =>
-              e.serviceId &&
-              e.serviceId.toString() === ecLine.serviceId.toString(),
-          );
-
-          if (!targetEnt || (targetEnt.remainingQuantity || 0) < qtyToDeduct) {
-            throw new AppError(
-              `Insufficient subscription entitlement balance for '${ecLine.name}'. Required: ${qtyToDeduct}, Available: ${targetEnt?.remainingQuantity ?? 0}. Entitlement may have been consumed by a concurrent transaction.`,
-              409,
-            );
-          }
-
-          if (member) {
-            targetEnt.usedQuantity =
-              (targetEnt.usedQuantity || 0) + qtyToDeduct;
-            targetEnt.remainingQuantity = Math.max(
-              0,
-              targetEnt.remainingQuantity - qtyToDeduct,
-            );
-            if (member.entitlements.every((e) => e.remainingQuantity === 0)) {
-              member.status = "exhausted";
-            }
-            // Also synchronize root entitlements if present
-            const rootEnt = (targetSub.entitlements || []).find(
-              (e) =>
-                e.serviceId &&
-                e.serviceId.toString() === ecLine.serviceId.toString(),
-            );
-            if (rootEnt) {
-              rootEnt.usedQuantity = (rootEnt.usedQuantity || 0) + qtyToDeduct;
-              rootEnt.remainingQuantity = Math.max(
-                0,
-                rootEnt.remainingQuantity - qtyToDeduct,
-              );
-            }
-          } else {
-            targetEnt.usedQuantity =
-              (targetEnt.usedQuantity || 0) + qtyToDeduct;
-            targetEnt.remainingQuantity = Math.max(
-              0,
-              targetEnt.remainingQuantity - qtyToDeduct,
-            );
-          }
-
-          const allMemberEntsExhausted =
-            Array.isArray(targetSub.members) && targetSub.members.length > 0
-              ? targetSub.members.every((m) =>
-                  (m.entitlements || []).every(
-                    (e) => e.remainingQuantity === 0,
-                  ),
-                )
-              : true;
-          const allRootEntsExhausted =
-            Array.isArray(targetSub.entitlements) &&
-            targetSub.entitlements.length > 0
-              ? targetSub.entitlements.every((e) => e.remainingQuantity === 0)
-              : true;
-
-          if (allMemberEntsExhausted && allRootEntsExhausted) {
-            targetSub.status = "exhausted";
-          }
-          await targetSub.save({ session });
-
-          const existingUsage = new SubscriptionUsage({
-            organizationId,
-            branchId: invoice.branchId,
-            subscriptionId: targetSub._id,
-            customerId: invoice.customerId,
-            serviceId: ecLine.serviceId,
-            serviceName: ecLine.name,
-            quantity: qtyToDeduct,
-            verifiedBy: userId,
-            verificationMethod: "manual",
-            reason: `Service coverage on Invoice #${invoice.invoiceNumber}`,
-            appointmentId: invoice.appointmentId || null,
-            appointmentServiceId: ecLine.appointmentServiceId || null,
-            appointmentCode: invoice.appointmentCode || null,
-            subscriptionInvoiceId: invoice._id,
-          });
-          await existingUsage.save({ session });
-          ecLine.subscriptionUsageId = existingUsage._id;
-        }
+        await this.settlePreExistingSubscriptionLines({
+          invoice,
+          organizationId,
+          userId,
+          session,
+        });
       }
 
       // If a coupon was applied to this invoice, atomically commit usage and ledger entry
@@ -5472,6 +5700,15 @@ export class BillingService {
         organizationId,
         session,
       );
+
+      // Reverse any SubscriptionUsage records created by zero-due finalization of this invoice
+      await this.reverseInvoiceCreatedSubscriptionUsages({
+        invoice,
+        organizationId,
+        userId,
+        reason,
+        session,
+      });
 
       invoice.status = "cancelled";
       invoice.cancelledAt = new Date();
@@ -5943,6 +6180,33 @@ export class BillingService {
           }
         }
 
+        // Reconcile any covered service lines whose appointment service already has an active SubscriptionUsage
+        if (updatedInvoice.appointmentId) {
+          const existingUsageMap = await this.loadActiveAppointmentUsageMap(
+            updatedInvoice.appointmentId,
+            organizationId,
+            session,
+          );
+          for (const invLine of updatedInvoice.lines || []) {
+            if (
+              invLine.lineType === "service" &&
+              invLine.isCoveredBySubscription &&
+              !invLine.subscriptionUsageId &&
+              invLine.appointmentServiceId
+            ) {
+              const matchedUsage = existingUsageMap.get(
+                invLine.appointmentServiceId.toString(),
+              );
+              if (matchedUsage) {
+                invLine.subscriptionUsageId = matchedUsage._id;
+                if (!invLine.appliedSubscriptionId) {
+                  invLine.appliedSubscriptionId = matchedUsage.subscriptionId;
+                }
+              }
+            }
+          }
+        }
+
         // If invoice contains newly purchased subscription plan lines, activate or instantiate the subscription atomically
         const subPlanLines = updatedInvoice.lines.filter(
           (l) => l.lineType === "subscription" && l.subscriptionPlanId,
@@ -5958,24 +6222,28 @@ export class BillingService {
             const endDate = new Date(startDate);
             endDate.setMonth(endDate.getMonth() + plan.validityMonths);
 
-            // Compute same-appointment consumed quantity if this invoice waived an appointment service
-            let consumedThisInvoice = 0;
+            // Compute same-appointment consumed quantity only for waived lines not already backed by a subscription/usage
             const waivedServiceLines = updatedInvoice.lines.filter(
-              (l) => l.lineType === "service" && l.isCoveredBySubscription,
+              (l) =>
+                l.lineType === "service" &&
+                l.isCoveredBySubscription &&
+                !l.appliedSubscriptionId &&
+                !l.subscriptionUsageId,
             );
+            const matchedWaivedLines = [];
 
             // Entitlement instantiation
             const memberEntitlements = (plan.entitlements || []).map((e) => {
               let used = 0;
-              // If an appointment service matches this entitlement, deduct exactly 1 used session
               const matchingWaived = waivedServiceLines.filter(
                 (wl) =>
                   wl.serviceId &&
-                  wl.serviceId.toString() === e.serviceId.toString(),
+                  wl.serviceId.toString() === e.serviceId.toString() &&
+                  !matchedWaivedLines.includes(wl),
               );
               if (matchingWaived.length > 0 && e.quantity > 0) {
                 used = Math.min(e.quantity, matchingWaived.length);
-                consumedThisInvoice += used;
+                matchedWaivedLines.push(...matchingWaived.slice(0, used));
               }
               return {
                 serviceId: e.serviceId,
@@ -6024,8 +6292,12 @@ export class BillingService {
             sLine.subscriptionId = newSub._id;
 
             // If same-appointment service consumed an entitlement session, create an immutable SubscriptionUsage record
-            for (const wl of waivedServiceLines) {
-              if (wl.serviceId && !wl.appliedSubscriptionId) {
+            for (const wl of matchedWaivedLines) {
+              if (
+                wl.serviceId &&
+                !wl.appliedSubscriptionId &&
+                !wl.subscriptionUsageId
+              ) {
                 const sUsage = new SubscriptionUsage({
                   organizationId,
                   branchId: updatedInvoice.branchId,
@@ -6045,7 +6317,10 @@ export class BillingService {
                   appointmentCode: updatedInvoice.appointmentCode || null,
                   subscriptionInvoiceId: updatedInvoice._id,
                 });
-                await sUsage.save({ session });
+                await this.saveSubscriptionUsageWithConflictGuard(
+                  sUsage,
+                  session,
+                );
                 wl.subscriptionUsageId = sUsage._id;
                 wl.appliedSubscriptionId = newSub._id;
               }
@@ -6054,130 +6329,12 @@ export class BillingService {
         }
 
         // If invoice covered services using PRE-EXISTING subscriptions, record usage and decrement entitlement
-        const existingCoveredLines = updatedInvoice.lines.filter(
-          (l) =>
-            l.lineType === "service" &&
-            l.isCoveredBySubscription &&
-            l.appliedSubscriptionId &&
-            !l.subscriptionUsageId,
-        );
-
-        // Validate and atomically decrement required entitlements
-        for (const ecLine of existingCoveredLines) {
-          const targetSub = await Subscription.findOne({
-            _id: ecLine.appliedSubscriptionId,
-            organizationId,
-            isDeleted: false,
-          }).session(session);
-
-          if (!targetSub) {
-            throw new AppError(
-              `Subscription ${ecLine.appliedSubscriptionId} referenced on service line '${ecLine.name}' was not found.`,
-              404,
-            );
-          }
-
-          const qtyToDeduct = ecLine.quantity || 1;
-          let member = null;
-          if (
-            Array.isArray(targetSub.members) &&
-            targetSub.members.length > 0 &&
-            updatedInvoice.customerId
-          ) {
-            member = targetSub.members.find(
-              (m) =>
-                m.customerId.toString() ===
-                updatedInvoice.customerId.toString(),
-            );
-          }
-
-          const entList = member ? member.entitlements : targetSub.entitlements;
-          const targetEnt = (entList || []).find(
-            (e) =>
-              e.serviceId &&
-              e.serviceId.toString() === ecLine.serviceId.toString(),
-          );
-
-          if (!targetEnt || (targetEnt.remainingQuantity || 0) < qtyToDeduct) {
-            throw new AppError(
-              `Insufficient subscription entitlement balance for '${ecLine.name}'. Required: ${qtyToDeduct}, Available: ${targetEnt?.remainingQuantity ?? 0}. Entitlement may have been consumed by a concurrent transaction.`,
-              409,
-            );
-          }
-
-          if (member) {
-            targetEnt.usedQuantity =
-              (targetEnt.usedQuantity || 0) + qtyToDeduct;
-            targetEnt.remainingQuantity = Math.max(
-              0,
-              targetEnt.remainingQuantity - qtyToDeduct,
-            );
-            if (member.entitlements.every((e) => e.remainingQuantity === 0)) {
-              member.status = "exhausted";
-            }
-            // Also synchronize root entitlements if present
-            const rootEnt = (targetSub.entitlements || []).find(
-              (e) =>
-                e.serviceId &&
-                e.serviceId.toString() === ecLine.serviceId.toString(),
-            );
-            if (rootEnt) {
-              rootEnt.usedQuantity = (rootEnt.usedQuantity || 0) + qtyToDeduct;
-              rootEnt.remainingQuantity = Math.max(
-                0,
-                rootEnt.remainingQuantity - qtyToDeduct,
-              );
-            }
-          } else {
-            targetEnt.usedQuantity =
-              (targetEnt.usedQuantity || 0) + qtyToDeduct;
-            targetEnt.remainingQuantity = Math.max(
-              0,
-              targetEnt.remainingQuantity - qtyToDeduct,
-            );
-          }
-
-          const allMemberEntsExhausted =
-            Array.isArray(targetSub.members) && targetSub.members.length > 0
-              ? targetSub.members.every((m) =>
-                  (m.entitlements || []).every(
-                    (e) => e.remainingQuantity === 0,
-                  ),
-                )
-              : true;
-          const allRootEntsExhausted =
-            Array.isArray(targetSub.entitlements) &&
-            targetSub.entitlements.length > 0
-              ? targetSub.entitlements.every((e) => e.remainingQuantity === 0)
-              : true;
-
-          if (allMemberEntsExhausted && allRootEntsExhausted) {
-            targetSub.status = "exhausted";
-          }
-          await targetSub.save({ session });
-
-          const existingUsage = new SubscriptionUsage({
-            organizationId,
-            branchId: updatedInvoice.branchId,
-            subscriptionId: targetSub._id,
-            customerId: updatedInvoice.customerId,
-            serviceId: ecLine.serviceId,
-            serviceName: ecLine.name,
-            quantity: qtyToDeduct,
-            verifiedBy: userId,
-            verificationMethod: "manual",
-            attribution: {
-              performedBy: ecLine.attribution?.performedBy || null,
-            },
-            reason: `Service coverage on Invoice #${updatedInvoice.invoiceNumber}`,
-            appointmentId: updatedInvoice.appointmentId || null,
-            appointmentServiceId: ecLine.appointmentServiceId || null,
-            appointmentCode: updatedInvoice.appointmentCode || null,
-            subscriptionInvoiceId: updatedInvoice._id,
-          });
-          await existingUsage.save({ session });
-          ecLine.subscriptionUsageId = existingUsage._id;
-        }
+        await this.settlePreExistingSubscriptionLines({
+          invoice: updatedInvoice,
+          organizationId,
+          userId,
+          session,
+        });
 
         // If invoice contains newly purchased membership lines, instantiate CustomerMembership atomically for all beneficiaries
         const membershipLines = updatedInvoice.lines.filter(
