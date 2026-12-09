@@ -173,5 +173,44 @@ describe("Context-Based Staff Classification & Filtering", () => {
       expect(res.data[0].name).toBe("Stylist A");
       expect(res.data[0].isServiceProvider).toBe(true);
     });
+
+    it("re-infers isServiceProvider in updateStaff when designation changes without explicit isServiceProvider", async () => {
+      const staffService = new StaffService();
+      staffService.auditLogService.createAuditLog = jest.fn().mockResolvedValue({});
+      jest.spyOn(staffService, "runTransaction").mockImplementation(async (op) => await op({}));
+      jest.spyOn(staffService.staffRepo, "findById").mockResolvedValue({
+        _id: "s1",
+        name: "Aarti",
+        designation: "Senior Stylist",
+        isServiceProvider: true,
+        userId: null,
+        status: "active",
+      });
+      const updateSpy = jest
+        .spyOn(staffService.staffRepo, "updateById")
+        .mockResolvedValue({
+          _id: "s1",
+          designation: "Salon Manager",
+          isServiceProvider: false,
+        });
+
+      await staffService.updateStaff(
+        "s1",
+        { designation: "Salon Manager" },
+        "org-1",
+        "actor-1",
+      );
+
+      expect(updateSpy).toHaveBeenCalledWith(
+        "s1",
+        expect.objectContaining({
+          designation: "Salon Manager",
+          isServiceProvider: false,
+        }),
+        "org-1",
+        "actor-1",
+        expect.anything(),
+      );
+    });
   });
 });

@@ -18,6 +18,7 @@
     "services:migrate-gender": "node src/scripts/migrateServicesGender.js",
     "db:migrate-to-atlas": "node src/scripts/transferToAtlas.js",
     "staff:assign-all-services": "node src/scripts/assignAllServicesToStaff.js",
+    "staff:backfill-service-provider": "node src/scripts/backfillStaffServiceProvider.js",
     "db:clean-tests": "node src/scripts/cleanTestDatabases.js"
   },
   "keywords": [],

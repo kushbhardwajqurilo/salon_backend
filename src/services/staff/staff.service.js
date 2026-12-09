@@ -480,9 +480,31 @@ export class StaffService {
         data.userId = null;
       }
 
+      const updatePayload = { ...data };
+      if (
+        updatePayload.isServiceProvider === undefined &&
+        (updatePayload.designation !== undefined || updatePayload.userId !== undefined)
+      ) {
+        const effectiveUserId =
+          updatePayload.userId !== undefined ? updatePayload.userId : staff.userId;
+        let linkedRoleName = null;
+        if (effectiveUserId) {
+          const roleMap = await loadStaffUserRoleMap(
+            [{ _id: staff._id, userId: effectiveUserId }],
+            User,
+            session,
+          );
+          linkedRoleName = roleMap.get(String(staff._id)) || null;
+        }
+        updatePayload.isServiceProvider = resolveStaffIsServiceProvider(
+          { designation: updatePayload.designation ?? staff.designation },
+          linkedRoleName,
+        );
+      }
+
       const updatedStaff = await this.staffRepo.updateById(
         id,
-        data,
+        updatePayload,
         organizationId,
         actorId,
         session,
