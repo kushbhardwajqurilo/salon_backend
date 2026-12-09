@@ -18,6 +18,7 @@ import {
   calculateRateDelta,
   maskPhoneNumber,
 } from "./reportCalculations.js";
+import { buildCsv } from "../../utils/csv.js";
 
 const DEFAULT_PAGE_SIZE = 10;
 
@@ -1488,30 +1489,30 @@ class ReportsService {
       });
       const headers = ["Invoice Number", "Client Name", "Date", "Billed (INR)", "Paid (INR)", "Due (INR)", "Status"];
       const rows = rep.recentTransactions.map((t) => [
-        `"${t.invoiceNumber}"`,
-        `"${t.clientName}"`,
-        `"${t.date}"`,
+        t.invoiceNumber,
+        t.clientName,
+        t.date,
         t.billedAmount,
         t.paidAmount,
         t.dueAmount,
-        `"${t.paymentStatus}"`,
+        t.paymentStatus,
       ]);
-      csvData = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
+      csvData = buildCsv(headers, rows);
     } else if (reportType === "staff-performance") {
       const rep = await this.getStaffPerformanceReport(organizationId, branchId, query, {
         includeAllRows: true,
       });
       const headers = ["Staff Name", "Code", "Services Completed", "Chair Hours", "Service Revenue (INR)", "Retail Sales (INR)", "Total Production (INR)"];
       const rows = rep.rankings.map((r) => [
-        `"${r.name}"`,
-        `"${r.staffCode}"`,
+        r.name,
+        r.staffCode,
         r.servicesCompletedCount,
         r.serviceHours,
         r.serviceRevenueCredit,
         r.retailSalesCredit,
         r.totalRevenueContribution,
       ]);
-      csvData = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
+      csvData = buildCsv(headers, rows);
     } else if (reportType === "customer-retention") {
       const rep = await this.getCustomerRetentionReport(
         organizationId,
@@ -1522,45 +1523,46 @@ class ReportsService {
       );
       const headers = ["Client Name", "Phone", "Last Visit Date", "Lifetime Visits", "Days Inactive", "Status Tier"];
       const rows = rep.clientDirectory.map((c) => [
-        `"${c.name}"`,
-        `"${c.phone}"`,
-        `"${c.lastVisitDate}"`,
+        c.name,
+        c.phone,
+        c.lastVisitDate,
         c.totalLifetimeVisits,
         c.daysSinceLastVisit,
-        `"${c.statusTier}"`,
+        c.statusTier,
       ]);
-      csvData = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
+      csvData = buildCsv(headers, rows);
     } else if (reportType === "service-analytics") {
       const rep = await this.getServiceAnalyticsReport(organizationId, branchId, query, {
         includeAllRows: true,
       });
       const headers = ["Service Name", "Category", "Executions", "Avg Duration (Min)", "Gross Revenue (INR)", "Share (%)"];
       const rows = rep.topServices.map((s) => [
-        `"${s.name}"`,
-        `"${s.category}"`,
+        s.name,
+        s.category,
         s.executionCount,
         s.averageDurationMinutes,
         s.totalGrossRevenue,
         s.percentageContribution,
       ]);
-      csvData = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
+      csvData = buildCsv(headers, rows);
     } else if (reportType === "inventory") {
       const rep = await this.getInventoryReport(organizationId, branchId, query, {
-        includeAllLowStockAlerts: true,
-        includeMovementLogs: false,
+        includeAllLowStockAlerts: false,
+        includeMovementLogs: true,
+        includeAllMovementLogs: true,
       });
-      const headers = ["Product Name", "SKU", "Category", "Usage Type", "Consumables On-Hand", "Retail On-Hand", "Reorder Level", "Urgency"];
-      const rows = rep.lowStockAlerts.map((a) => [
-        `"${a.name}"`,
-        `"${a.sku}"`,
-        `"${a.category}"`,
-        `"${a.usageType}"`,
-        a.onHandConsumables,
-        a.onHandRetail,
-        a.reorderLevel,
-        `"${a.urgency}"`,
+      const headers = ["Timestamp", "Product Name", "SKU", "Movement Type", "Quantity Delta", "Stock Domain", "Actor", "Notes"];
+      const rows = rep.movementLogs.map((m) => [
+        m.timestamp,
+        m.productName,
+        m.sku,
+        m.movementType,
+        m.quantityDelta,
+        m.stockDomain,
+        m.actorName,
+        m.notes,
       ]);
-      csvData = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
+      csvData = buildCsv(headers, rows);
     }
 
     return csvData;

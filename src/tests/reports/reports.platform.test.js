@@ -1283,7 +1283,7 @@ describe("Reports & Analytics Comprehensive Verification Suite", () => {
 
       expect(res.status).toBe(200);
       expect(res.headers["content-type"]).toMatch(/text\/csv/);
-      expect(res.text).toContain("Product Name,SKU,Category,Usage Type,Consumables On-Hand,Retail On-Hand,Reorder Level,Urgency");
+      expect(res.text).toContain("Timestamp,Product Name,SKU,Movement Type,Quantity Delta,Stock Domain,Actor,Notes");
     });
   });
 });
