@@ -524,6 +524,13 @@ export class AppointmentService {
           code: REASON_CODES.STAFF_INACTIVE,
         });
       }
+      if (reasons.includes(REASON_CODES.STAFF_NOT_SERVICE_PROVIDER)) {
+        throw new AppError(
+          "Only stylists / service providers can be assigned to appointments",
+          400,
+          { code: REASON_CODES.STAFF_NOT_SERVICE_PROVIDER },
+        );
+      }
       if (reasons.includes(REASON_CODES.BRANCH_NOT_ASSIGNED)) {
         throw new AppError(
           "This staff member is not assigned to this branch",

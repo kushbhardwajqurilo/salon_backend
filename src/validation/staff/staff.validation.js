@@ -10,6 +10,7 @@ export const createStaffSchema = z.object({
     email: z.string().email("Invalid email address").trim().toLowerCase(),
     phone: z.string().regex(/^\+?[1-9]\d{1,14}$/, "Invalid phone number format (E.164)"),
     designation: z.string().min(1, "Designation is required").trim(),
+    isServiceProvider: z.boolean().nullable().optional(),
     joiningDate: z.preprocess(
       (val) => (typeof val === "string" ? new Date(val) : val),
       z.date({ required_error: "Joining date is required" })
@@ -30,6 +31,7 @@ export const updateStaffSchema = z.object({
     email: z.string().email("Invalid email address").trim().toLowerCase().optional(),
     phone: z.string().regex(/^\+?[1-9]\d{1,14}$/, "Invalid phone number format (E.164)").optional(),
     designation: z.string().min(1, "Designation is required").trim().optional(),
+    isServiceProvider: z.boolean().nullable().optional(),
     joiningDate: z.preprocess(
       (val) => (typeof val === "string" ? new Date(val) : val),
       z.date().optional()
@@ -64,6 +66,15 @@ export const queryStaffSchema = z.object({
     search: z.string().optional(),
     status: z.enum(["active", "inactive", "suspended"]).optional(),
     branchId: objectIdSchema.optional(),
+    context: z
+      .enum([
+        "all",
+        "appointment_calendar",
+        "appointment_booking",
+        "service_execution",
+        "sales_attribution",
+      ])
+      .optional(),
   }),
 });
 

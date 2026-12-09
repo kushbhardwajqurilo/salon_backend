@@ -878,7 +878,9 @@ export class BillingService {
       _id: { $in: lineUsageIds },
       organizationId,
       subscriptionInvoiceId: invoice._id,
-      reason: { $regex: /^Service coverage on Invoice #/ },
+      reason: {
+        $regex: /^(Service coverage on Invoice #|Same-appointment upsell coverage for Invoice #)/,
+      },
       isReversed: { $ne: true },
       isDeleted: false,
     }).session(session);
@@ -2862,8 +2864,26 @@ export class BillingService {
       }
     }
 
-    // 6. Process Custom Walk-in Services (if provided)
+    // 6. Process Custom Walk-in Services (if provided) — single instance per serviceId (quantity strictly 1)
+    const seenWalkinServiceIds = new Set();
     for (const svcInput of serviceLines) {
+      const normalizedServiceId = String(svcInput.serviceId || "");
+      if (seenWalkinServiceIds.has(normalizedServiceId)) {
+        throw new AppError(
+          "Each walk-in service can only be added once per invoice",
+          400,
+        );
+      }
+      seenWalkinServiceIds.add(normalizedServiceId);
+
+      const qty = Number(svcInput.quantity ?? 1);
+      if (qty !== 1) {
+        throw new AppError(
+          "Walk-in service quantity must be 1 (a service cannot be added multiple times)",
+          400,
+        );
+      }
+
       const service = await Service.findOne({
         _id: svcInput.serviceId,
         organizationId,
@@ -2873,8 +2893,6 @@ export class BillingService {
       if (!service) {
         throw new AppError(`Service not found: ${svcInput.serviceId}`, 404);
       }
-
-      const qty = Number(svcInput.quantity || 1);
       const performedBy = await resolveStaffAttribution(
         svcInput.performedByStaffId,
         organizationId,
@@ -6809,7 +6827,7 @@ export class BillingService {
         throw incentiveVoidErr;
       }
 
-      // If the invoice was previously paid/settled, reverse any earned loyalty points atomically
+      // If the invoice was previously paid/settled, reverse any earned loyalty points & invoice-created subscription usages atomically
       if (
         invoice.paymentStatus === "paid" &&
         updatedInvoice.paymentStatus !== "paid"
@@ -6820,6 +6838,15 @@ export class BillingService {
           actorId: userId,
           session,
         });
+
+        await this.reverseInvoiceCreatedSubscriptionUsages({
+          invoice: updatedInvoice,
+          organizationId,
+          userId,
+          reason: reason || `Payment ${payment.paymentNumber} voided`,
+          session,
+        });
+        await updatedInvoice.save({ session });
 
         // If this is a subscription invoice, revert subscription status back to pending_payment
         if (

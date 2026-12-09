@@ -34,6 +34,11 @@ const staffSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    isServiceProvider: {
+      type: Boolean,
+      default: null,
+      index: true,
+    },
     status: {
       type: String,
       enum: ["active", "inactive", "suspended"],

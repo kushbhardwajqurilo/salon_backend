@@ -53,7 +53,12 @@ const invoiceSubscriptionLineInputSchema = z.object({
 
 const invoiceCustomServiceLineInputSchema = z.object({
   serviceId: objectIdSchema,
-  quantity: z.coerce.number().int().positive().default(1),
+  quantity: z.coerce
+    .number()
+    .int()
+    .min(1, "Quantity must be 1")
+    .max(1, "Each walk-in service can only be added once per invoice")
+    .default(1),
   unitPrice: z.coerce.number().min(0).optional(),
   appliedSubscriptionId: objectIdSchema.optional().nullable(),
   performedByStaffId: objectIdSchema.nullable().optional(),
@@ -93,7 +98,23 @@ export const createInvoiceSchema = z.object({
         message: "An invoice must contain at least one valid line (appointment, subscription, membership, product, or service)",
         path: ["appointmentId"],
       }
-    ),
+    )
+    .superRefine((data, ctx) => {
+      if (Array.isArray(data.serviceLines) && data.serviceLines.length > 0) {
+        const seen = new Set();
+        for (const line of data.serviceLines) {
+          if (seen.has(line.serviceId)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ["serviceLines"],
+              message: "Duplicate walk-in services are not allowed on the same invoice",
+            });
+            break;
+          }
+          seen.add(line.serviceId);
+        }
+      }
+    }),
 });
 
 export const createSubscriptionInvoiceSchema = z.object({
@@ -117,7 +138,22 @@ export const updateDraftInvoiceSchema = z.object({
     discountTotal: z.coerce.number().min(0, "Discount must be non-negative").optional(),
     redeemLoyaltyPoints: z.coerce.number().int().min(0, "redeemLoyaltyPoints must be non-negative").optional(),
     notes: z.string().max(1000, "Notes cannot exceed 1000 characters").optional(),
-  }).strict(),
+  }).strict().superRefine((data, ctx) => {
+    if (Array.isArray(data.serviceLines) && data.serviceLines.length > 0) {
+      const seen = new Set();
+      for (const line of data.serviceLines) {
+        if (seen.has(line.serviceId)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["serviceLines"],
+            message: "Duplicate walk-in services are not allowed on the same invoice",
+          });
+          break;
+        }
+        seen.add(line.serviceId);
+      }
+    }
+  }),
 });
 
 export const correctInvoiceAttributionSchema = z.object({

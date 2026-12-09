@@ -1,4 +1,11 @@
 import { Staff } from "../../models/staff/staff.model.js";
+import { User } from "../../models/users/user.model.js";
+import {
+  STAFF_LIST_CONTEXTS,
+  filterStaffByContext,
+  loadStaffUserRoleMap,
+  resolveStaffIsServiceProvider,
+} from "../../utils/staffContext.js";
 import { StaffBranch } from "../../models/staff/staffBranch.model.js";
 import { StaffService } from "../../models/staff/staffService.model.js";
 import { StaffRoster } from "../../models/staff/staffRoster.model.js";
@@ -23,6 +30,7 @@ export const AVAILABILITY_STATUS = {
 export const REASON_CODES = {
   STAFF_NOT_FOUND: "STAFF_NOT_FOUND",
   STAFF_INACTIVE: "STAFF_INACTIVE",
+  STAFF_NOT_SERVICE_PROVIDER: "STAFF_NOT_SERVICE_PROVIDER",
   BRANCH_NOT_ASSIGNED: "BRANCH_NOT_ASSIGNED",
   BRANCH_CLOSED: "BRANCH_CLOSED",
   BRANCH_INACTIVE: "BRANCH_INACTIVE",
@@ -214,6 +222,26 @@ export class StaffAvailabilityService {
         endAt,
         status: AVAILABILITY_STATUS.UNAVAILABLE,
         reasons: [REASON_CODES.STAFF_INACTIVE],
+        staffDetails: staff,
+      });
+    }
+
+    // 3b. Verify staff member is a stylist / service provider eligible for appointments
+    const userRoleMap = await loadStaffUserRoleMap([staff], User);
+    if (
+      !resolveStaffIsServiceProvider(
+        staff,
+        userRoleMap.get(String(staff._id || staff.id || staffId)) || null,
+      )
+    ) {
+      return this._buildResponse({
+        staffId,
+        branchId,
+        date: dateStr,
+        startAt,
+        endAt,
+        status: AVAILABILITY_STATUS.UNAVAILABLE,
+        reasons: [REASON_CODES.STAFF_NOT_SERVICE_PROVIDER],
         staffDetails: staff,
       });
     }
@@ -733,13 +761,19 @@ export class StaffAvailabilityService {
       };
     }
 
-    // 3. Batch query staff members
-    const staffList = await Staff.find({
+    // 3. Batch query staff members (filtered to service providers / stylists for appointment booking)
+    const rawStaffList = await Staff.find({
       _id: { $in: assignedStaffIds },
       organizationId,
       status: "active",
       isDeleted: false,
     }).lean();
+    const userRoleMap = await loadStaffUserRoleMap(rawStaffList, User);
+    const staffList = filterStaffByContext(
+      rawStaffList,
+      STAFF_LIST_CONTEXTS.APPOINTMENT_BOOKING,
+      userRoleMap,
+    );
 
     const staffMap = new Map(staffList.map((s) => [s._id.toString(), s]));
     const validStaffIds = staffList.map((s) => s._id);
@@ -1230,11 +1264,17 @@ export class StaffAvailabilityService {
       ...new Set(assignments.map((a) => a.staffId.toString())),
     ];
 
-    const staffList = await Staff.find({
+    const rawStaffList = await Staff.find({
       _id: { $in: assignedStaffIds },
       organizationId,
       isDeleted: false,
     }).lean();
+    const calendarUserRoleMap = await loadStaffUserRoleMap(rawStaffList, User);
+    const staffList = filterStaffByContext(
+      rawStaffList,
+      STAFF_LIST_CONTEXTS.APPOINTMENT_CALENDAR,
+      calendarUserRoleMap,
+    );
 
     const staffMap = new Map(staffList.map((s) => [s._id.toString(), s]));
 

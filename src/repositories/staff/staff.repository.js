@@ -76,7 +76,7 @@ export class StaffRepository extends BaseRepository {
     const queryFilter = { ...filter };
     
     // Clean non-schema query parameters from the database query filter
-    const nonSchemaKeys = ["page", "limit", "sort", "search", "branchId", "searchFields", "populate", "select"];
+    const nonSchemaKeys = ["page", "limit", "sort", "search", "branchId", "context", "searchFields", "populate", "select"];
     nonSchemaKeys.forEach(key => delete queryFilter[key]);
 
     if (organizationId !== undefined) {

@@ -11,6 +11,13 @@ import { normalizeUsername } from "../../utils/userIdentity.js";
 import { assertStaffBranchSubsetOfUserAccess } from "../../utils/branchAuthorization.js";
 import { deleteFromCloudinary, commitAsset, confirmAsset } from "../cloudinary.service.js";
 import { createOutboxEvent } from "../notifications/outbox.service.js";
+import { User } from "../../models/users/user.model.js";
+import {
+  isServiceProviderContext,
+  filterStaffByContext,
+  loadStaffUserRoleMap,
+  resolveStaffIsServiceProvider,
+} from "../../utils/staffContext.js";
 
 export class StaffService {
   constructor() {
@@ -64,6 +71,7 @@ export class StaffService {
 
           // If userId is provided during staff creation, validate & resolve user link
           let resolvedUserId = null;
+          let resolvedUserRoleName = null;
           if (
             data.userId &&
             (typeof data.userId === "string"
@@ -144,9 +152,34 @@ export class StaffService {
             }
 
             resolvedUserId = user._id;
+            if (user.role?.name) {
+              resolvedUserRoleName = String(user.role.name).toLowerCase();
+            } else if (user.role && mongoose.connection.readyState !== 0) {
+              const roleDoc = await mongoose
+                .model("Role")
+                .findById(user.role)
+                .select("name")
+                .lean()
+                .catch(() => null);
+              if (roleDoc?.name) {
+                resolvedUserRoleName = String(roleDoc.name).toLowerCase();
+              }
+            }
           }
 
-          const staffPayload = { ...data, staffCode };
+          const effectiveIsServiceProvider =
+            typeof data.isServiceProvider === "boolean"
+              ? data.isServiceProvider
+              : resolveStaffIsServiceProvider(
+                  { designation: data.designation },
+                  resolvedUserRoleName,
+                );
+
+          const staffPayload = {
+            ...data,
+            staffCode,
+            isServiceProvider: effectiveIsServiceProvider,
+          };
           if (resolvedUserId) {
             staffPayload.userId = resolvedUserId;
           } else {
@@ -183,26 +216,29 @@ export class StaffService {
             );
           }
 
-          // Automatically assign all active organization services to the new staff
-          const activeServices = await mongoose
-            .model("Service")
-            .find({ organizationId, status: "active", isDeleted: false })
-            .select("_id")
-            .session(session);
+          // Automatically assign active organization services only for service providers / stylists
+          let activeServices = [];
+          if (effectiveIsServiceProvider) {
+            activeServices = await mongoose
+              .model("Service")
+              .find({ organizationId, status: "active", isDeleted: false })
+              .select("_id")
+              .session(session);
 
-          if (activeServices.length > 0) {
-            const staffServiceDocs = activeServices.map((srv) => ({
-              staffId: staff._id,
-              serviceId: srv._id,
-              organizationId,
-              isActive: true,
-              createdBy: actorId,
-              updatedBy: actorId,
-            }));
+            if (activeServices.length > 0) {
+              const staffServiceDocs = activeServices.map((srv) => ({
+                staffId: staff._id,
+                serviceId: srv._id,
+                organizationId,
+                isActive: true,
+                createdBy: actorId,
+                updatedBy: actorId,
+              }));
 
-            await mongoose
-              .model("StaffService")
-              .insertMany(staffServiceDocs, { session });
+              await mongoose
+                .model("StaffService")
+                .insertMany(staffServiceDocs, { session });
+            }
           }
 
           // Log audit
@@ -644,6 +680,10 @@ export class StaffService {
 
   async listStaff(filter = {}, options = {}, organizationId) {
     const queryFilter = { ...filter };
+    delete queryFilter.context;
+    const requestedContext = options.context || filter.context || null;
+    const requiresServiceProviderOnly = isServiceProviderContext(requestedContext);
+
     if (options.branchId) {
       const branchAssignments = await this.staffBranchRepo.find(
         { branchId: options.branchId, isActive: true },
@@ -654,7 +694,54 @@ export class StaffService {
       queryFilter._id = { $in: staffIds };
     }
 
-    const result = await this.staffRepo.find(queryFilter, options, organizationId);
+    let result;
+    let userRoleMap = new Map();
+
+    if (requiresServiceProviderOnly) {
+      const fullResult = await this.staffRepo.find(
+        queryFilter,
+        { ...options, all: true },
+        organizationId,
+      );
+      const allRows = fullResult?.data || [];
+      userRoleMap = await loadStaffUserRoleMap(allRows, User);
+      const contextFiltered = filterStaffByContext(
+        allRows,
+        requestedContext,
+        userRoleMap,
+      );
+
+      const isFetchAll =
+        options.limit === "all" ||
+        options.all === true ||
+        options.all === "true" ||
+        options.all === "all";
+      const parsedPage = Math.max(1, Number(options.page) || 1);
+      const parsedLimit = Math.max(1, Number(options.limit) || 10);
+      const total = contextFiltered.length;
+      const pagedRows = isFetchAll
+        ? contextFiltered
+        : contextFiltered.slice(
+            (parsedPage - 1) * parsedLimit,
+            parsedPage * parsedLimit,
+          );
+
+      result = {
+        data: pagedRows,
+        meta: {
+          total,
+          page: isFetchAll ? 1 : parsedPage,
+          limit: isFetchAll ? total : parsedLimit,
+          totalPages: isFetchAll ? 1 : Math.max(1, Math.ceil(total / parsedLimit)),
+        },
+      };
+    } else {
+      result = await this.staffRepo.find(queryFilter, options, organizationId);
+      if (result?.data?.length) {
+        userRoleMap = await loadStaffUserRoleMap(result.data, User);
+      }
+    }
+
     if (!result || !result.data || result.data.length === 0) {
       return result;
     }
@@ -677,7 +764,15 @@ export class StaffService {
 
     const enrichedData = result.data.map((staffDoc) => {
       const staffObj = typeof staffDoc.toObject === "function" ? staffDoc.toObject() : { ...staffDoc };
-      const assignments = assignmentsByStaff[staffDoc._id?.toString()] || [];
+      const sid = staffObj._id?.toString();
+      const assignments = assignmentsByStaff[sid] || [];
+
+      if (typeof staffObj.isServiceProvider !== "boolean") {
+        staffObj.isServiceProvider = resolveStaffIsServiceProvider(
+          staffObj,
+          userRoleMap.get(sid) || null,
+        );
+      }
 
       // Include all branch assignments with populated branch data
       staffObj.branches = assignments.map((a) => ({
@@ -687,12 +782,6 @@ export class StaffService {
         isPrimary: a.isPrimary,
         isActive: a.isActive,
       }));
-
-      // // Convenience: primary branch
-      // const primaryAssignment = assignments.find((a) => a.isPrimary) || assignments[0] || null;
-      // staffObj.primaryBranch = primaryAssignment?.branchId && typeof primaryAssignment.branchId === "object"
-      //   ? primaryAssignment.branchId
-      //   : null;
 
       return staffObj;
     });
