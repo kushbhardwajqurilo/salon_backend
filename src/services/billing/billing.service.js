@@ -8381,6 +8381,67 @@ export class BillingService {
             total: aptTotal,
             totalPayable: aptTotal,
           };
+
+          const linkedAppointment = await Appointment.findById(
+            invoice.appointmentId,
+          ).session(session);
+          if (linkedAppointment && Array.isArray(linkedAppointment.services)) {
+            const lineByAptServiceId = new Map(
+              aptServiceLines
+                .filter((l) => l.appointmentServiceId)
+                .map((l) => [l.appointmentServiceId.toString(), l]),
+            );
+            for (const aptSvc of linkedAppointment.services) {
+              const matchedLine = lineByAptServiceId.get(aptSvc._id.toString());
+              if (!matchedLine) continue;
+              aptSvc.isRedeemedViaSubscription = Boolean(
+                matchedLine.isCoveredBySubscription,
+              );
+              aptSvc.appliedSubscriptionId =
+                matchedLine.appliedSubscriptionId || null;
+              if (!matchedLine.isCoveredBySubscription) {
+                aptSvc.subscriptionCode = null;
+                aptSvc.subscriptionUsageId = null;
+              }
+              aptSvc.appliedCustomerMembershipId =
+                matchedLine.appliedCustomerMembershipId || null;
+              aptSvc.membershipDiscountAmount =
+                matchedLine.membershipDiscountAmount || 0;
+              aptSvc.membershipDiscountPercentage =
+                matchedLine.isDiscountedByMembership && matchedLine.lineTotal > 0
+                  ? Math.round(
+                      ((matchedLine.membershipDiscountAmount || 0) /
+                        matchedLine.lineTotal) *
+                        10000,
+                    ) / 100
+                  : 0;
+              if (
+                matchedLine.isDiscountedByMembership &&
+                matchedLine.appliedCustomerMembershipId
+              ) {
+                const memObj = (activeMemberships || []).find(
+                  (m) =>
+                    m._id.toString() ===
+                    matchedLine.appliedCustomerMembershipId.toString(),
+                );
+                aptSvc.membershipCode = memObj?.membershipCode || aptSvc.membershipCode || null;
+              } else {
+                aptSvc.membershipCode = null;
+              }
+            }
+            linkedAppointment.pricing = {
+              ...(linkedAppointment.pricing || {}),
+              subtotal: aptSubtotal,
+              grossSubtotal: aptSubtotal,
+              subscriptionWaivedAmount: aptSubWaived,
+              membershipDiscountAmount: aptMemDisc,
+              manualDiscountAmount: aptManualDisc,
+              discount: aptDisc,
+              total: aptTotal,
+              totalPayable: aptTotal,
+            };
+            await linkedAppointment.save({ session });
+          }
         }
         const benefitNote =
           "[Benefits Updated]: Cancelled plan benefits were removed and eligible fallback benefits were re-applied.";

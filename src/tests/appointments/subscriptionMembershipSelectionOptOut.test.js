@@ -345,10 +345,12 @@ describe("Explicit Subscription & Membership Selection / Opt-Out (Appointments &
           {
             serviceId: serviceHaircut._id.toString(),
             appliedSubscriptionId: null,
+            subscriptionOptOut: true,
           },
           {
             serviceId: serviceFacial._id.toString(),
             appliedSubscriptionId: null,
+            subscriptionOptOut: true,
           },
         ],
         appointmentDate: getFutureDateStr(10),

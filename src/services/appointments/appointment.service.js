@@ -1184,9 +1184,9 @@ export class AppointmentService {
         }
         item.subscriptionOptOut = false;
       } else {
-        // Explicit opt-out (item.appliedSubscriptionId === null): do not auto-resolve
+        // Only mark opt-out when explicitly requested by the client
         item.appliedSubscriptionId = null;
-        item.subscriptionOptOut = true;
+        item.subscriptionOptOut = Boolean(item.subscriptionOptOut);
       }
     }
 
@@ -1718,9 +1718,9 @@ export class AppointmentService {
           }
           item.subscriptionOptOut = false;
         } else {
-          // Explicit opt-out (item.appliedSubscriptionId === null): do not auto-resolve
+          // Only mark opt-out when explicitly requested by the client
           item.appliedSubscriptionId = null;
-          item.subscriptionOptOut = true;
+          item.subscriptionOptOut = Boolean(item.subscriptionOptOut);
         }
       }
 

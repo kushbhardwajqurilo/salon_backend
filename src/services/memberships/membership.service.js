@@ -848,7 +848,39 @@ class MembershipService {
         session,
       );
 
+      let subscriptionServiceRef = null;
+      const getSubscriptionService = async () => {
+        if (!subscriptionServiceRef) {
+          const mod = await import("../subscriptions/subscription.service.js");
+          subscriptionServiceRef = mod.subscriptionService;
+        }
+        return subscriptionServiceRef;
+      };
+
       for (const line of apt.services || []) {
+        // Re-evaluate earliest-expiring eligible subscription (FEFO) for unredeemed, non-opted-out lines
+        if (
+          !line.isRedeemedViaSubscription &&
+          !line.subscriptionOptOut &&
+          line.serviceId
+        ) {
+          const subSvc = await getSubscriptionService();
+          const fefoSub = await subSvc.findEligibleSubscriptionForService(
+            customerId,
+            line.serviceId,
+            branchIdStr,
+            organizationId,
+            session,
+          );
+          if (fefoSub) {
+            line.appliedSubscriptionId = fefoSub._id;
+            line.subscriptionCode = fefoSub.subscriptionCode || null;
+          } else {
+            line.appliedSubscriptionId = null;
+            line.subscriptionCode = null;
+          }
+        }
+
         // Never overwrite subscription selection, opt-out, or redemption status from membership sync.
         if (line.appliedSubscriptionId || line.isRedeemedViaSubscription) {
           line.appliedCustomerMembershipId = null;

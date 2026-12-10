@@ -17,7 +17,9 @@ const registeredServiceItemSchema = z.object({
     .min(0, "Custom price must be a non-negative number")
     .optional(),
   appliedSubscriptionId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
+  subscriptionOptOut: z.boolean().optional(),
   appliedCustomerMembershipId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
+  membershipOptOut: z.boolean().optional(),
   _id: z.string().optional(),
 });
 
