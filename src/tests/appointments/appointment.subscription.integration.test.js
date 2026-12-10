@@ -77,7 +77,7 @@ describe("Appointment ↔ Subscription Integration Flow Tests", () => {
     await SubscriptionUsage.deleteMany({});
     await Subscription.deleteMany({});
     await SubscriptionPlan.deleteMany({});
-    await AuditLog.deleteMany({});
+    await AuditLog.collection.deleteMany({});
     await Staff.deleteMany({});
     await Service.deleteMany({});
     await ServiceCategory.deleteMany({});
@@ -101,7 +101,7 @@ describe("Appointment ↔ Subscription Integration Flow Tests", () => {
     await SubscriptionUsage.deleteMany({});
     await Subscription.deleteMany({});
     await SubscriptionPlan.deleteMany({});
-    await AuditLog.deleteMany({});
+    await AuditLog.collection.deleteMany({});
     await Staff.deleteMany({});
     await Service.deleteMany({});
     await ServiceCategory.deleteMany({});

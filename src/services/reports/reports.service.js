@@ -151,6 +151,7 @@ class ReportsService {
           ],
           streams: [
             { $unwind: "$lines" },
+            { $match: { "lines.isDeleted": { $ne: true } } },
             {
               $group: {
                 _id: "$lines.lineType",
@@ -930,7 +931,7 @@ class ReportsService {
     const serviceStats = await Invoice.aggregate([
       { $match: invoiceScope },
       { $unwind: "$lines" },
-      { $match: { "lines.lineType": "service" } },
+      { $match: { "lines.lineType": "service", "lines.isDeleted": { $ne: true } } },
       {
         $group: {
           _id: "$lines.serviceId",

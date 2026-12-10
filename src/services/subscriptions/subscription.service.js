@@ -15,6 +15,7 @@ import {
   subscriptionCancellationQueue,
 } from "../../queues/client.js";
 import { runInTransaction } from "../../utils/transaction.js";
+import { calculateAppointmentPricing } from "../../utils/appointmentPricing.js";
 import { createOutboxEvent } from "../notifications/outbox.service.js";
 import "../../models/billing/invoice.model.js";
 import "../../models/billing/payment.model.js";
@@ -465,8 +466,9 @@ export class SubscriptionService {
 
     const createdSubscription = result.subscription;
 
-    // 7. If subscription is active, reassess eligible upcoming appointments for all enrolled members
-    if (createdSubscription.status === "active") {
+    // 7. Reassess eligible unbilled appointments for all enrolled members
+    // Subscriptions in both "active" and "pending_payment" states can be used immediately (including upsells).
+    if (["active", "pending_payment"].includes(createdSubscription.status)) {
       for (const m of resolvedMembers) {
         try {
           await this.reassessCustomerUpcomingAppointments(
@@ -510,8 +512,210 @@ export class SubscriptionService {
   }
 
   /**
-   * Reassess upcoming appointments for a customer and attach active subscription benefits
-   * to eligible registered services without overwriting agreed prices or consuming entitlements.
+   * Extract preserved manual concession from an appointment before line-level
+   * subscription/membership adjustments so goodwill concessions are never lost.
+   */
+  _getPreservedManualDiscount(apt) {
+    const priorMembershipDiscount = (apt?.services || []).reduce(
+      (sum, s) =>
+        sum +
+        (s.appliedSubscriptionId || s.isRedeemedViaSubscription
+          ? 0
+          : Number(s.membershipDiscountAmount || 0)),
+      0,
+    );
+    if (
+      apt?.pricing?.manualDiscountAmount !== undefined &&
+      apt?.pricing?.manualDiscountAmount !== null
+    ) {
+      return Number(apt.pricing.manualDiscountAmount) || 0;
+    }
+    return Math.max(
+      0,
+      Number(apt?.pricing?.discount || 0) - priorMembershipDiscount,
+    );
+  }
+
+  /**
+   * Clear membership discount metadata from an appointment service line
+   * when subscription coverage takes precedence (preventing double-discounting).
+   */
+  _clearLineMembershipFields(line) {
+    if (!line) return false;
+    const hadMembership = Boolean(
+      line.appliedCustomerMembershipId ||
+        line.membershipCode ||
+        Number(line.membershipDiscountPercentage || 0) > 0 ||
+        Number(line.membershipDiscountAmount || 0) > 0,
+    );
+    line.appliedCustomerMembershipId = null;
+    line.membershipCode = null;
+    line.membershipDiscountPercentage = 0;
+    line.membershipDiscountAmount = 0;
+    return hadMembership;
+  }
+
+  /**
+   * Load non-terminal appointments (scheduled, in_progress, completed) excluding
+   * any that already have a finalized/non-draft active invoice, plus map any linked draft invoices.
+   */
+  async _loadUnbilledAppointmentsAndDrafts(
+    appointmentFilter,
+    organizationId,
+    session = null,
+  ) {
+    const AppointmentModel = mongoose.model("Appointment");
+    const InvoiceModel = mongoose.model("Invoice");
+
+    let aptQuery = AppointmentModel.find({
+      organizationId,
+      isDeleted: { $ne: true },
+      status: { $in: ["scheduled", "in_progress", "completed"] },
+      ...appointmentFilter,
+    });
+    if (session) aptQuery = aptQuery.session(session);
+    const candidateAppointments = await aptQuery;
+
+    if (candidateAppointments.length === 0) {
+      return { unbilledAppointments: [], draftInvoiceByAptId: new Map() };
+    }
+
+    const candidateIds = candidateAppointments.map((a) => a._id);
+    let invQuery = InvoiceModel.find({
+      organizationId,
+      appointmentId: { $in: candidateIds },
+      status: { $ne: "cancelled" },
+      isDeleted: { $ne: true },
+    });
+    if (session) invQuery = invQuery.session(session);
+    const activeInvoices = await invQuery;
+
+    const finalizedAptIds = new Set(
+      activeInvoices
+        .filter((inv) => inv.status !== "draft" && inv.appointmentId)
+        .map((inv) => inv.appointmentId.toString()),
+    );
+
+    const draftInvoiceByAptId = new Map();
+    for (const inv of activeInvoices) {
+      if (inv.status === "draft" && inv.appointmentId) {
+        draftInvoiceByAptId.set(inv.appointmentId.toString(), inv);
+      }
+    }
+
+    const unbilledAppointments = candidateAppointments.filter(
+      (apt) => !finalizedAptIds.has(apt._id.toString()),
+    );
+
+    return { unbilledAppointments, draftInvoiceByAptId };
+  }
+
+  /**
+   * Synchronize a linked unfinalized draft invoice with updated subscription coverage
+   * on the appointment's service lines (membership discounts are synced by membershipService).
+   */
+  async _syncDraftInvoiceSubscriptionLines(
+    apt,
+    draftInvoice,
+    getBillingService,
+    session = null,
+  ) {
+    if (!draftInvoice || !apt) return;
+
+    const aptLineById = new Map();
+    for (const aptLine of apt.services || []) {
+      if (aptLine._id) {
+        aptLineById.set(aptLine._id.toString(), aptLine);
+      }
+    }
+
+    let draftModified = false;
+    for (const invLine of draftInvoice.lines || []) {
+      if (invLine.lineType !== "service" || !invLine.appointmentServiceId) {
+        continue;
+      }
+      const aptLine = aptLineById.get(invLine.appointmentServiceId.toString());
+      if (!aptLine) continue;
+
+      const shouldCover = Boolean(
+        aptLine.appliedSubscriptionId || aptLine.isRedeemedViaSubscription,
+      );
+      const nextSubIdStr = aptLine.appliedSubscriptionId?.toString() || null;
+      const curSubIdStr = invLine.appliedSubscriptionId?.toString() || null;
+      const nextUsageIdStr = aptLine.subscriptionUsageId?.toString() || null;
+      const curUsageIdStr = invLine.subscriptionUsageId?.toString() || null;
+      const lineTotal = Number(
+        Number(
+          invLine.lineTotal ||
+            (invLine.unitPrice || 0) * (invLine.quantity || 1),
+        ).toFixed(2),
+      );
+
+      if (shouldCover) {
+        if (
+          !invLine.isCoveredBySubscription ||
+          curSubIdStr !== nextSubIdStr ||
+          curUsageIdStr !== nextUsageIdStr ||
+          Number(invLine.subscriptionCoveredAmount || 0) !== lineTotal ||
+          invLine.isDiscountedByMembership ||
+          invLine.appliedCustomerMembershipId ||
+          Number(invLine.membershipDiscountAmount || 0) > 0
+        ) {
+          invLine.isCoveredBySubscription = true;
+          invLine.appliedSubscriptionId = aptLine.appliedSubscriptionId || null;
+          invLine.subscriptionUsageId = aptLine.subscriptionUsageId || null;
+          invLine.subscriptionCoveredAmount = lineTotal;
+          invLine.appliedCustomerMembershipId = null;
+          invLine.isDiscountedByMembership = false;
+          invLine.membershipDiscountAmount = 0;
+          invLine.membershipBenefitSourceLineId = null;
+          draftModified = true;
+        }
+      } else if (
+        invLine.isCoveredBySubscription ||
+        invLine.appliedSubscriptionId ||
+        invLine.subscriptionUsageId ||
+        Number(invLine.subscriptionCoveredAmount || 0) > 0
+      ) {
+        invLine.isCoveredBySubscription = false;
+        invLine.appliedSubscriptionId = null;
+        invLine.subscriptionUsageId = null;
+        invLine.subscriptionCoveredAmount = 0;
+        draftModified = true;
+      }
+    }
+
+    if (draftModified) {
+      const billingService = await getBillingService();
+      const financials = billingService.recalculateInvoiceFinancials(
+        draftInvoice.lines,
+        draftInvoice.appliedDiscounts || [],
+        draftInvoice.loyaltyDiscountAmount || 0,
+        draftInvoice.amountPaid || 0,
+      );
+      draftInvoice.appointmentPricingSnapshot =
+        billingService.buildAppointmentPricingSnapshot(apt);
+      draftInvoice.subtotal = financials.subtotal;
+      draftInvoice.subscriptionCoveredAmount =
+        financials.subscriptionCoveredAmount;
+      draftInvoice.lineDiscountsTotal = financials.lineDiscountsTotal;
+      draftInvoice.invoiceDiscountsTotal = financials.invoiceDiscountsTotal;
+      draftInvoice.discountTotal = financials.discountTotal;
+      draftInvoice.grossPayable = financials.grossPayable;
+      draftInvoice.payableAmount = financials.payableAmount;
+      draftInvoice.amountDue = financials.amountDue;
+      draftInvoice.paymentStatus = financials.paymentStatus;
+      await draftInvoice.save(session ? { session } : undefined);
+    }
+  }
+
+  /**
+   * Reassess unbilled non-terminal appointments for a customer (scheduled, in_progress,
+   * and unbilled completed — excluding cancelled, no_show, and finalized-invoiced),
+   * attaching active or pending_payment subscription benefits with priority over
+   * membership discounts, stripping displaced membership discounts on covered lines,
+   * dropping invalidated/exhausted subscription links, recalculating appointment
+   * pricing + draft invoices, and converging remaining lines with membership sync.
    */
   async reassessCustomerUpcomingAppointments(
     customerId,
@@ -519,42 +723,152 @@ export class SubscriptionService {
     newSubscription = null,
     session = null,
   ) {
-    const AppointmentModel = mongoose.model("Appointment");
-    const todayStr = new Date().toISOString().split("T")[0];
+    if (!customerId || !organizationId || mongoose.connection?.readyState !== 1) {
+      return;
+    }
 
-    const upcomingAppointments = await AppointmentModel.find({
-      organizationId,
-      customerId,
-      appointmentDate: { $gte: todayStr },
-      status: { $in: ["scheduled", "in_progress"] },
-      isDeleted: false,
-    }).session(session);
+    const { unbilledAppointments, draftInvoiceByAptId } =
+      await this._loadUnbilledAppointmentsAndDrafts(
+        { customerId },
+        organizationId,
+        session,
+      );
 
-    for (const appt of upcomingAppointments) {
+    if (unbilledAppointments.length === 0) return;
+
+    let billingServiceRef = null;
+    const getBillingService = async () => {
+      if (!billingServiceRef) {
+        const mod = await import("../billing/billing.service.js");
+        billingServiceRef = mod.billingService;
+      }
+      return billingServiceRef;
+    };
+
+    const getAvailableEntitlementQty = (sub, serviceIdStr) => {
+      const custStr = customerId.toString();
+      const member =
+        Array.isArray(sub.members) && sub.members.length > 0
+          ? sub.members.find(
+              (m) => m.customerId && m.customerId.toString() === custStr,
+            )
+          : null;
+      const entList = member ? member.entitlements : sub.entitlements;
+      const ent = (entList || []).find(
+        (e) => e.serviceId && e.serviceId.toString() === serviceIdStr,
+      );
+      return Number(ent?.remainingQuantity || 0);
+    };
+
+    for (const apt of unbilledAppointments) {
+      const preservedManualDiscount = this._getPreservedManualDiscount(apt);
+      const inApptUsedCount = new Map();
       let modified = false;
-      for (const line of appt.services || []) {
-        if (
-          line.serviceType !== "custom" &&
-          !line.isRedeemedViaSubscription &&
-          !line.appliedSubscriptionId
-        ) {
-          const eligibleSub = await this.findEligibleSubscriptionForService(
-            customerId,
-            line.serviceId,
-            appt.branchId,
-            organizationId,
-            session,
-          );
-          if (eligibleSub) {
-            line.appliedSubscriptionId = eligibleSub._id;
+
+      for (const line of apt.services || []) {
+        if (line.isRedeemedViaSubscription) {
+          if (this._clearLineMembershipFields(line)) {
             modified = true;
           }
+          continue;
+        }
+
+        if (
+          line.serviceType === "custom" ||
+          !line.serviceId ||
+          line.subscriptionOptOut
+        ) {
+          if (line.appliedSubscriptionId) {
+            line.appliedSubscriptionId = null;
+            line.subscriptionCode = null;
+            modified = true;
+          }
+          continue;
+        }
+
+        const serviceIdStr = line.serviceId.toString();
+        const eligibleSubs = await this.findEligibleSubscriptionsForService(
+          customerId,
+          line.serviceId,
+          apt.branchId,
+          organizationId,
+          session,
+        );
+
+        const hasRemainingInApptQuota = (sub) => {
+          const key = `${sub._id.toString()}:${serviceIdStr}`;
+          const usedInAppt = inApptUsedCount.get(key) || 0;
+          return getAvailableEntitlementQty(sub, serviceIdStr) - usedInAppt >= 1;
+        };
+
+        let chosenSub = null;
+        if (line.appliedSubscriptionId) {
+          const currentSubIdStr = line.appliedSubscriptionId.toString();
+          const preserved = eligibleSubs.find(
+            (s) =>
+              s._id.toString() === currentSubIdStr &&
+              hasRemainingInApptQuota(s),
+          );
+          if (preserved) {
+            chosenSub = preserved;
+          }
+        }
+
+        if (!chosenSub) {
+          chosenSub =
+            eligibleSubs.find((s) => hasRemainingInApptQuota(s)) || null;
+        }
+
+        if (chosenSub) {
+          const key = `${chosenSub._id.toString()}:${serviceIdStr}`;
+          inApptUsedCount.set(key, (inApptUsedCount.get(key) || 0) + 1);
+
+          const nextSubIdStr = chosenSub._id.toString();
+          const curSubIdStr = line.appliedSubscriptionId?.toString() || null;
+          if (
+            curSubIdStr !== nextSubIdStr ||
+            line.subscriptionCode !== chosenSub.subscriptionCode
+          ) {
+            line.appliedSubscriptionId = chosenSub._id;
+            line.subscriptionCode = chosenSub.subscriptionCode || null;
+            modified = true;
+          }
+          if (this._clearLineMembershipFields(line)) {
+            modified = true;
+          }
+        } else if (line.appliedSubscriptionId || line.subscriptionCode) {
+          line.appliedSubscriptionId = null;
+          line.subscriptionCode = null;
+          modified = true;
         }
       }
+
       if (modified) {
-        await appt.save({ session });
+        apt.pricing = calculateAppointmentPricing({
+          services: apt.services || [],
+          manualDiscountAmount: preservedManualDiscount,
+        });
+        await apt.save(session ? { session } : undefined);
+
+        const draftInvoice = draftInvoiceByAptId.get(apt._id.toString());
+        if (draftInvoice) {
+          await this._syncDraftInvoiceSubscriptionLines(
+            apt,
+            draftInvoice,
+            getBillingService,
+            session,
+          );
+        }
       }
     }
+
+    // Converge membership discounts across uncovered lines (including lines
+    // where an exhausted/restricted subscription was just removed).
+    await membershipService.syncUnbilledAppointmentsForCustomer(
+      customerId,
+      organizationId,
+      { session },
+    );
   }
 
   /**
@@ -837,7 +1151,13 @@ export class SubscriptionService {
   /**
    * Update subscription (metadata, notes, permitted branches, or unused entitlements)
    */
-  async updateSubscription(id, updateData, organizationId, userId) {
+  async updateSubscription(
+    id,
+    updateData,
+    organizationId,
+    userId,
+    options = {},
+  ) {
     const callerSession = options.session || null;
     const subscription = await this.subscriptionRepo.findOne(
       {
@@ -961,6 +1281,28 @@ export class SubscriptionService {
 
       return res;
     });
+
+    if (
+      updated &&
+      ["active", "pending_payment"].includes(updated.status) &&
+      (allowedUpdates.endDate !== undefined ||
+        allowedUpdates.permittedBranchIds !== undefined)
+    ) {
+      for (const cid of this._getAffectedCustomerIds(updated)) {
+        try {
+          await this.reassessCustomerUpcomingAppointments(
+            cid,
+            organizationId,
+            updated,
+            callerSession,
+          );
+        } catch (reassessErr) {
+          logger.warn(
+            `Failed to reassess unbilled appointments after updating subscription ${updated.subscriptionCode} for customer ${cid}: ${reassessErr.message}`,
+          );
+        }
+      }
+    }
 
     return updated;
   }
@@ -1208,6 +1550,20 @@ export class SubscriptionService {
 
       return updatedDoc;
     });
+
+    if (updated && ["active", "pending_payment"].includes(updated.status)) {
+      try {
+        await this.reassessCustomerUpcomingAppointments(
+          memberCustomerId,
+          organizationId,
+          updated,
+        );
+      } catch (reassessErr) {
+        logger.warn(
+          `Failed to reassess unbilled appointments after updating member branch access for ${memberCustIdStr}: ${reassessErr.message}`,
+        );
+      }
+    }
 
     return updated;
   }
@@ -1628,6 +1984,17 @@ export class SubscriptionService {
       isEligibleRuleB = paymentVerification.isEligibleRuleB;
       totalCollected = paymentVerification.totalCollected;
       subscriptionInvoice = paymentVerification.subscriptionInvoice;
+
+      if (
+        totalCollected > 0 ||
+        subscriptionInvoice?.paymentStatus === "partial" ||
+        subscriptionInvoice?.paymentStatus === "paid"
+      ) {
+        throw new AppError(
+          "Cannot cancel a paid or partially paid subscription. Void all payments on the associated invoice first.",
+          400,
+        );
+      }
 
       const SubscriptionUsageModel = mongoose.model("SubscriptionUsage");
       usages = await SubscriptionUsageModel.find({
@@ -2100,10 +2467,10 @@ export class SubscriptionService {
           );
         }
 
-        await membershipService.syncUnbilledAppointmentsForCustomer(
-          subscription.customerId,
+        await this._syncAllAffectedCustomersAfterCancellation(
+          currentSubscription,
           organizationId,
-          { session },
+          session,
         );
 
         return {
@@ -2153,6 +2520,104 @@ export class SubscriptionService {
   /**
    * Normal cancellation (Rule A) for subscriptions with zero consumed usage
    */
+  /**
+   * Handle the invoice that sold a cancelled subscription:
+   * - Standalone subscription invoice (draft/unpaid): cancel the invoice.
+   * - Combined invoice (draft/unpaid): soft-delete the cancelled subscription line,
+   *   clear subscriptionId, and recalculate totals for the remaining service/product lines.
+   */
+  async _handleSubscriptionInvoiceOnCancellation(
+    subInv,
+    subscription,
+    userId,
+    session = null,
+  ) {
+    if (!subInv) return null;
+    if (subInv.status !== "draft" && subInv.paymentStatus !== "unpaid") {
+      return null;
+    }
+
+    if (subInv.invoiceType !== "combined") {
+      subInv.status = "cancelled";
+      subInv.cancelledAt = new Date();
+      subInv.cancelledBy = userId;
+      subInv.cancellationReason = `Subscription ${subscription.subscriptionCode} cancelled`;
+      await subInv.save(session ? { session } : undefined);
+      return subInv._id;
+    }
+
+    const subIdStr = subscription._id.toString();
+    let removedAnyLine = false;
+    for (const line of subInv.lines || []) {
+      if (
+        !line.isDeleted &&
+        line.lineType === "subscription" &&
+        line.subscriptionId &&
+        line.subscriptionId.toString() === subIdStr
+      ) {
+        line.isDeleted = true;
+        line.deletedAt = new Date();
+        line.deletedBy = userId;
+        removedAnyLine = true;
+      }
+    }
+
+    if (!removedAnyLine) {
+      return null;
+    }
+
+    if (subInv.subscriptionId && subInv.subscriptionId.toString() === subIdStr) {
+      subInv.subscriptionId = null;
+      subInv.subscriptionCode = null;
+    }
+
+    const activeLines = (subInv.lines || []).filter((l) => !l.isDeleted);
+    if (activeLines.length === 0) {
+      subInv.status = "cancelled";
+      subInv.cancelledAt = new Date();
+      subInv.cancelledBy = userId;
+      subInv.cancellationReason = `Subscription ${subscription.subscriptionCode} cancelled`;
+      await subInv.save(session ? { session } : undefined);
+      return subInv._id;
+    }
+
+    const subtotal = activeLines.reduce((sum, l) => sum + (l.lineTotal || 0), 0);
+    const subscriptionCoveredAmount = activeLines.reduce(
+      (sum, l) => sum + (l.subscriptionCoveredAmount || 0),
+      0,
+    );
+    const payableAmount = activeLines.reduce(
+      (sum, l) => sum + (l.customerPayable ?? l.lineTotal ?? 0),
+      0,
+    );
+    const discountTotal = subInv.discountTotal || 0;
+    const loyaltyDiscountAmount = subInv.loyaltyDiscountAmount || 0;
+    const netPayable = Math.max(
+      0,
+      payableAmount - (subInv.invoiceDiscountsTotal || 0) - loyaltyDiscountAmount,
+    );
+
+    subInv.subtotal = subtotal;
+    subInv.grossPayable = subtotal;
+    subInv.subscriptionCoveredAmount = subscriptionCoveredAmount;
+    subInv.payableAmount = netPayable;
+    subInv.amountDue = Math.max(0, netPayable - (subInv.amountPaid || 0));
+    const planCancelNote = `[Plan Cancelled]: Subscription ${subscription.subscriptionCode || subscription._id} was cancelled and removed from this invoice; totals recalculated.`;
+    subInv.notes = subInv.notes
+      ? `${subInv.notes}\n${planCancelNote}`
+      : planCancelNote;
+    await subInv.save(session ? { session } : undefined);
+
+    const { billingService } = await import("../billing/billing.service.js");
+    await billingService.reapplyBestBenefitsToUnpaidInvoicesForCancelledPlan({
+      organizationId: subscription.organizationId,
+      customerId: subscription.customerId,
+      cancelledSubscriptionId: subscription._id,
+      session,
+    });
+    return null;
+  }
+
   async _executeNormalCancellation(
     subscription,
     organizationId,
@@ -2234,17 +2699,12 @@ export class SubscriptionService {
 
       let cancelledInvoiceId = null;
       if (subscriptionInvoice) {
-        if (
-          subscriptionInvoice.status === "draft" ||
-          subscriptionInvoice.paymentStatus === "unpaid"
-        ) {
-          subscriptionInvoice.status = "cancelled";
-          subscriptionInvoice.cancelledAt = new Date();
-          subscriptionInvoice.cancelledBy = userId;
-          subscriptionInvoice.cancellationReason = `Subscription ${subscription.subscriptionCode} cancelled`;
-          await subscriptionInvoice.save(session ? { session } : undefined);
-          cancelledInvoiceId = subscriptionInvoice._id;
-        }
+        cancelledInvoiceId = await this._handleSubscriptionInvoiceOnCancellation(
+          subscriptionInvoice,
+          subscription,
+          userId,
+          session,
+        );
       }
 
       if (this.auditRepo && typeof this.auditRepo.create === "function") {
@@ -2268,25 +2728,11 @@ export class SubscriptionService {
         );
       }
 
-      if (mongoose.connection?.readyState === 1) {
-        const affectedCustomerIds = [
-          ...new Set(
-            [
-              subscription.customerId?.toString(),
-              ...(subscription.members || []).map((m) =>
-                m.customerId?.toString(),
-              ),
-            ].filter(Boolean),
-          ),
-        ];
-        for (const cid of affectedCustomerIds) {
-          await membershipService.syncUnbilledAppointmentsForCustomer(
-            cid,
-            organizationId,
-            { session },
-          );
-        }
-      }
+      await this._syncAllAffectedCustomersAfterCancellation(
+        subscription,
+        organizationId,
+        session,
+      );
 
       return res;
     };
@@ -2296,6 +2742,129 @@ export class SubscriptionService {
       : await this.executeTransaction(run);
 
     return cancelled;
+  }
+
+  /**
+   * Collects all deduplicated customer IDs (primary + beneficiaries) impacted by a subscription.
+   */
+  _getAffectedCustomerIds(subscription) {
+    if (!subscription) return [];
+    return [
+      ...new Set(
+        [
+          subscription.customerId?.toString(),
+          ...(subscription.members || []).map((m) => m.customerId?.toString()),
+        ].filter(Boolean),
+      ),
+    ];
+  }
+
+  /**
+   * Strips unredeemed/unbilled subscription benefits for a cancelled subscription from
+   * scheduled, in_progress, and unbilled completed appointments (and any draft invoices),
+   * while leaving cancelled, no_show, and finalized-invoiced appointments untouched.
+   */
+  async _stripCancelledSubscriptionFromUnbilledAppointments(
+    subscription,
+    organizationId,
+    session = null,
+  ) {
+    if (!subscription || mongoose.connection?.readyState !== 1) return;
+
+    const subIdStr = subscription._id.toString();
+    const { unbilledAppointments, draftInvoiceByAptId } =
+      await this._loadUnbilledAppointmentsAndDrafts(
+        { "services.appliedSubscriptionId": subscription._id },
+        organizationId,
+        session,
+      );
+
+    if (unbilledAppointments.length > 0) {
+      let billingServiceRef = null;
+      const getBillingService = async () => {
+        if (!billingServiceRef) {
+          const mod = await import("../billing/billing.service.js");
+          billingServiceRef = mod.billingService;
+        }
+        return billingServiceRef;
+      };
+
+      for (const apt of unbilledAppointments) {
+        const preservedManualDiscount = this._getPreservedManualDiscount(apt);
+
+        let modified = false;
+        for (const line of apt.services || []) {
+          if (
+            line.appliedSubscriptionId &&
+            line.appliedSubscriptionId.toString() === subIdStr
+          ) {
+            line.appliedSubscriptionId = null;
+            line.subscriptionCode = null;
+            line.isRedeemedViaSubscription = false;
+            line.subscriptionUsageId = null;
+            line.subscriptionOptOut = false;
+            modified = true;
+          }
+        }
+
+        if (!modified) continue;
+
+        apt.pricing = calculateAppointmentPricing({
+          services: apt.services || [],
+          manualDiscountAmount: preservedManualDiscount,
+        });
+        await apt.save(session ? { session } : undefined);
+
+        const draftInvoice = draftInvoiceByAptId.get(apt._id.toString());
+        if (draftInvoice) {
+          await this._syncDraftInvoiceSubscriptionLines(
+            apt,
+            draftInvoice,
+            getBillingService,
+            session,
+          );
+        }
+      }
+    }
+
+    if (
+      mongoose.modelNames().includes("SubscriptionConsumptionChallenge")
+    ) {
+      const ChallengeModel = mongoose.model("SubscriptionConsumptionChallenge");
+      await ChallengeModel.updateMany(
+        {
+          organizationId,
+          subscriptionIds: subscription._id,
+          status: "pending",
+        },
+        { $set: { status: "expired" } },
+        session ? { session } : undefined,
+      );
+    }
+  }
+
+  /**
+   * Cleans up unbilled appointments for a cancelled subscription and re-evaluates
+   * remaining active membership discounts for all affected customers.
+   */
+  async _syncAllAffectedCustomersAfterCancellation(
+    subscription,
+    organizationId,
+    session = null,
+  ) {
+    if (mongoose.connection?.readyState !== 1) return;
+    await this._stripCancelledSubscriptionFromUnbilledAppointments(
+      subscription,
+      organizationId,
+      session,
+    );
+    for (const cid of this._getAffectedCustomerIds(subscription)) {
+      await membershipService.syncUnbilledAppointmentsForCustomer(
+        cid,
+        organizationId,
+        { session },
+      );
+    }
   }
 
   /**
@@ -2524,6 +3093,24 @@ export class SubscriptionService {
               if (session) invQuery = invQuery.session(session);
               let invoice = await invQuery;
 
+              const priorMembershipDiscount = (apt.services || []).reduce(
+                (sum, s) =>
+                  sum +
+                  (s.appliedSubscriptionId || s.isRedeemedViaSubscription
+                    ? 0
+                    : Number(s.membershipDiscountAmount || 0)),
+                0,
+              );
+              const preservedManualDiscount =
+                apt.pricing?.manualDiscountAmount !== undefined &&
+                apt.pricing?.manualDiscountAmount !== null
+                  ? Number(apt.pricing.manualDiscountAmount) || 0
+                  : Math.max(
+                      0,
+                      Number(apt.pricing?.discount || 0) -
+                        priorMembershipDiscount,
+                    );
+
               // Process each usage line for this appointment
               for (const usage of aptUsages) {
                 if (usage.isReversed) {
@@ -2579,6 +3166,7 @@ export class SubscriptionService {
                 // Restore original retail price and strip subscription coverage
                 aptServiceLine.isRedeemedViaSubscription = false;
                 aptServiceLine.appliedSubscriptionId = null;
+                aptServiceLine.subscriptionCode = null;
                 aptServiceLine.subscriptionUsageId = null;
 
                 // C. Restore Invoice line if invoice exists
@@ -2599,15 +3187,10 @@ export class SubscriptionService {
               }
 
               // Recalculate Appointment pricing totals
-              const aptSubtotal = (apt.services || []).reduce(
-                (sum, s) => sum + (s.price || 0),
-                0,
-              );
-              apt.pricing = {
-                subtotal: aptSubtotal,
-                discount: apt.pricing?.discount || 0,
-                total: Math.max(0, aptSubtotal - (apt.pricing?.discount || 0)),
-              };
+              apt.pricing = calculateAppointmentPricing({
+                services: apt.services || [],
+                manualDiscountAmount: preservedManualDiscount,
+              });
               await apt.save(session ? { session } : undefined);
 
               // Recalculate Invoice financials if invoice exists
@@ -2654,11 +3237,13 @@ export class SubscriptionService {
                 await rebillAudit.save(session ? { session } : undefined);
               }
             }
-            await membershipService.syncUnbilledAppointmentsForCustomer(
-              subscription.customerId,
-              organizationId,
-              { session },
-            );
+            for (const cid of this._getAffectedCustomerIds(subscription)) {
+              await membershipService.syncUnbilledAppointmentsForCustomer(
+                cid,
+                organizationId,
+                { session },
+              );
+            }
           },
           { requireTransaction: true },
         );
@@ -2755,22 +3340,31 @@ export class SubscriptionService {
       : `[Cancelled]: ${operation.cancellationReason || "Cancel subscription and restore used-service charges"}`;
     await subscription.save();
 
-    // Cancel draft/unpaid subscription invoice if present
+    await this.executeTransaction(
+      async (session) => {
+        await this._syncAllAffectedCustomersAfterCancellation(
+          subscription,
+          organizationId,
+          session,
+        );
+      },
+      { requireTransaction: false },
+    );
+
+    // Cancel or adjust draft/unpaid subscription invoice if present
     if (subscription.invoiceId) {
       const subInv = await InvoiceModel.findOne({
         _id: subscription.invoiceId,
         organizationId,
         isDeleted: false,
       });
-      if (
-        subInv &&
-        (subInv.status === "draft" || subInv.paymentStatus === "unpaid")
-      ) {
-        subInv.status = "cancelled";
-        subInv.cancelledAt = new Date();
-        subInv.cancelledBy = userId;
-        subInv.cancellationReason = `Subscription ${subscription.subscriptionCode} cancelled`;
-        await subInv.save();
+      if (subInv) {
+        await this._handleSubscriptionInvoiceOnCancellation(
+          subInv,
+          subscription,
+          userId,
+          null,
+        );
       }
     }
 
@@ -3163,7 +3757,11 @@ export class SubscriptionService {
    * 4. Entitlements include serviceId with remainingQuantity >= 1.
    * 5. Deterministic order: earliest-expiring first (endDate: 1), followed by earliest-created (createdAt: 1).
    */
-  async findEligibleSubscriptionForService(
+  /**
+   * Deterministically find all active/pending_payment eligible subscriptions for a customer and service,
+   * ordered earliest-expiring first (endDate: 1), then earliest-created (createdAt: 1).
+   */
+  async findEligibleSubscriptionsForService(
     customerId,
     serviceId,
     branchId,
@@ -3172,6 +3770,7 @@ export class SubscriptionService {
   ) {
     const SubscriptionModel = mongoose.model("Subscription");
     const now = new Date();
+    const customerIdStr = customerId.toString();
 
     const candidateQuery = {
       organizationId,
@@ -3195,15 +3794,25 @@ export class SubscriptionService {
             },
           },
         },
-        // Legacy single-customer format fallback
+        // Genuine legacy single-customer format fallback (no members array)
         {
-          customerId: customerId,
-          entitlements: {
-            $elemMatch: {
-              serviceId: serviceId,
-              remainingQuantity: { $gte: 1 },
+          $and: [
+            {
+              $or: [
+                { members: { $exists: false } },
+                { members: { $size: 0 } },
+              ],
             },
-          },
+            {
+              customerId: customerId,
+              entitlements: {
+                $elemMatch: {
+                  serviceId: serviceId,
+                  remainingQuantity: { $gte: 1 },
+                },
+              },
+            },
+          ],
         },
       ],
       $and: [
@@ -3226,7 +3835,40 @@ export class SubscriptionService {
     }
 
     const subscriptions = await query.exec();
-    return subscriptions.length > 0 ? subscriptions[0] : null;
+    return subscriptions.filter((sub) => {
+      const targetMember =
+        Array.isArray(sub.members) && sub.members.length > 0
+          ? sub.members.find(
+              (m) => m.customerId && m.customerId.toString() === customerIdStr,
+            )
+          : null;
+      return this.isBranchPermittedForSubscription(
+        sub,
+        branchId,
+        targetMember,
+      );
+    });
+  }
+
+  /**
+   * Deterministically find the highest-priority active or pending_payment eligible subscription
+   * for a customer and service.
+   */
+  async findEligibleSubscriptionForService(
+    customerId,
+    serviceId,
+    branchId,
+    organizationId,
+    session = null,
+  ) {
+    const eligible = await this.findEligibleSubscriptionsForService(
+      customerId,
+      serviceId,
+      branchId,
+      organizationId,
+      session,
+    );
+    return eligible.length > 0 ? eligible[0] : null;
   }
 
   /**
@@ -3705,7 +4347,12 @@ export class SubscriptionService {
               $set: {
                 "services.$.isRedeemedViaSubscription": true,
                 "services.$.appliedSubscriptionId": subscription._id,
+                "services.$.subscriptionCode": subscription.subscriptionCode,
                 "services.$.subscriptionUsageId": usageRecord._id,
+                "services.$.appliedCustomerMembershipId": null,
+                "services.$.membershipCode": null,
+                "services.$.membershipDiscountPercentage": 0,
+                "services.$.membershipDiscountAmount": 0,
               },
             },
             { session },
@@ -3808,6 +4455,22 @@ export class SubscriptionService {
         { session },
       );
 
+      // Reassess unbilled appointments for the redeeming customer so any newly
+      // exhausted subscription automatically falls back to active membership discounts,
+      // and the redeemed appointment's pricing + draft invoice stay consistent.
+      try {
+        await this.reassessCustomerUpcomingAppointments(
+          targetCustomerId,
+          organizationId,
+          null,
+          session,
+        );
+      } catch (reassessErr) {
+        logger.warn(
+          `Failed to reassess unbilled appointments after redeeming subscription ${latestSubscription.subscriptionCode}: ${reassessErr.message}`,
+        );
+      }
+
       return {
         subscription: latestSubscription,
         usage: createdUsageRecords,
@@ -3877,7 +4540,12 @@ export class SubscriptionService {
    * - An empty subscription list means all organization branches, subject to any member-level restriction.
    * Effective set is the intersection when both lists are non-empty.
    */
-  validateBranchPermission(subscription, branchId, targetMember = null) {
+  isBranchPermittedForSubscription(
+    subscription,
+    branchId,
+    targetMember = null,
+  ) {
+    if (!subscription || !branchId) return false;
     const subBranches = Array.isArray(subscription.permittedBranchIds)
       ? subscription.permittedBranchIds
       : [];
@@ -3888,30 +4556,39 @@ export class SubscriptionService {
 
     const branchIdStr = branchId.toString();
 
-    // 1. Subscription hard boundary check
     if (subBranches.length > 0) {
       const isAllowedBySub = subBranches.some(
         (b) => b.toString() === branchIdStr,
       );
       if (!isAllowedBySub) {
-        throw new AppError(
-          "Subscription is not valid for redemption at this branch",
-          403,
-        );
+        return false;
       }
     }
 
-    // 2. Member restriction check (narrowing)
     if (memberBranches.length > 0) {
       const isAllowedByMember = memberBranches.some(
         (b) => b.toString() === branchIdStr,
       );
       if (!isAllowedByMember) {
-        throw new AppError(
-          "Subscription is not valid for redemption at this branch",
-          403,
-        );
+        return false;
       }
+    }
+
+    return true;
+  }
+
+  validateBranchPermission(subscription, branchId, targetMember = null) {
+    if (
+      !this.isBranchPermittedForSubscription(
+        subscription,
+        branchId,
+        targetMember,
+      )
+    ) {
+      throw new AppError(
+        "Subscription is not valid for redemption at this branch",
+        403,
+      );
     }
   }
 

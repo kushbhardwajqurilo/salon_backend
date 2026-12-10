@@ -274,6 +274,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
       bookingType: "advance",
       pricing: {
         subtotal: 2000,
+        manualDiscountAmount: 100,
         discount: 100,
         total: 1900,
       },
@@ -577,7 +578,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
   it("5. discount is not double-counted between appointment and invoice", async () => {
     // Appointment has discount: 100. Subtotal: 2000. Total: 1900.
     const apt = await createTestAppointment({
-      pricing: { subtotal: 2000, discount: 100, total: 1900 },
+      pricing: { subtotal: 2000, manualDiscountAmount: 100, discount: 100, total: 1900 },
     });
 
     const res = await request(app)
@@ -1172,7 +1173,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
   it("21. invoice with discount reducing payable amount to zero has paymentStatus = 'paid'", async () => {
     // Subtotal 2000, 100% discount of 2000
     const apt = await createTestAppointment({
-      pricing: { subtotal: 2000, discount: 2000, total: 0 },
+      pricing: { subtotal: 2000, manualDiscountAmount: 2000, discount: 2000, total: 0 },
     });
 
     const createRes = await request(app)
@@ -1632,7 +1633,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
           isRedeemedViaSubscription: false,
         },
       ],
-      pricing: { subtotal: 2000, discount: 300, total: 1700 },
+      pricing: { subtotal: 2000, manualDiscountAmount: 300, discount: 300, total: 1700 },
     });
 
     const res = await request(app)
@@ -1694,7 +1695,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
           isRedeemedViaSubscription: false,
         },
       ],
-      pricing: { subtotal: 700, discount: 400, total: 300 },
+      pricing: { subtotal: 700, manualDiscountAmount: 400, discount: 400, total: 300 },
     });
 
     const res = await request(app)
@@ -1745,7 +1746,7 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
           isRedeemedViaSubscription: false,
         },
       ],
-      pricing: { subtotal: 100, discount: 10, total: 90 },
+      pricing: { subtotal: 100, manualDiscountAmount: 10, discount: 10, total: 90 },
     });
 
     const res = await request(app)

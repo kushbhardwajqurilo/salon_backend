@@ -961,6 +961,48 @@ export class BillingService {
   }
 
   /**
+   * Non-blocking reassessment bridge into SubscriptionService so subscription
+   * activation, inline POS subscription sales, settlement exhaustion, and usage
+   * reversals converge unbilled appointments and draft invoices across both
+   * subscription coverage and membership discounts.
+   */
+  async reassessCustomerBenefitsNonBlocking(
+    customerIds,
+    organizationId,
+    subscription = null,
+    session = null,
+  ) {
+    const ids = [
+      ...new Set(
+        (Array.isArray(customerIds) ? customerIds : [customerIds])
+          .filter(Boolean)
+          .map((id) => id.toString()),
+      ),
+    ];
+    if (ids.length === 0) return;
+
+    try {
+      const { subscriptionService } =
+        await import("../subscriptions/subscription.service.js");
+      if (
+        typeof subscriptionService?.reassessCustomerUpcomingAppointments ===
+        "function"
+      ) {
+        for (const cId of ids) {
+          await subscriptionService.reassessCustomerUpcomingAppointments(
+            cId,
+            organizationId,
+            subscription,
+            session,
+          );
+        }
+      }
+    } catch (reassessErr) {
+      // Non-blocking fallback when circular/test-double env omits method
+    }
+  }
+
+  /**
    * 1. CREATE DRAFT INVOICE FROM APPOINTMENT
    */
   async createInvoiceFromAppointment(
@@ -2563,59 +2605,119 @@ export class BillingService {
       });
     }
 
-    // Also check if customer already has an existing active or pending_payment membership (outside this cart)
-    if (!inCartMembershipBenefits) {
-      const now = new Date(Date.now());
-      const candidateCmQuery = {
-        organizationId,
-        $and: [
-          {
-            $or: [
-              { customerId: targetCustomerId },
-              { "members.customerId": targetCustomerId },
-            ],
-          },
-        ],
-        status: { $in: ["active", "pending_payment"] },
-        startDate: { $lte: now },
-        endDate: { $gte: now },
-        isDeleted: false,
+    // Also collect all active/pending_payment memberships for this customer (outside this cart)
+    // so per-line selection, opt-out, or best-eligible matching works across multiple memberships.
+    const { membershipService } = await import(
+      "../memberships/membership.service.js"
+    );
+    const resolvedCustomerMemberships = targetCustomerId
+      ? await membershipService.resolveActiveMembershipsForCustomerWithBenefits(
+          targetCustomerId,
+          branchId,
+          organizationId,
+          session,
+        )
+      : [];
+
+    if (!inCartMembershipBenefits && resolvedCustomerMemberships.length > 0) {
+      existingActiveMembership = resolvedCustomerMemberships[0].membership;
+      inCartMembershipBenefits = resolvedCustomerMemberships[0].benefits;
+    }
+
+    const resolveInvoiceLineMembership = ({
+      explicitMembershipId = undefined,
+      itemOptOut = false,
+      itemType = "service",
+      serviceDoc = null,
+      isCustom = false,
+    }) => {
+      if (itemOptOut || explicitMembershipId === null) {
+        return {
+          isDiscounted: false,
+          appliedCustomerMembershipId: null,
+          membershipBenefitSourceLineId: null,
+          pct: 0,
+        };
+      }
+
+      const pctKey =
+        itemType === "product"
+          ? "productDiscountPercentage"
+          : "serviceDiscountPercentage";
+
+      const isEligible = (benefits) => {
+        if (!benefits) return false;
+        const pct = Number(benefits[pctKey] || 0);
+        if (pct <= 0) return false;
+        if (itemType === "product" || isCustom) return true;
+        return isServiceEligibleForMembershipBenefits(serviceDoc, benefits);
       };
 
-      if (branchId) {
-        candidateCmQuery.$and.push({
-          $or: [
-            { permittedBranchIds: { $exists: false } },
-            { permittedBranchIds: { $size: 0 } },
-            { permittedBranchIds: branchId },
-          ],
-        });
-      }
-
-      let cmFindQuery = CustomerMembership.find(candidateCmQuery).sort({
-        status: 1, // 'active' prioritized over 'pending_payment'
-        "planSnapshot.benefits.serviceDiscountPercentage": -1,
-        createdAt: -1,
-      });
-
-      if (session) cmFindQuery = cmFindQuery.session(session);
-      const candidateMemberships = await cmFindQuery;
-
-      for (const cm of candidateMemberships) {
-        const permitted =
-          !Array.isArray(cm.permittedBranchIds) ||
-          cm.permittedBranchIds.length === 0 ||
-          cm.permittedBranchIds.some(
-            (b) => b.toString() === branchId.toString(),
-          );
-
-        if (permitted && cm.planSnapshot?.benefits) {
-          existingActiveMembership = cm;
-          inCartMembershipBenefits = cm.planSnapshot.benefits;
-          break;
+      if (explicitMembershipId && explicitMembershipId !== "auto") {
+        const expIdStr = explicitMembershipId.toString();
+        const matched = resolvedCustomerMemberships.find(
+          (entry) => entry.membership._id.toString() === expIdStr,
+        );
+        if (matched && isEligible(matched.benefits)) {
+          return {
+            isDiscounted: true,
+            appliedCustomerMembershipId: matched.membership._id,
+            membershipBenefitSourceLineId: null,
+            pct: Number(matched.benefits[pctKey] || 0),
+          };
         }
+        // Check if it refers to an existing pending membership added into this cart
+        const inCartPendingMatch = invoiceLines.find(
+          (l) =>
+            l.lineType === "membership" &&
+            (l.customerMembershipId?.toString() === expIdStr ||
+              (Array.isArray(l.customerMembershipIds) &&
+                l.customerMembershipIds.some((id) => id.toString() === expIdStr))),
+        );
+        if (inCartPendingMatch && isEligible(inCartMembershipBenefits)) {
+          return {
+            isDiscounted: true,
+            appliedCustomerMembershipId: existingActiveMembership?._id || null,
+            membershipBenefitSourceLineId: inCartPendingMatch._id,
+            pct: Number(inCartMembershipBenefits[pctKey] || 0),
+          };
+        }
+        throw new AppError(
+          "Applied membership is invalid, inactive, or does not cover this item",
+          400,
+        );
       }
-    }
+
+      // Auto ("auto" or undefined): prefer newly added in-cart membership if present & eligible,
+      // otherwise pick highest-discount eligible membership from customer's active memberships.
+      if (inCartMembershipPurchaseLineId && isEligible(inCartMembershipBenefits)) {
+        return {
+          isDiscounted: true,
+          appliedCustomerMembershipId: existingActiveMembership?._id || null,
+          membershipBenefitSourceLineId: inCartMembershipPurchaseLineId,
+          pct: Number(inCartMembershipBenefits[pctKey] || 0),
+        };
+      }
+
+      const bestExisting = resolvedCustomerMemberships.find((entry) =>
+        isEligible(entry.benefits),
+      );
+      if (bestExisting) {
+        return {
+          isDiscounted: true,
+          appliedCustomerMembershipId: bestExisting.membership._id,
+          membershipBenefitSourceLineId: null,
+          pct: Number(bestExisting.benefits[pctKey] || 0),
+        };
+      }
+
+      return {
+        isDiscounted: false,
+        appliedCustomerMembershipId: null,
+        membershipBenefitSourceLineId: null,
+        pct: 0,
+      };
+    };
 
     // 5. Process Appointment Services (if appointment-started checkout)
     const existingSubMap = new Map();
@@ -2634,7 +2736,7 @@ export class BillingService {
     }
     if (Array.isArray(serviceLines)) {
       for (const s of serviceLines) {
-        if (s.appliedSubscriptionId) {
+        if (s.appliedSubscriptionId && s.appliedSubscriptionId !== "auto") {
           candidateSubIds.push(s.appliedSubscriptionId.toString());
         }
       }
@@ -2652,7 +2754,7 @@ export class BillingService {
           { payerCustomerId: targetCustomerId },
           { "members.customerId": targetCustomerId },
         ],
-      });
+      }).sort({ endDate: 1, createdAt: 1 });
       if (session) subsQuery = subsQuery.session(session);
       customerActiveSubs = await subsQuery;
       for (const sub of customerActiveSubs) {
@@ -2776,7 +2878,10 @@ export class BillingService {
               }
             }
           }
-        } else if (newSubscriptionEntitlements.has(s.serviceId?.toString())) {
+        } else if (
+          !s.subscriptionOptOut &&
+          newSubscriptionEntitlements.has(s.serviceId?.toString())
+        ) {
           // Same-appointment subscription upsell coverage!
           const sId = s.serviceId.toString();
           const remainingInCartEnt = newSubscriptionEntitlements.get(sId);
@@ -2792,38 +2897,50 @@ export class BillingService {
           Number((lineTotal - subscriptionCoveredAmount).toFixed(2)),
         );
 
-        // Evaluate in-flight membership tier discount if not covered
+        // Evaluate membership tier discount if not covered, respecting appointment opt-out and explicit selection
         let isDiscountedByMembership = false;
         let membershipDiscountAmount = 0;
+        let appliedLineMembershipId = null;
+        let appliedLineMembershipSourceId = null;
 
-        if (
-          !isCovered &&
-          inCartMembershipBenefits &&
-          inCartMembershipBenefits.serviceDiscountPercentage > 0
-        ) {
-          // If serviceId is present, verify service and category eligibility
-          let isEligible = true;
-          if (s.serviceId) {
-            let serviceDoc = await Service.findOne({
+        if (!isCovered) {
+          let serviceDocForMem = { name: s.name };
+          const isCustomAptLine = s.serviceType === "custom" || !s.serviceId;
+          if (!isCustomAptLine) {
+            const loadedSvc = await Service.findOne({
               _id: s.serviceId,
               organizationId,
             }).session(session);
-            isEligible = isServiceEligibleForMembershipBenefits(
-              serviceDoc || { _id: s.serviceId },
-              inCartMembershipBenefits,
-            );
-          } else {
-            isEligible = isServiceEligibleForMembershipBenefits(
-              { name: s.name },
-              inCartMembershipBenefits,
-            );
+            serviceDocForMem = loadedSvc || { _id: s.serviceId };
           }
 
-          if (isEligible) {
+          let explicitAptMemId = s.appliedCustomerMembershipId
+            ? s.appliedCustomerMembershipId.toString()
+            : undefined;
+          // If an explicit membership on the appointment is no longer active/eligible, allow auto fallback unless opted out
+          if (
+            explicitAptMemId &&
+            !resolvedCustomerMemberships.some(
+              (entry) => entry.membership._id.toString() === explicitAptMemId,
+            )
+          ) {
+            explicitAptMemId = undefined;
+          }
+
+          const memRes = resolveInvoiceLineMembership({
+            explicitMembershipId: explicitAptMemId,
+            itemOptOut: Boolean(s.membershipOptOut),
+            itemType: "service",
+            serviceDoc: serviceDocForMem,
+            isCustom: isCustomAptLine,
+          });
+
+          if (memRes.isDiscounted && memRes.pct > 0) {
             isDiscountedByMembership = true;
-            const pct = inCartMembershipBenefits.serviceDiscountPercentage;
+            appliedLineMembershipId = memRes.appliedCustomerMembershipId;
+            appliedLineMembershipSourceId = memRes.membershipBenefitSourceLineId;
             membershipDiscountAmount = Number(
-              ((lineTotal * pct) / 100).toFixed(2),
+              ((lineTotal * memRes.pct) / 100).toFixed(2),
             );
             customerPayable = Math.max(
               0,
@@ -2850,12 +2967,8 @@ export class BillingService {
           appliedSubscriptionId,
           subscriptionUsageId,
           subscriptionCoveredAmount,
-          appliedCustomerMembershipId: isDiscountedByMembership
-            ? existingActiveMembership?._id || null
-            : null,
-          membershipBenefitSourceLineId: isDiscountedByMembership
-            ? inCartMembershipPurchaseLineId
-            : null,
+          appliedCustomerMembershipId: appliedLineMembershipId,
+          membershipBenefitSourceLineId: appliedLineMembershipSourceId,
           isDiscountedByMembership,
           membershipDiscountAmount,
           discountAmount: membershipDiscountAmount,
@@ -2907,17 +3020,27 @@ export class BillingService {
       let appliedSubscriptionId = null;
       const sId = service._id.toString();
 
-      // Check explicit subscription passed from client or auto-match from active customer subscriptions
+      // Check explicit subscription passed from client, explicit opt-out (null), or auto-match
       let candidateSub = null;
-      if (
+      const isExplicitSubOptOut = svcInput.appliedSubscriptionId === null;
+      if (isExplicitSubOptOut) {
+        candidateSub = null;
+      } else if (
         svcInput.appliedSubscriptionId &&
-        existingSubMap.has(svcInput.appliedSubscriptionId.toString())
+        svcInput.appliedSubscriptionId !== "auto"
       ) {
-        candidateSub = existingSubMap.get(
-          svcInput.appliedSubscriptionId.toString(),
-        );
+        if (existingSubMap.has(svcInput.appliedSubscriptionId.toString())) {
+          candidateSub = existingSubMap.get(
+            svcInput.appliedSubscriptionId.toString(),
+          );
+        } else {
+          throw new AppError(
+            "Applied subscription not found in this organization",
+            404,
+          );
+        }
       } else if (targetCustomerId && customerActiveSubs.length > 0) {
-        // Auto-match an active subscription with remaining quota
+        // Auto-match ("auto" or undefined) an active subscription with remaining quota (earliest-expiring first)
         for (const sub of customerActiveSubs) {
           let member = null;
           let isCustomerEnrolled = false;
@@ -3056,7 +3179,7 @@ export class BillingService {
             }
           }
         }
-      } else if (newSubscriptionEntitlements.has(sId)) {
+      } else if (!isExplicitSubOptOut && newSubscriptionEntitlements.has(sId)) {
         const remainingInCartEnt = newSubscriptionEntitlements.get(sId);
         if (remainingInCartEnt >= qty) {
           isCovered = true;
@@ -3072,20 +3195,22 @@ export class BillingService {
 
       let isDiscountedByMembership = false;
       let membershipDiscountAmount = 0;
-      if (
-        !isCovered &&
-        inCartMembershipBenefits &&
-        inCartMembershipBenefits.serviceDiscountPercentage > 0
-      ) {
-        const isEligible = isServiceEligibleForMembershipBenefits(
-          service,
-          inCartMembershipBenefits,
-        );
-        if (isEligible) {
+      let appliedWalkinMembershipId = null;
+      let appliedWalkinMembershipSourceId = null;
+      if (!isCovered) {
+        const memRes = resolveInvoiceLineMembership({
+          explicitMembershipId: svcInput.appliedCustomerMembershipId,
+          itemOptOut: svcInput.appliedCustomerMembershipId === null,
+          itemType: "service",
+          serviceDoc: service,
+          isCustom: false,
+        });
+        if (memRes.isDiscounted && memRes.pct > 0) {
           isDiscountedByMembership = true;
-          const pct = inCartMembershipBenefits.serviceDiscountPercentage;
+          appliedWalkinMembershipId = memRes.appliedCustomerMembershipId;
+          appliedWalkinMembershipSourceId = memRes.membershipBenefitSourceLineId;
           membershipDiscountAmount = Number(
-            ((lineTotal * pct) / 100).toFixed(2),
+            ((lineTotal * memRes.pct) / 100).toFixed(2),
           );
           customerPayable = Math.max(
             0,
@@ -3110,12 +3235,8 @@ export class BillingService {
         appliedSubscriptionId,
         subscriptionUsageId: null,
         subscriptionCoveredAmount,
-        appliedCustomerMembershipId: isDiscountedByMembership
-          ? existingActiveMembership?._id || null
-          : null,
-        membershipBenefitSourceLineId: isDiscountedByMembership
-          ? inCartMembershipPurchaseLineId
-          : null,
+        appliedCustomerMembershipId: appliedWalkinMembershipId,
+        membershipBenefitSourceLineId: appliedWalkinMembershipSourceId,
         isDiscountedByMembership,
         membershipDiscountAmount,
         discountAmount: membershipDiscountAmount,
@@ -3160,13 +3281,19 @@ export class BillingService {
       let membershipDiscountAmount = 0;
       let customerPayable = lineTotal;
 
-      if (
-        inCartMembershipBenefits &&
-        inCartMembershipBenefits.productDiscountPercentage > 0
-      ) {
+      const prodMemRes = resolveInvoiceLineMembership({
+        explicitMembershipId: prodInput.appliedCustomerMembershipId,
+        itemOptOut: prodInput.appliedCustomerMembershipId === null,
+        itemType: "product",
+        serviceDoc: null,
+        isCustom: false,
+      });
+
+      if (prodMemRes.isDiscounted && prodMemRes.pct > 0) {
         isDiscountedByMembership = true;
-        const pct = inCartMembershipBenefits.productDiscountPercentage;
-        membershipDiscountAmount = Number(((lineTotal * pct) / 100).toFixed(2));
+        membershipDiscountAmount = Number(
+          ((lineTotal * prodMemRes.pct) / 100).toFixed(2),
+        );
         customerPayable = Math.max(
           0,
           Number((customerPayable - membershipDiscountAmount).toFixed(2)),
@@ -3188,10 +3315,10 @@ export class BillingService {
         isCoveredBySubscription: false,
         subscriptionCoveredAmount: 0,
         appliedCustomerMembershipId: isDiscountedByMembership
-          ? existingActiveMembership?._id || null
+          ? prodMemRes.appliedCustomerMembershipId
           : null,
         membershipBenefitSourceLineId: isDiscountedByMembership
-          ? inCartMembershipPurchaseLineId
+          ? prodMemRes.membershipBenefitSourceLineId
           : null,
         isDiscountedByMembership,
         membershipDiscountAmount,
@@ -3909,6 +4036,7 @@ export class BillingService {
       }
 
       await invoice.save({ session });
+
       const auditLog = new AuditLog({
         organizationId,
         branchId,
@@ -5429,15 +5557,14 @@ export class BillingService {
         }
       }
 
-      // If an invoice is fully covered by subscription / zero-due upon finalization, settle subscriptions atomically
-      if (invoice.paymentStatus === "paid") {
-        await this.settlePreExistingSubscriptionLines({
-          invoice,
-          organizationId,
-          userId,
-          session,
-        });
-      }
+      // Settle any subscription-covered service lines atomically upon invoice finalization
+      // (even if the invoice has unpaid balance from other lines, e.g. combined upsell invoices)
+      await this.settlePreExistingSubscriptionLines({
+        invoice,
+        organizationId,
+        userId,
+        session,
+      });
 
       // If a coupon was applied to this invoice, atomically commit usage and ledger entry
       if (invoice.coupon && invoice.coupon.couponId) {
@@ -5640,6 +5767,21 @@ export class BillingService {
 
       await invoice.save({ session });
 
+      if (
+        invoice.paymentStatus === "paid" &&
+        invoice.customerId &&
+        (invoice.lines || []).some(
+          (l) => l.lineType === "service" && l.isCoveredBySubscription,
+        )
+      ) {
+        await this.reassessCustomerBenefitsNonBlocking(
+          invoice.customerId,
+          organizationId,
+          null,
+          session,
+        );
+      }
+
       const auditLog = new AuditLog({
         organizationId,
         branchId,
@@ -5837,6 +5979,20 @@ export class BillingService {
       }
 
       await invoice.save({ session });
+
+      if (
+        invoice.customerId &&
+        (invoice.lines || []).some(
+          (l) => l.lineType === "service" && l.isCoveredBySubscription,
+        )
+      ) {
+        await this.reassessCustomerBenefitsNonBlocking(
+          invoice.customerId,
+          organizationId,
+          null,
+          session,
+        );
+      }
 
       const auditLog = new AuditLog({
         organizationId,
@@ -6176,25 +6332,19 @@ export class BillingService {
             });
             await subActAudit.save({ session });
 
-            // Automatically reassess upcoming scheduled/in_progress appointments for this customer
-            try {
-              const { subscriptionService } =
-                await import("../subscriptions/subscription.service.js");
-              if (
-                subscriptionService &&
-                typeof subscriptionService.reassessCustomerUpcomingAppointments ===
-                  "function"
-              ) {
-                await subscriptionService.reassessCustomerUpcomingAppointments(
-                  targetSub.customerId,
-                  organizationId,
-                  targetSub,
-                  session,
-                );
-              }
-            } catch (reassessErr) {
-              // Non-blocking logger if circular or already reassessed
-            }
+            // Automatically reassess unbilled appointments for ALL beneficiaries on the activated subscription
+            const subMemberIds = [
+              targetSub.customerId,
+              ...(Array.isArray(targetSub.members)
+                ? targetSub.members.map((m) => m.customerId)
+                : []),
+            ];
+            await this.reassessCustomerBenefitsNonBlocking(
+              subMemberIds,
+              organizationId,
+              targetSub,
+              session,
+            );
           }
         }
 
@@ -6566,6 +6716,25 @@ export class BillingService {
 
         await updatedInvoice.save({ session });
 
+        // After invoice status/payment persistence, reassess other unbilled appointments
+        // if a new subscription was sold inline or pre-existing entitlements were settled/exhausted.
+        const hasInlineSubSaleOrSettlement =
+          updatedInvoice.paymentStatus === "paid" &&
+          updatedInvoice.customerId &&
+          (updatedInvoice.lines || []).some(
+            (l) =>
+              l.lineType === "subscription" ||
+              (l.lineType === "service" && l.isCoveredBySubscription),
+          );
+        if (hasInlineSubSaleOrSettlement) {
+          await this.reassessCustomerBenefitsNonBlocking(
+            updatedInvoice.customerId,
+            organizationId,
+            null,
+            session,
+          );
+        }
+
         if (updatedInvoice.paymentStatus === "partial") {
           await emitBillingOutboxEvent({
             eventType: "invoice.partial_payment",
@@ -6836,14 +7005,6 @@ export class BillingService {
           invoice: updatedInvoice,
           payment,
           actorId: userId,
-          session,
-        });
-
-        await this.reverseInvoiceCreatedSubscriptionUsages({
-          invoice: updatedInvoice,
-          organizationId,
-          userId,
-          reason: reason || `Payment ${payment.paymentNumber} voided`,
           session,
         });
         await updatedInvoice.save({ session });
@@ -7933,6 +8094,305 @@ export class BillingService {
       ];
     }
     return MembershipPlan.find(filter).sort({ price: 1 }).lean();
+  }
+
+  /**
+   * Re-evaluates unpaid (draft or finalized with 0 paid) invoices whose service lines
+   * lost a Subscription or Membership benefit due to cancellation, and applies any
+   * remaining active/redeemable Subscription (priority 1) or Membership (priority 2).
+   */
+  async reapplyBestBenefitsToUnpaidInvoicesForCancelledPlan({
+    organizationId,
+    customerId,
+    cancelledSubscriptionId = null,
+    cancelledMembershipId = null,
+    session = null,
+  }) {
+    if (!cancelledSubscriptionId && !cancelledMembershipId) return;
+
+    const lineMatchConditions = [];
+    if (cancelledSubscriptionId) {
+      lineMatchConditions.push({
+        "lines.appliedSubscriptionId": cancelledSubscriptionId,
+      });
+      // Also catch invoices where an earlier cancellation step already cleared appliedSubscriptionId
+      lineMatchConditions.push({
+        lines: {
+          $elemMatch: {
+            isDeleted: false,
+            lineType: "service",
+            isCoveredBySubscription: false,
+            isDiscountedByMembership: false,
+          },
+        },
+      });
+    }
+    if (cancelledMembershipId) {
+      lineMatchConditions.push({
+        "lines.appliedCustomerMembershipId": cancelledMembershipId,
+      });
+    }
+
+    const invoiceFilter = {
+      organizationId,
+      isDeleted: false,
+      status: { $in: ["draft", "finalized"] },
+      paymentStatus: "unpaid",
+      amountPaid: { $lte: 0 },
+      $or: lineMatchConditions,
+    };
+    if (customerId) {
+      invoiceFilter.customerId = customerId;
+    }
+
+    const invoices = await Invoice.find(invoiceFilter).session(session);
+    if (!invoices.length) return;
+
+    const now = new Date();
+    const targetCustomerId = customerId || invoices[0].customerId;
+
+    const subFilter = {
+      organizationId,
+      isDeleted: false,
+      status: { $in: ["active", "pending_payment"] },
+      endDate: { $gte: now },
+      $or: [
+        { customerId: targetCustomerId },
+        { payerCustomerId: targetCustomerId },
+        { "members.customerId": targetCustomerId },
+      ],
+    };
+    if (cancelledSubscriptionId) {
+      subFilter._id = { $ne: cancelledSubscriptionId };
+    }
+    const activeSubs = await Subscription.find(subFilter)
+      .session(session)
+      .lean();
+
+    const memFilter = {
+      organizationId,
+      isDeleted: false,
+      status: { $in: ["active", "pending_payment"] },
+      endDate: { $gte: now },
+      $or: [
+        { customerId: targetCustomerId },
+        { "members.customerId": targetCustomerId },
+      ],
+    };
+    if (cancelledMembershipId) {
+      memFilter._id = { $ne: cancelledMembershipId };
+    }
+    const activeMemberships = await CustomerMembership.find(memFilter)
+      .populate("membershipPlanId")
+      .session(session)
+      .lean();
+
+    for (const invoice of invoices) {
+      let modified = false;
+      const branchIdStr = invoice.branchId ? String(invoice.branchId) : null;
+
+      for (const line of invoice.lines || []) {
+        if (line.isDeleted || line.lineType !== "service") continue;
+
+        const lostSub =
+          cancelledSubscriptionId &&
+          String(line.appliedSubscriptionId || "") ===
+            String(cancelledSubscriptionId);
+        const lostMem =
+          cancelledMembershipId &&
+          String(line.appliedCustomerMembershipId || "") ===
+            String(cancelledMembershipId);
+        const uncoveredServiceLine =
+          cancelledSubscriptionId &&
+          !line.isCoveredBySubscription &&
+          !line.isDiscountedByMembership;
+
+        if (!lostSub && !lostMem && !uncoveredServiceLine) continue;
+
+        modified = true;
+        const lineTotal = line.lineTotal || 0;
+        const qty = line.quantity || 1;
+        const serviceIdStr = line.serviceId ? String(line.serviceId) : null;
+
+        // Clear the cancelled benefit
+        line.isCoveredBySubscription = false;
+        line.appliedSubscriptionId = null;
+        line.subscriptionUsageId = null;
+        line.subscriptionCoveredAmount = 0;
+        line.isDiscountedByMembership = false;
+        line.appliedCustomerMembershipId = null;
+        line.membershipBenefitSourceLineId = null;
+        line.membershipDiscountAmount = 0;
+        line.lineDiscountTotal = 0;
+        line.discountAmount = 0;
+        line.customerPayable = lineTotal;
+
+        if (!serviceIdStr) continue;
+
+        // Priority 1: Check remaining active/redeemable Subscriptions
+        let appliedSub = null;
+        for (const sub of activeSubs) {
+          if (
+            Array.isArray(sub.permittedBranchIds) &&
+            sub.permittedBranchIds.length > 0 &&
+            branchIdStr &&
+            !sub.permittedBranchIds.some((b) => String(b) === branchIdStr)
+          ) {
+            continue;
+          }
+          const ent = (sub.entitlements || []).find(
+            (e) =>
+              !e.isDeleted &&
+              String(e.serviceId) === serviceIdStr &&
+              (e.remainingQuantity || 0) >= qty,
+          );
+          if (ent) {
+            appliedSub = sub;
+            break;
+          }
+        }
+
+        if (appliedSub) {
+          line.isCoveredBySubscription = true;
+          line.appliedSubscriptionId = appliedSub._id;
+          line.subscriptionCoveredAmount = lineTotal;
+          line.customerPayable = 0;
+          continue;
+        }
+
+        // Priority 2: Check remaining active Memberships
+        let bestMem = null;
+        let bestDiscount = 0;
+        for (const mem of activeMemberships) {
+          if (
+            Array.isArray(mem.permittedBranchIds) &&
+            mem.permittedBranchIds.length > 0 &&
+            branchIdStr &&
+            !mem.permittedBranchIds.some((b) => String(b) === branchIdStr)
+          ) {
+            continue;
+          }
+          const benefits =
+            mem.planSnapshot?.benefits ||
+            mem.membershipPlanId?.benefits ||
+            {};
+          const eligibleIds = benefits.eligibleServiceIds || [];
+          const excludedIds = benefits.excludedServiceIds || [];
+          if (
+            eligibleIds.length > 0 &&
+            !eligibleIds.some((s) => String(s) === serviceIdStr)
+          ) {
+            continue;
+          }
+          if (excludedIds.some((s) => String(s) === serviceIdStr)) {
+            continue;
+          }
+
+          const pct = benefits.serviceDiscountPercentage || 0;
+          const disc = pct > 0 ? Math.round((lineTotal * pct) / 100) : 0;
+          if (disc > bestDiscount) {
+            bestDiscount = disc;
+            bestMem = mem;
+          }
+        }
+
+        if (bestMem && bestDiscount > 0) {
+          line.isDiscountedByMembership = true;
+          line.appliedCustomerMembershipId = bestMem._id;
+          line.membershipDiscountAmount = bestDiscount;
+          line.lineDiscountTotal = 0;
+          line.discountAmount = bestDiscount;
+          line.customerPayable = Math.max(0, lineTotal - bestDiscount);
+        }
+      }
+
+      if (modified) {
+        const activeLines = (invoice.lines || []).filter((l) => !l.isDeleted);
+        const subtotal = activeLines.reduce(
+          (sum, l) => sum + (l.lineTotal || 0),
+          0,
+        );
+        const lineDiscountsTotal = activeLines.reduce(
+          (sum, l) => sum + (l.lineDiscountTotal || 0),
+          0,
+        );
+        const membershipDiscountsTotal = activeLines.reduce(
+          (sum, l) => sum + (l.membershipDiscountAmount || 0),
+          0,
+        );
+        const invoiceDiscountsTotal = invoice.invoiceDiscountsTotal || 0;
+        const discountTotal =
+          lineDiscountsTotal + membershipDiscountsTotal + invoiceDiscountsTotal;
+        const subscriptionCoveredAmount = activeLines.reduce(
+          (sum, l) => sum + (l.subscriptionCoveredAmount || 0),
+          0,
+        );
+        const loyaltyDiscountAmount = invoice.loyaltyDiscountAmount || 0;
+        const grossPayable = Math.max(0, subtotal - discountTotal);
+        const payableAmount = Math.max(
+          0,
+          grossPayable - subscriptionCoveredAmount - loyaltyDiscountAmount,
+        );
+        const amountPaid = invoice.amountPaid || 0;
+
+        invoice.subtotal = subtotal;
+        invoice.lineDiscountsTotal = lineDiscountsTotal;
+        invoice.discountTotal = discountTotal;
+        invoice.grossPayable = grossPayable;
+        invoice.subscriptionCoveredAmount = subscriptionCoveredAmount;
+        invoice.payableAmount = payableAmount;
+        invoice.amountDue = Math.max(0, payableAmount - amountPaid);
+        invoice.paymentStatus =
+          payableAmount <= 0 || amountPaid >= payableAmount
+            ? "paid"
+            : amountPaid > 0
+              ? "partial"
+              : "unpaid";
+
+        if (invoice.appointmentId) {
+          const aptServiceLines = activeLines.filter(
+            (l) => l.appointmentServiceId || l.lineType === "service",
+          );
+          const aptSubtotal = aptServiceLines.reduce(
+            (sum, l) => sum + (l.lineTotal || 0),
+            0,
+          );
+          const aptSubWaived = aptServiceLines.reduce(
+            (sum, l) => sum + (l.subscriptionCoveredAmount || 0),
+            0,
+          );
+          const aptMemDisc = aptServiceLines.reduce(
+            (sum, l) => sum + (l.membershipDiscountAmount || 0),
+            0,
+          );
+          const aptManualDisc = aptServiceLines.reduce(
+            (sum, l) => sum + (l.lineDiscountTotal || 0),
+            0,
+          );
+          const aptDisc = aptMemDisc + aptManualDisc;
+          const aptTotal = Math.max(0, aptSubtotal - aptSubWaived - aptDisc);
+          invoice.appointmentPricingSnapshot = {
+            subtotal: aptSubtotal,
+            grossSubtotal: aptSubtotal,
+            subscriptionWaivedAmount: aptSubWaived,
+            membershipDiscountAmount: aptMemDisc,
+            manualDiscountAmount: aptManualDisc,
+            discount: aptDisc,
+            total: aptTotal,
+            totalPayable: aptTotal,
+          };
+        }
+        const benefitNote =
+          "[Benefits Updated]: Cancelled plan benefits were removed and eligible fallback benefits were re-applied.";
+        if (!invoice.notes?.includes(benefitNote)) {
+          invoice.notes = invoice.notes
+            ? `${invoice.notes}\n${benefitNote}`
+            : benefitNote;
+        }
+
+        await invoice.save({ session });
+      }
+    }
   }
 }
 

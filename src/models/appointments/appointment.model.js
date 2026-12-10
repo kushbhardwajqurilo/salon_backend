@@ -24,6 +24,7 @@ const appointmentServiceSnapshotSchema = new mongoose.Schema(
       ref: "Subscription",
       default: null,
     },
+    subscriptionOptOut: { type: Boolean, default: false },
     subscriptionCode: {
       type: String,
       default: null,
@@ -40,6 +41,7 @@ const appointmentServiceSnapshotSchema = new mongoose.Schema(
       ref: "CustomerMembership",
       default: null,
     },
+    membershipOptOut: { type: Boolean, default: false },
     membershipCode: {
       type: String,
       default: null,

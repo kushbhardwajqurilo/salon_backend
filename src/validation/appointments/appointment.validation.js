@@ -17,6 +17,7 @@ const registeredServiceItemSchema = z.object({
     .min(0, "Custom price must be a non-negative number")
     .optional(),
   appliedSubscriptionId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
+  appliedCustomerMembershipId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
   _id: z.string().optional(),
 });
 
@@ -35,6 +36,7 @@ const customServiceItemSchema = z.object({
     .optional(),
   // Custom lines strictly cannot consume subscriptions
   appliedSubscriptionId: z.null().optional(),
+  appliedCustomerMembershipId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
   _id: z.string().optional(),
 }).refine(
   (data) => !data.appliedSubscriptionId,

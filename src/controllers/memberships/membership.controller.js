@@ -321,26 +321,55 @@ export const resolveCustomerBenefits = async (req, res, next) => {
   try {
     const customerId = req.params.customerId;
     const branchId = req.query.branchId || req.headers["x-branch-id"];
-    const membership = await membershipService.resolveActiveMembershipForCustomer(
-      customerId,
-      branchId,
-      req.user.organizationId
-    );
+    const resolvedMemberships =
+      await membershipService.resolveActiveMembershipsForCustomerWithBenefits(
+        customerId,
+        branchId,
+        req.user.organizationId
+      );
+    const primary = resolvedMemberships[0] || null;
+    const membership = primary?.membership || null;
+    const primaryPlanSnapshot = membership?.planSnapshot
+      ? {
+          ...(typeof membership.planSnapshot.toObject === "function"
+            ? membership.planSnapshot.toObject()
+            : membership.planSnapshot),
+          benefits: primary.benefits || membership.planSnapshot.benefits,
+        }
+      : undefined;
+
     res.status(200).json({
       success: true,
-      data: membership ? {
-        hasActiveMembership: true,
-        membershipId: membership._id,
-        status: membership.status,
-        membershipCode: membership.membershipCode,
-        planSnapshot: membership.planSnapshot,
-        startDate: membership.startDate,
-        endDate: membership.endDate,
-        permittedBranchIds: membership.permittedBranchIds,
-      } : {
-        hasActiveMembership: false,
-        membershipId: null,
-      },
+      data: membership
+        ? {
+            hasActiveMembership: true,
+            membershipId: membership._id,
+            status: membership.status,
+            membershipCode: membership.membershipCode,
+            planSnapshot: primaryPlanSnapshot,
+            startDate: membership.startDate,
+            endDate: membership.endDate,
+            permittedBranchIds: membership.permittedBranchIds,
+            activeMemberships: resolvedMemberships.map(({ membership: m, benefits }) => ({
+              membershipId: m._id,
+              status: m.status,
+              membershipCode: m.membershipCode,
+              planSnapshot: {
+                ...(typeof m.planSnapshot?.toObject === "function"
+                  ? m.planSnapshot.toObject()
+                  : m.planSnapshot),
+                benefits: benefits || m.planSnapshot?.benefits,
+              },
+              startDate: m.startDate,
+              endDate: m.endDate,
+              permittedBranchIds: m.permittedBranchIds,
+            })),
+          }
+        : {
+            hasActiveMembership: false,
+            membershipId: null,
+            activeMemberships: [],
+          },
     });
   } catch (error) {
     next(error);

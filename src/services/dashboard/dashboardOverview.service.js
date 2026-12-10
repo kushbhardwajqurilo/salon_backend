@@ -797,6 +797,7 @@ export class DashboardOverviewService {
         {
           $match: {
             "lines.lineType": "service",
+            "lines.isDeleted": { $ne: true },
           },
         },
         {
@@ -816,6 +817,7 @@ export class DashboardOverviewService {
         {
           $match: {
             "lines.lineType": "product",
+            "lines.isDeleted": { $ne: true },
           },
         },
         {
@@ -1154,7 +1156,7 @@ export class DashboardOverviewService {
           Invoice.aggregate([
             { $match: currentInvoiceScope },
             { $unwind: "$lines" },
-            { $match: { "lines.lineType": "membership" } },
+            { $match: { "lines.lineType": "membership", "lines.isDeleted": { $ne: true } } },
             {
               $group: {
                 _id: null,
@@ -1234,7 +1236,7 @@ export class DashboardOverviewService {
             Invoice.aggregate([
               { $match: currentInvoiceScope },
               { $unwind: "$lines" },
-              { $match: { "lines.lineType": "subscription" } },
+              { $match: { "lines.lineType": "subscription", "lines.isDeleted": { $ne: true } } },
               {
                 $group: {
                   _id: null,

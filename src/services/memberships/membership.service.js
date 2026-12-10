@@ -287,10 +287,14 @@ class MembershipService {
     if (filter.customerId && filter.payerCustomerId) {
       query.$or = [
         { customerId: filter.customerId },
+        { "members.customerId": filter.customerId },
         { payerCustomerId: filter.payerCustomerId },
       ];
     } else if (filter.customerId) {
-      query.customerId = filter.customerId;
+      query.$or = [
+        { customerId: filter.customerId },
+        { "members.customerId": filter.customerId },
+      ];
     } else if (filter.payerCustomerId) {
       query.payerCustomerId = filter.payerCustomerId;
     }
@@ -442,6 +446,28 @@ class MembershipService {
         throw new AppError("Membership is already cancelled", 400);
       }
 
+      let linkedInvoice = null;
+      if (membership.invoiceId) {
+        linkedInvoice = await Invoice.findOne({
+          _id: membership.invoiceId,
+          organizationId,
+          isDeleted: false,
+        }).session(session);
+
+        if (
+          linkedInvoice &&
+          linkedInvoice.status !== "cancelled" &&
+          ((linkedInvoice.amountPaid || 0) > 0 ||
+            linkedInvoice.paymentStatus === "partial" ||
+            linkedInvoice.paymentStatus === "paid")
+        ) {
+          throw new AppError(
+            `Cannot cancel membership because its invoice (${linkedInvoice.invoiceNumber}) has collected payments (${linkedInvoice.amountPaid || 0}). Void all payments on the associated invoice first.`,
+            400,
+          );
+        }
+      }
+
       membership.status = "cancelled";
       membership.cancelledAt = new Date();
       membership.cancelledBy = userId;
@@ -454,22 +480,100 @@ class MembershipService {
 
       await membership.save({ session });
 
-      if (membership.invoiceId) {
-        const linkedInvoice = await Invoice.findOne({
-          _id: membership.invoiceId,
-          organizationId,
-        }).session(session);
+      if (
+        linkedInvoice &&
+        linkedInvoice.paymentStatus === "unpaid" &&
+        linkedInvoice.status !== "cancelled"
+      ) {
+        const activeLines = (linkedInvoice.lines || []).filter(
+          (l) => !l.isDeleted,
+        );
+        const isTargetMembershipLine = (l) =>
+          l.lineType === "membership" &&
+          (String(l.customerMembershipId || "") === String(membership._id) ||
+            String(l.membershipPurchaseId || "") === String(membership._id));
+
+        const remainingLines = activeLines.filter(
+          (l) => !isTargetMembershipLine(l),
+        );
+
         if (
-          linkedInvoice &&
-          linkedInvoice.paymentStatus === "unpaid" &&
-          linkedInvoice.status !== "cancelled" &&
-          (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
-          (!linkedInvoice.subscriptionLines ||
-            linkedInvoice.subscriptionLines.length === 0) &&
-          (!linkedInvoice.membershipLines ||
-            linkedInvoice.membershipLines.length <= 1)
+          linkedInvoice.invoiceType === "combined" ||
+          remainingLines.length > 0
         ) {
+          for (const line of linkedInvoice.lines || []) {
+            if (!line.isDeleted && isTargetMembershipLine(line)) {
+              line.isDeleted = true;
+              line.deletedAt = new Date();
+              line.deletedBy = userId;
+            }
+          }
+
+          if (
+            String(linkedInvoice.customerMembershipId || "") ===
+            String(membership._id)
+          ) {
+            linkedInvoice.customerMembershipId = null;
+            linkedInvoice.membershipPlanId = null;
+            linkedInvoice.membershipPurchaseId = null;
+            linkedInvoice.membershipCode = null;
+          }
+          if (Array.isArray(linkedInvoice.customerMembershipIds)) {
+            linkedInvoice.customerMembershipIds =
+              linkedInvoice.customerMembershipIds.filter(
+                (id) => String(id) !== String(membership._id),
+              );
+          }
+
+          const subtotal = remainingLines.reduce(
+            (sum, l) => sum + (l.lineTotal || 0),
+            0,
+          );
+          const lineDiscountsTotal = remainingLines.reduce(
+            (sum, l) => sum + (l.lineDiscountTotal || 0),
+            0,
+          );
+          const invoiceDiscountsTotal =
+            linkedInvoice.invoiceDiscountsTotal || 0;
+          const discountTotal = lineDiscountsTotal + invoiceDiscountsTotal;
+          const subscriptionCoveredAmount = remainingLines.reduce(
+            (sum, l) => sum + (l.subscriptionCoveredAmount || 0),
+            0,
+          );
+          const loyaltyDiscountAmount =
+            linkedInvoice.loyaltyDiscountAmount || 0;
+          const grossPayable = Math.max(0, subtotal - discountTotal);
+          const payableAmount = Math.max(
+            0,
+            grossPayable - subscriptionCoveredAmount - loyaltyDiscountAmount,
+          );
+          const amountPaid = linkedInvoice.amountPaid || 0;
+
+          linkedInvoice.subtotal = subtotal;
+          linkedInvoice.lineDiscountsTotal = lineDiscountsTotal;
+          linkedInvoice.discountTotal = discountTotal;
+          linkedInvoice.grossPayable = grossPayable;
+          linkedInvoice.subscriptionCoveredAmount = subscriptionCoveredAmount;
+          linkedInvoice.payableAmount = payableAmount;
+          linkedInvoice.amountDue = Math.max(0, payableAmount - amountPaid);
+          linkedInvoice.paymentStatus =
+            payableAmount <= 0 || amountPaid >= payableAmount
+              ? "paid"
+              : amountPaid > 0
+                ? "partial"
+                : "unpaid";
+          const planCancelNote = `[Plan Cancelled]: Membership ${membership.membershipCode || membership._id} was cancelled and removed from this invoice; totals recalculated.`;
+          linkedInvoice.notes = linkedInvoice.notes
+            ? `${linkedInvoice.notes}\n${planCancelNote}`
+            : planCancelNote;
+
+          await linkedInvoice.save({ session });
+        } else {
           linkedInvoice.status = "cancelled";
+          linkedInvoice.cancelledAt = new Date();
+          linkedInvoice.cancelledBy = userId;
+          linkedInvoice.cancellationReason =
+            reason || `Membership ${membership._id} cancelled`;
           await linkedInvoice.save({ session });
         }
       }
@@ -479,218 +583,16 @@ class MembershipService {
         organizationId,
         { session },
       );
+
+      const { billingService } = await import("../billing/billing.service.js");
+      await billingService.reapplyBestBenefitsToUnpaidInvoicesForCancelledPlan({
+        organizationId,
+        customerId: membership.customerId,
+        cancelledMembershipId: membership._id,
+        session,
+      });
       return membership;
     });
-  }
-
-  async syncUnbilledAppointmentsForMembership(
-    membership,
-    organizationId,
-    options = {},
-  ) {
-    if (!membership) return;
-    const customerIds =
-      Array.isArray(membership.members) && membership.members.length > 0
-        ? [
-            ...new Set(
-              [
-                membership.customerId,
-                ...membership.members.map((m) => m.customerId),
-              ]
-                .filter(Boolean)
-                .map((id) => id.toString()),
-            ),
-          ]
-        : [membership.customerId].filter(Boolean);
-    for (const cId of customerIds) {
-      await this.syncUnbilledAppointmentsForCustomer(
-        cId,
-        organizationId,
-        options,
-      );
-    }
-  }
-
-  /**
-   * Re-evaluates membership discounts on unbilled, non-terminal appointments
-   * for a customer after a membership is cancelled or suspended.
-   */
-  async syncUnbilledAppointmentsForCustomer(
-    customerId,
-    organizationId,
-    options = {},
-  ) {
-    if (!customerId || !organizationId) return;
-    const session = options.session || null;
-
-    const now = new Date();
-    const candidateAppointments = await Appointment.find({
-      organizationId,
-      customerId,
-      isDeleted: { $ne: true },
-      status: {
-        $in: ["scheduled", "booked", "confirmed", "in_progress", "completed"],
-      },
-    }).session(session);
-
-    if (candidateAppointments.length === 0) return;
-
-    const invoiceIds = candidateAppointments
-      .map((a) => a.invoiceId)
-      .filter(Boolean);
-    const finalizedInvoiceIds = new Set(
-      invoiceIds.length
-        ? (
-            await Invoice.find({
-              _id: { $in: invoiceIds },
-              status: { $ne: "draft" },
-            })
-              .select("_id")
-              .session(session)
-              .lean()
-          ).map((inv) => inv._id.toString())
-        : [],
-    );
-
-    const unbilledAppointments = candidateAppointments.filter(
-      (a) => !a.invoiceId || !finalizedInvoiceIds.has(a.invoiceId.toString()),
-    );
-
-    if (unbilledAppointments.length === 0) return;
-
-    const activeSubscriptions = await Subscription.find({
-      organizationId,
-      $or: [{ customerId }, { "members.customerId": customerId }],
-      status: { $in: ["active", "pending_payment"] },
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-      isDeleted: false,
-    })
-      .sort({ endDate: 1, createdAt: 1 })
-      .session(session);
-
-    const activeMemberships = await CustomerMembership.find({
-      organizationId,
-      $or: [{ customerId }, { "members.customerId": customerId }],
-      status: { $in: ["active", "pending_payment"] },
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-      isDeleted: false,
-    })
-      .sort({
-        status: 1,
-        "planSnapshot.benefits.serviceDiscountPercentage": -1,
-        createdAt: -1,
-      })
-      .session(session);
-
-    const serviceIds = [
-      ...new Set(
-        unbilledAppointments
-          .flatMap((apt) => apt.services || [])
-          .map((s) => s.serviceId?.toString())
-          .filter(Boolean),
-      ),
-    ];
-    const dbServices = serviceIds.length
-      ? await Service.find({ _id: { $in: serviceIds }, organizationId })
-          .select("_id categoryId")
-          .lean()
-      : [];
-    const categoryByServiceId = new Map(
-      dbServices.map((ds) => [ds._id.toString(), ds.categoryId]),
-    );
-
-    for (const apt of unbilledAppointments) {
-      const branchIdStr = apt.branchId?.toString();
-      const bestMembership = activeMemberships.find(
-        (cm) =>
-          !Array.isArray(cm.permittedBranchIds) ||
-          cm.permittedBranchIds.length === 0 ||
-          (branchIdStr &&
-            cm.permittedBranchIds.some((b) => b.toString() === branchIdStr)),
-      );
-
-      const discountPct =
-        bestMembership?.planSnapshot?.benefits?.serviceDiscountPercentage || 0;
-
-      for (const line of apt.services || []) {
-        line.isRedeemedViaSubscription = false;
-        line.appliedSubscriptionId = null;
-        line.subscriptionCode = null;
-        line.subscriptionUsageId = null;
-        line.appliedCustomerMembershipId = null;
-        line.membershipCode = null;
-        line.membershipDiscountPercentage = 0;
-        line.membershipDiscountAmount = 0;
-
-        // Priority 1: Check if an active subscription covers this uncovered line
-        if (!line.isRedeemedViaSubscription && line.serviceId) {
-          const lineServiceIdStr = line.serviceId.toString();
-          for (const sub of activeSubscriptions) {
-            const subBranchOk =
-              !Array.isArray(sub.permittedBranchIds) ||
-              sub.permittedBranchIds.length === 0 ||
-              (branchIdStr &&
-                sub.permittedBranchIds.some(
-                  (b) => b.toString() === branchIdStr,
-                ));
-            if (!subBranchOk) continue;
-
-            const ent = (sub.entitlements || []).find((e) => {
-              if (e.serviceId?.toString() !== lineServiceIdStr) return false;
-              if (e.isUnlimited) return true;
-              const remaining =
-                e.remainingQuantity !== undefined
-                  ? e.remainingQuantity
-                  : (e.totalQuantity || 0) - (e.usedQuantity || 0);
-              return remaining > 0;
-            });
-
-            if (ent) {
-              line.isRedeemedViaSubscription = true;
-              line.appliedSubscriptionId = sub._id;
-              line.subscriptionCode = sub.subscriptionCode || null;
-              if (!ent.isUnlimited) {
-                if (ent.remainingQuantity !== undefined) {
-                  ent.remainingQuantity -= 1;
-                } else {
-                  ent.usedQuantity = (ent.usedQuantity || 0) + 1;
-                }
-              }
-              break;
-            }
-          }
-        }
-
-        // Priority 2: Fall back to active membership only if not covered by subscription
-        if (!line.isRedeemedViaSubscription && discountPct > 0) {
-          const isEligible = isServiceEligibleForMembershipBenefits(
-            {
-              _id: line.serviceId,
-              categoryId: line.serviceId
-                ? categoryByServiceId.get(line.serviceId.toString())
-                : undefined,
-            },
-            bestMembership.planSnapshot.benefits,
-          );
-          if (isEligible) {
-            line.appliedCustomerMembershipId = bestMembership._id;
-            line.membershipCode = bestMembership.membershipCode;
-            line.membershipDiscountPercentage = discountPct;
-            line.membershipDiscountAmount = Number(
-              (((Number(line.price) || 0) * discountPct) / 100).toFixed(2),
-            );
-          }
-        }
-      }
-
-      apt.pricing = calculateAppointmentPricing({
-        services: apt.services || [],
-        manualDiscountAmount: apt.pricing?.manualDiscountAmount || 0,
-      });
-      await apt.save(session ? { session } : undefined);
-    }
   }
 
   /**
@@ -748,244 +650,6 @@ class MembershipService {
 
     await this.syncUnbilledAppointmentsForMembership(membership, organizationId);
     return membership;
-    membership.suspendedAt = new Date();
-    membership.suspendedBy = userId;
-    membership.suspensionReason = reason;
-
-    await membership.save();
-
-    if (membership.invoiceId) {
-      const linkedInvoice = await Invoice.findOne({
-        _id: membership.invoiceId,
-        organizationId,
-      });
-      if (
-        linkedInvoice &&
-        linkedInvoice.paymentStatus === "unpaid" &&
-        linkedInvoice.status !== "cancelled" &&
-        (!linkedInvoice.items || linkedInvoice.items.length === 0) &&
-        (!linkedInvoice.subscriptionLines ||
-          linkedInvoice.subscriptionLines.length === 0) &&
-        (!linkedInvoice.membershipLines ||
-          linkedInvoice.membershipLines.length <= 1)
-      ) {
-        linkedInvoice.status = "cancelled";
-        await linkedInvoice.save();
-      }
-    }
-
-    await this.syncUnbilledAppointmentsForMembership(membership, organizationId);
-    return membership;
-  }
-
-  async syncUnbilledAppointmentsForMembership(
-    membership,
-    organizationId,
-    options = {},
-  ) {
-    if (!membership) return;
-    const customerIds =
-      Array.isArray(membership.members) && membership.members.length > 0
-        ? [
-            ...new Set(
-              [
-                membership.customerId,
-                ...membership.members.map((m) => m.customerId),
-              ]
-                .filter(Boolean)
-                .map((id) => id.toString()),
-            ),
-          ]
-        : [membership.customerId].filter(Boolean);
-    for (const cId of customerIds) {
-      await this.syncUnbilledAppointmentsForCustomer(
-        cId,
-        organizationId,
-        options,
-      );
-    }
-  }
-
-  /**
-   * Re-evaluates membership discounts on unbilled, non-terminal appointments
-   * for a customer after a membership is cancelled or suspended.
-   */
-  async syncUnbilledAppointmentsForCustomer(
-    customerId,
-    organizationId,
-    options = {},
-  ) {
-    if (!customerId || !organizationId) return;
-    const session = options.session || null;
-
-    const now = new Date();
-    const candidateAppointments = await Appointment.find({
-      organizationId,
-      customerId,
-      isDeleted: { $ne: true },
-      status: {
-        $in: ["scheduled", "booked", "confirmed", "in_progress", "completed"],
-      },
-    }).session(session);
-
-    if (candidateAppointments.length === 0) return;
-
-    const invoiceIds = candidateAppointments
-      .map((a) => a.invoiceId)
-      .filter(Boolean);
-    const finalizedInvoiceIds = new Set(
-      invoiceIds.length
-        ? (
-            await Invoice.find({
-              _id: { $in: invoiceIds },
-              status: { $ne: "draft" },
-            })
-              .select("_id")
-              .session(session)
-              .lean()
-          ).map((inv) => inv._id.toString())
-        : [],
-    );
-
-    const unbilledAppointments = candidateAppointments.filter(
-      (a) => !a.invoiceId || !finalizedInvoiceIds.has(a.invoiceId.toString()),
-    );
-
-    if (unbilledAppointments.length === 0) return;
-
-    const activeSubscriptions = await Subscription.find({
-      organizationId,
-      $or: [{ customerId }, { "members.customerId": customerId }],
-      status: { $in: ["active", "pending_payment"] },
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-      isDeleted: false,
-    })
-      .sort({ endDate: 1, createdAt: 1 })
-      .session(session);
-
-    const activeMemberships = await CustomerMembership.find({
-      organizationId,
-      $or: [{ customerId }, { "members.customerId": customerId }],
-      status: { $in: ["active", "pending_payment"] },
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-      isDeleted: false,
-    })
-      .sort({
-        status: 1,
-        "planSnapshot.benefits.serviceDiscountPercentage": -1,
-        createdAt: -1,
-      })
-      .session(session);
-
-    const serviceIds = [
-      ...new Set(
-        unbilledAppointments
-          .flatMap((apt) => apt.services || [])
-          .map((s) => s.serviceId?.toString())
-          .filter(Boolean),
-      ),
-    ];
-    const dbServices = serviceIds.length
-      ? await Service.find({ _id: { $in: serviceIds }, organizationId })
-          .select("_id categoryId")
-          .lean()
-      : [];
-    const categoryByServiceId = new Map(
-      dbServices.map((ds) => [ds._id.toString(), ds.categoryId]),
-    );
-
-    for (const apt of unbilledAppointments) {
-      const branchIdStr = apt.branchId?.toString();
-      const bestMembership = activeMemberships.find(
-        (cm) =>
-          !Array.isArray(cm.permittedBranchIds) ||
-          cm.permittedBranchIds.length === 0 ||
-          (branchIdStr &&
-            cm.permittedBranchIds.some((b) => b.toString() === branchIdStr)),
-      );
-
-      const discountPct =
-        bestMembership?.planSnapshot?.benefits?.serviceDiscountPercentage || 0;
-
-      for (const line of apt.services || []) {
-        line.isRedeemedViaSubscription = false;
-        line.appliedSubscriptionId = null;
-        line.subscriptionCode = null;
-        line.subscriptionUsageId = null;
-        line.appliedCustomerMembershipId = null;
-        line.membershipCode = null;
-        line.membershipDiscountPercentage = 0;
-        line.membershipDiscountAmount = 0;
-
-        // Priority 1: Check if an active subscription covers this uncovered line
-        if (!line.isRedeemedViaSubscription && line.serviceId) {
-          const lineServiceIdStr = line.serviceId.toString();
-          for (const sub of activeSubscriptions) {
-            const subBranchOk =
-              !Array.isArray(sub.permittedBranchIds) ||
-              sub.permittedBranchIds.length === 0 ||
-              (branchIdStr &&
-                sub.permittedBranchIds.some(
-                  (b) => b.toString() === branchIdStr,
-                ));
-            if (!subBranchOk) continue;
-
-            const ent = (sub.entitlements || []).find((e) => {
-              if (e.serviceId?.toString() !== lineServiceIdStr) return false;
-              if (e.isUnlimited) return true;
-              const remaining =
-                e.remainingQuantity !== undefined
-                  ? e.remainingQuantity
-                  : (e.totalQuantity || 0) - (e.usedQuantity || 0);
-              return remaining > 0;
-            });
-
-            if (ent) {
-              line.isRedeemedViaSubscription = true;
-              line.appliedSubscriptionId = sub._id;
-              line.subscriptionCode = sub.subscriptionCode || null;
-              if (!ent.isUnlimited) {
-                if (ent.remainingQuantity !== undefined) {
-                  ent.remainingQuantity -= 1;
-                } else {
-                  ent.usedQuantity = (ent.usedQuantity || 0) + 1;
-                }
-              }
-              break;
-            }
-          }
-        }
-
-        // Priority 2: Fall back to active membership only if not covered by subscription
-        if (!line.isRedeemedViaSubscription && discountPct > 0) {
-          const isEligible = isServiceEligibleForMembershipBenefits(
-            {
-              _id: line.serviceId,
-              categoryId: line.serviceId
-                ? categoryByServiceId.get(line.serviceId.toString())
-                : undefined,
-            },
-            bestMembership.planSnapshot.benefits,
-          );
-          if (isEligible) {
-            line.appliedCustomerMembershipId = bestMembership._id;
-            line.membershipCode = bestMembership.membershipCode;
-            line.membershipDiscountPercentage = discountPct;
-            line.membershipDiscountAmount = Number(
-              (((Number(line.price) || 0) * discountPct) / 100).toFixed(2),
-            );
-          }
-        }
-      }
-
-      apt.pricing = calculateAppointmentPricing({
-        services: apt.services || [],
-        manualDiscountAmount: apt.pricing?.manualDiscountAmount || 0,
-      });
-      await apt.save(session ? { session } : undefined);
-    }
   }
 
   /**
@@ -1081,7 +745,9 @@ class MembershipService {
 
   /**
    * Re-evaluates membership discounts on unbilled, non-terminal appointments
-   * for a customer after a membership is cancelled or suspended.
+   * (scheduled, in_progress, and unbilled completed — excluding cancelled, no_show,
+   * and completed appointments that already have a finalized invoice)
+   * for a customer after a membership is cancelled, suspended, or updated.
    */
   async syncUnbilledAppointmentsForCustomer(
     customerId,
@@ -1091,66 +757,43 @@ class MembershipService {
     if (!customerId || !organizationId) return;
     const session = options.session || null;
 
-    const now = new Date();
     const candidateAppointments = await Appointment.find({
       organizationId,
       customerId,
       isDeleted: { $ne: true },
       status: {
-        $in: ["scheduled", "booked", "confirmed", "in_progress", "completed"],
+        $in: ["scheduled", "in_progress", "completed"],
       },
     }).session(session);
 
     if (candidateAppointments.length === 0) return;
 
-    const invoiceIds = candidateAppointments
-      .map((a) => a.invoiceId)
-      .filter(Boolean);
-    const finalizedInvoiceIds = new Set(
-      invoiceIds.length
-        ? (
-            await Invoice.find({
-              _id: { $in: invoiceIds },
-              status: { $ne: "draft" },
-            })
-              .select("_id")
-              .session(session)
-              .lean()
-          ).map((inv) => inv._id.toString())
-        : [],
+    const candidateAptIds = candidateAppointments.map((a) => a._id);
+    const activeInvoices = await Invoice.find({
+      organizationId,
+      appointmentId: { $in: candidateAptIds },
+      status: { $ne: "cancelled" },
+      isDeleted: { $ne: true },
+    }).session(session);
+
+    const finalizedAppointmentIds = new Set(
+      activeInvoices
+        .filter((inv) => inv.status !== "draft" && inv.appointmentId)
+        .map((inv) => inv.appointmentId.toString()),
     );
 
+    const draftInvoiceByAppointmentId = new Map();
+    for (const inv of activeInvoices) {
+      if (inv.status === "draft" && inv.appointmentId) {
+        draftInvoiceByAppointmentId.set(inv.appointmentId.toString(), inv);
+      }
+    }
+
     const unbilledAppointments = candidateAppointments.filter(
-      (a) => !a.invoiceId || !finalizedInvoiceIds.has(a.invoiceId.toString()),
+      (a) => !finalizedAppointmentIds.has(a._id.toString()),
     );
 
     if (unbilledAppointments.length === 0) return;
-
-    const activeSubscriptions = await Subscription.find({
-      organizationId,
-      $or: [{ customerId }, { "members.customerId": customerId }],
-      status: { $in: ["active", "pending_payment"] },
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-      isDeleted: false,
-    })
-      .sort({ endDate: 1, createdAt: 1 })
-      .session(session);
-
-    const activeMemberships = await CustomerMembership.find({
-      organizationId,
-      $or: [{ customerId }, { "members.customerId": customerId }],
-      status: { $in: ["active", "pending_payment"] },
-      startDate: { $lte: now },
-      endDate: { $gte: now },
-      isDeleted: false,
-    })
-      .sort({
-        status: 1,
-        "planSnapshot.benefits.serviceDiscountPercentage": -1,
-        createdAt: -1,
-      })
-      .session(session);
 
     const serviceIds = [
       ...new Set(
@@ -1160,104 +803,186 @@ class MembershipService {
           .filter(Boolean),
       ),
     ];
-    const dbServices = serviceIds.length
-      ? await Service.find({ _id: { $in: serviceIds }, organizationId })
-          .select("_id categoryId")
-          .lean()
-      : [];
+    let dbServicesQuery = Service.find({
+      _id: { $in: serviceIds },
+      organizationId,
+    }).select("_id categoryId");
+    if (session) dbServicesQuery = dbServicesQuery.session(session);
+    const dbServices = serviceIds.length ? await dbServicesQuery.lean() : [];
     const categoryByServiceId = new Map(
       dbServices.map((ds) => [ds._id.toString(), ds.categoryId]),
     );
 
+    let billingServiceRef = null;
+    const getBillingService = async () => {
+      if (!billingServiceRef) {
+        const mod = await import("../billing/billing.service.js");
+        billingServiceRef = mod.billingService;
+      }
+      return billingServiceRef;
+    };
+
     for (const apt of unbilledAppointments) {
+      const priorMembershipDiscount = (apt.services || []).reduce(
+        (sum, s) =>
+          sum +
+          (s.appliedSubscriptionId || s.isRedeemedViaSubscription
+            ? 0
+            : Number(s.membershipDiscountAmount || 0)),
+        0,
+      );
+      const preservedManualDiscount =
+        apt.pricing?.manualDiscountAmount !== undefined &&
+        apt.pricing?.manualDiscountAmount !== null
+          ? Number(apt.pricing.manualDiscountAmount) || 0
+          : Math.max(
+              0,
+              Number(apt.pricing?.discount || 0) - priorMembershipDiscount,
+            );
+
       const branchIdStr = apt.branchId?.toString();
-      const bestMembership = activeMemberships.find(
-        (cm) =>
-          !Array.isArray(cm.permittedBranchIds) ||
-          cm.permittedBranchIds.length === 0 ||
-          (branchIdStr &&
-            cm.permittedBranchIds.some((b) => b.toString() === branchIdStr)),
+      const eligibleMemberships = await this.resolveActiveMembershipsForCustomerWithBenefits(
+        customerId,
+        branchIdStr,
+        organizationId,
+        session,
       );
 
-      const discountPct =
-        bestMembership?.planSnapshot?.benefits?.serviceDiscountPercentage || 0;
-
       for (const line of apt.services || []) {
-        line.isRedeemedViaSubscription = false;
-        line.appliedSubscriptionId = null;
-        line.subscriptionCode = null;
-        line.subscriptionUsageId = null;
-        line.appliedCustomerMembershipId = null;
-        line.membershipCode = null;
-        line.membershipDiscountPercentage = 0;
-        line.membershipDiscountAmount = 0;
-
-        // Priority 1: Check if an active subscription covers this uncovered line
-        if (!line.isRedeemedViaSubscription && line.serviceId) {
-          const lineServiceIdStr = line.serviceId.toString();
-          for (const sub of activeSubscriptions) {
-            const subBranchOk =
-              !Array.isArray(sub.permittedBranchIds) ||
-              sub.permittedBranchIds.length === 0 ||
-              (branchIdStr &&
-                sub.permittedBranchIds.some(
-                  (b) => b.toString() === branchIdStr,
-                ));
-            if (!subBranchOk) continue;
-
-            const ent = (sub.entitlements || []).find((e) => {
-              if (e.serviceId?.toString() !== lineServiceIdStr) return false;
-              if (e.isUnlimited) return true;
-              const remaining =
-                e.remainingQuantity !== undefined
-                  ? e.remainingQuantity
-                  : (e.totalQuantity || 0) - (e.usedQuantity || 0);
-              return remaining > 0;
-            });
-
-            if (ent) {
-              line.isRedeemedViaSubscription = true;
-              line.appliedSubscriptionId = sub._id;
-              line.subscriptionCode = sub.subscriptionCode || null;
-              if (!ent.isUnlimited) {
-                if (ent.remainingQuantity !== undefined) {
-                  ent.remainingQuantity -= 1;
-                } else {
-                  ent.usedQuantity = (ent.usedQuantity || 0) + 1;
-                }
-              }
-              break;
-            }
-          }
+        // Never overwrite subscription selection, opt-out, or redemption status from membership sync.
+        if (line.appliedSubscriptionId || line.isRedeemedViaSubscription) {
+          line.appliedCustomerMembershipId = null;
+          line.membershipCode = null;
+          line.membershipDiscountPercentage = 0;
+          line.membershipDiscountAmount = 0;
+          continue;
         }
 
-        // Priority 2: Fall back to active membership only if not covered by subscription
-        if (!line.isRedeemedViaSubscription && discountPct > 0) {
-          const isEligible = isServiceEligibleForMembershipBenefits(
-            {
+        // Preserve explicit membership opt-out.
+        if (line.membershipOptOut) {
+          line.appliedCustomerMembershipId = null;
+          line.membershipCode = null;
+          line.membershipDiscountPercentage = 0;
+          line.membershipDiscountAmount = 0;
+          continue;
+        }
+
+        const isCustom = line.serviceType === "custom" || !line.serviceId;
+        const serviceCtx = isCustom
+          ? null
+          : {
               _id: line.serviceId,
               categoryId: line.serviceId
                 ? categoryByServiceId.get(line.serviceId.toString())
                 : undefined,
-            },
-            bestMembership.planSnapshot.benefits,
+            };
+
+        const isLineEligibleForBenefits = (benefits) => {
+          const pct = Number(benefits?.serviceDiscountPercentage || 0);
+          if (pct <= 0) return false;
+          if (isCustom) return true;
+          return isServiceEligibleForMembershipBenefits(serviceCtx, benefits);
+        };
+
+        let chosenEntry = null;
+        if (line.appliedCustomerMembershipId) {
+          const existingIdStr = line.appliedCustomerMembershipId.toString();
+          const preserved = eligibleMemberships.find(
+            (entry) =>
+              entry.membership._id.toString() === existingIdStr &&
+              isLineEligibleForBenefits(entry.benefits),
           );
-          if (isEligible) {
-            line.appliedCustomerMembershipId = bestMembership._id;
-            line.membershipCode = bestMembership.membershipCode;
-            line.membershipDiscountPercentage = discountPct;
-            line.membershipDiscountAmount = Number(
-              (((Number(line.price) || 0) * discountPct) / 100).toFixed(2),
-            );
+          if (preserved) {
+            chosenEntry = preserved;
           }
+        }
+
+        if (!chosenEntry) {
+          chosenEntry =
+            eligibleMemberships.find((entry) =>
+              isLineEligibleForBenefits(entry.benefits),
+            ) || null;
+        }
+
+        if (chosenEntry) {
+          const discountPct = Number(
+            chosenEntry.benefits?.serviceDiscountPercentage || 0,
+          );
+          line.appliedCustomerMembershipId = chosenEntry.membership._id;
+          line.membershipCode = chosenEntry.membership.membershipCode;
+          line.membershipDiscountPercentage = discountPct;
+          line.membershipDiscountAmount = Number(
+            (((Number(line.price) || 0) * discountPct) / 100).toFixed(2),
+          );
+        } else {
+          line.appliedCustomerMembershipId = null;
+          line.membershipCode = null;
+          line.membershipDiscountPercentage = 0;
+          line.membershipDiscountAmount = 0;
         }
       }
 
       apt.pricing = calculateAppointmentPricing({
         services: apt.services || [],
-        manualDiscountAmount: apt.pricing?.manualDiscountAmount || 0,
+        manualDiscountAmount: preservedManualDiscount,
       });
       await apt.save(session ? { session } : undefined);
+
+      // Sync any unfinalized draft invoice linked to this unbilled appointment
+      const draftInvoice = draftInvoiceByAppointmentId.get(apt._id.toString());
+      if (draftInvoice) {
+        const billingService = await getBillingService();
+        let draftChanged = false;
+        for (const aptLine of apt.services || []) {
+          const invLine = (draftInvoice.lines || []).find(
+            (l) =>
+              l.lineType === "service" &&
+              l.appointmentServiceId &&
+              aptLine._id &&
+              l.appointmentServiceId.toString() === aptLine._id.toString(),
+          );
+          if (invLine && !invLine.isCoveredBySubscription) {
+            const nextMemId = aptLine.appliedCustomerMembershipId || null;
+            const nextMemAmt = Number(aptLine.membershipDiscountAmount || 0);
+            const nextIsDiscounted = Boolean(nextMemId && nextMemAmt > 0);
+            if (
+              (invLine.appliedCustomerMembershipId?.toString() || null) !==
+                (nextMemId?.toString() || null) ||
+              Number(invLine.membershipDiscountAmount || 0) !== nextMemAmt ||
+              Boolean(invLine.isDiscountedByMembership) !== nextIsDiscounted
+            ) {
+              invLine.appliedCustomerMembershipId = nextMemId;
+              invLine.isDiscountedByMembership = nextIsDiscounted;
+              invLine.membershipDiscountAmount = nextMemAmt;
+              if (!nextIsDiscounted) {
+                invLine.membershipBenefitSourceLineId = null;
+              }
+              draftChanged = true;
+            }
+          }
+        }
+        if (draftChanged) {
+          const financials = billingService.recalculateInvoiceFinancials(
+            draftInvoice.lines,
+            draftInvoice.appliedDiscounts || [],
+            draftInvoice.loyaltyDiscountAmount || 0,
+            draftInvoice.amountPaid || 0,
+          );
+          draftInvoice.appointmentPricingSnapshot =
+            billingService.buildAppointmentPricingSnapshot(apt);
+          draftInvoice.subtotal = financials.subtotal;
+          draftInvoice.subscriptionCoveredAmount =
+            financials.subscriptionCoveredAmount;
+          draftInvoice.lineDiscountsTotal = financials.lineDiscountsTotal;
+          draftInvoice.invoiceDiscountsTotal = financials.invoiceDiscountsTotal;
+          draftInvoice.discountTotal = financials.discountTotal;
+          draftInvoice.grossPayable = financials.grossPayable;
+          draftInvoice.payableAmount = financials.payableAmount;
+          draftInvoice.amountDue = financials.amountDue;
+          draftInvoice.paymentStatus = financials.paymentStatus;
+          await draftInvoice.save(session ? { session } : undefined);
+        }
+      }
     }
   }
 
@@ -1363,17 +1088,68 @@ class MembershipService {
   /**
    * 9. RESOLVE ACTIVE MEMBERSHIP & BENEFITS FOR A BENEFICIARY (Discount lookup)
    */
-  async resolveActiveMembershipForCustomer(
+  getEffectiveMembershipBenefitsForCustomer(membership, customerId, branchId = null) {
+    if (!membership || membership.isDeleted) return null;
+    if (!["active", "pending_payment"].includes(membership.status)) return null;
+
+    const now = new Date();
+    if (membership.startDate && new Date(membership.startDate) > now) return null;
+    if (membership.endDate && new Date(membership.endDate) < now) return null;
+
+    const branchIdStr = branchId ? branchId.toString() : null;
+    if (
+      branchIdStr &&
+      Array.isArray(membership.permittedBranchIds) &&
+      membership.permittedBranchIds.length > 0 &&
+      !membership.permittedBranchIds.some((b) => b.toString() === branchIdStr)
+    ) {
+      return null;
+    }
+
+    const custIdStr = customerId ? customerId.toString() : null;
+    if (Array.isArray(membership.members) && membership.members.length > 0) {
+      const memberEntry = membership.members.find(
+        (m) => m.customerId && m.customerId.toString() === custIdStr,
+      );
+      if (!memberEntry || !["active", "pending_payment"].includes(memberEntry.status)) {
+        return null;
+      }
+      if (
+        branchIdStr &&
+        Array.isArray(memberEntry.permittedBranchIds) &&
+        memberEntry.permittedBranchIds.length > 0 &&
+        !memberEntry.permittedBranchIds.some((b) => b.toString() === branchIdStr)
+      ) {
+        return null;
+      }
+      if (
+        memberEntry.benefits &&
+        (memberEntry.benefits.serviceDiscountPercentage !== undefined ||
+          memberEntry.benefits.productDiscountPercentage !== undefined)
+      ) {
+        return memberEntry.benefits;
+      }
+      return membership.planSnapshot?.benefits || null;
+    }
+
+    if (
+      custIdStr &&
+      membership.customerId &&
+      membership.customerId.toString() !== custIdStr
+    ) {
+      return null;
+    }
+
+    return membership.planSnapshot?.benefits || null;
+  }
+
+  async resolveActiveMembershipsForCustomerWithBenefits(
     customerId,
     branchId,
     organizationId,
     session = null,
   ) {
     const now = new Date();
-    // Deterministic membership selection:
-    // 1. Prioritize 'active' over 'pending_payment'
-    // 2. Prioritize higher tier discount percentages
-    // 3. Prioritize latest purchase/created membership
     const andConditions = [
       {
         $or: [{ customerId }, { "members.customerId": customerId }],
@@ -1409,24 +1185,177 @@ class MembershipService {
     const memberships = await query;
 
     if (!memberships || memberships.length === 0) {
-      return null;
+      return [];
     }
 
-    // Branch authorization check
-    if (branchId) {
-      for (const m of memberships) {
-        if (
-          !Array.isArray(m.permittedBranchIds) ||
-          m.permittedBranchIds.length === 0 ||
-          m.permittedBranchIds.some((b) => b.toString() === branchId.toString())
-        ) {
-          return m;
-        }
+    const resolved = [];
+    for (const m of memberships) {
+      const benefits = this.getEffectiveMembershipBenefitsForCustomer(
+        m,
+        customerId,
+        branchId,
+      );
+      if (benefits) {
+        resolved.push({ membership: m, benefits });
       }
-      return null;
     }
 
-    return memberships[0];
+    resolved.sort((a, b) => {
+      const aActive = a.membership.status === "active" ? 0 : 1;
+      const bActive = b.membership.status === "active" ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      const aPct = Number(a.benefits?.serviceDiscountPercentage || 0);
+      const bPct = Number(b.benefits?.serviceDiscountPercentage || 0);
+      if (aPct !== bPct) return bPct - aPct;
+      const aTime = a.membership.createdAt ? new Date(a.membership.createdAt).getTime() : 0;
+      const bTime = b.membership.createdAt ? new Date(b.membership.createdAt).getTime() : 0;
+      return bTime - aTime;
+    });
+
+    return resolved;
+  }
+
+  async resolveMembershipForLine({
+    explicitMembershipId,
+    customerId,
+    branchId,
+    organizationId,
+    serviceDoc = null,
+    isCustom = false,
+    itemType = "service",
+    activeMembershipsWithBenefits = null,
+    session = null,
+  }) {
+    if (explicitMembershipId === null) {
+      return {
+        optedOut: true,
+        membership: null,
+        benefits: null,
+        discountPercentage: 0,
+      };
+    }
+
+    const resolvedList =
+      activeMembershipsWithBenefits ??
+      (await this.resolveActiveMembershipsForCustomerWithBenefits(
+        customerId,
+        branchId,
+        organizationId,
+        session,
+      ));
+
+    const pctKey =
+      itemType === "product"
+        ? "productDiscountPercentage"
+        : "serviceDiscountPercentage";
+
+    const isEligibleForItem = (benefits) => {
+      const pct = Number(benefits?.[pctKey] || 0);
+      if (pct <= 0) return false;
+      if (itemType === "product" || isCustom) return true;
+      return isServiceEligibleForMembershipBenefits(serviceDoc, benefits);
+    };
+
+    if (explicitMembershipId && explicitMembershipId !== "auto") {
+      const explicitIdStr = explicitMembershipId.toString();
+      let matched = resolvedList.find(
+        (entry) => entry.membership._id.toString() === explicitIdStr,
+      );
+
+      if (!matched) {
+        let mQuery = CustomerMembership.findOne({
+          _id: explicitIdStr,
+          organizationId,
+          isDeleted: false,
+        });
+        if (session) mQuery = mQuery.session(session);
+        const doc = await mQuery;
+        if (!doc) {
+          throw new AppError(
+            "Applied membership not found in this organization",
+            404,
+          );
+        }
+        if (!["active", "pending_payment"].includes(doc.status)) {
+          throw new AppError(
+            `Applied membership is not eligible (current status: '${doc.status}')`,
+            400,
+          );
+        }
+        const now = new Date();
+        if (doc.endDate && new Date(doc.endDate) < now) {
+          throw new AppError("Applied membership has expired", 400);
+        }
+        if (doc.startDate && new Date(doc.startDate) > now) {
+          throw new AppError("Applied membership is not yet active", 400);
+        }
+        const benefits = this.getEffectiveMembershipBenefitsForCustomer(
+          doc,
+          customerId,
+          branchId,
+        );
+        if (!benefits) {
+          throw new AppError(
+            "Applied membership does not belong to this customer or is not valid at this branch",
+            403,
+          );
+        }
+        matched = { membership: doc, benefits };
+      }
+
+      if (!isEligibleForItem(matched.benefits)) {
+        throw new AppError(
+          "Applied membership does not cover this service or product",
+          400,
+        );
+      }
+
+      return {
+        optedOut: false,
+        membership: matched.membership,
+        benefits: matched.benefits,
+        discountPercentage: Number(matched.benefits?.[pctKey] || 0),
+      };
+    }
+
+    const bestMatch = resolvedList.find((entry) =>
+      isEligibleForItem(entry.benefits),
+    );
+    if (!bestMatch) {
+      return {
+        optedOut: false,
+        membership: null,
+        benefits: null,
+        discountPercentage: 0,
+      };
+    }
+
+    return {
+      optedOut: false,
+      membership: bestMatch.membership,
+      benefits: bestMatch.benefits,
+      discountPercentage: Number(bestMatch.benefits?.[pctKey] || 0),
+    };
+  }
+
+  async resolveActiveMembershipForCustomer(
+    customerId,
+    branchId,
+    organizationId,
+    session = null,
+  ) {
+    const resolvedList = await this.resolveActiveMembershipsForCustomerWithBenefits(
+      customerId,
+      branchId,
+      organizationId,
+      session,
+    );
+    if (resolvedList.length === 0) return null;
+    const top = resolvedList[0];
+    if (top.benefits && top.membership.planSnapshot) {
+      top.membership.planSnapshot.benefits = top.benefits;
+    }
+    return top.membership;
   }
 
   /**

@@ -451,6 +451,7 @@ export class FinanceService {
       Invoice.aggregate([
         { $match: invoiceMatch },
         { $unwind: "$lines" },
+        { $match: { "lines.isDeleted": { $ne: true } } },
         {
           $group: {
             _id: "$lines.lineType",

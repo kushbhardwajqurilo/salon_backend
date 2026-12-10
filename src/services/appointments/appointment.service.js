@@ -877,6 +877,131 @@ export class AppointmentService {
   }
 
   /**
+   * Shared helper: resolves membership discounts (explicit selection, explicit opt-out, or auto)
+   * across service snapshots for createAppointment, updateAppointment, and previewServiceModification.
+   */
+  async applyMembershipResolutionToServiceSnapshots({
+    serviceSnapshots,
+    normalizedServiceInputs,
+    existingServices = [],
+    dbServices = [],
+    customerId,
+    branchId,
+    organizationId,
+  }) {
+    const { membershipService } =
+      await import("../memberships/membership.service.js");
+    const activeMembershipsWithBenefits =
+      await membershipService.resolveActiveMembershipsForCustomerWithBenefits(
+        customerId,
+        branchId,
+        organizationId,
+      );
+
+    let totalMembershipDiscount = 0;
+    for (let idx = 0; idx < serviceSnapshots.length; idx++) {
+      const line = serviceSnapshots[idx];
+      const inputItem = normalizedServiceInputs[idx];
+
+      if (line.appliedSubscriptionId || line.isRedeemedViaSubscription) {
+        line.appliedCustomerMembershipId = null;
+        line.membershipOptOut = false;
+        line.membershipCode = null;
+        line.membershipDiscountPercentage = 0;
+        line.membershipDiscountAmount = 0;
+        continue;
+      }
+
+      const isCustom = line.serviceType === "custom" || !line.serviceId;
+      const existingLine = existingServices.find((es) => {
+        if (
+          inputItem?._id &&
+          es._id &&
+          es._id.toString() === inputItem._id.toString()
+        ) {
+          return true;
+        }
+        if (isCustom) {
+          return (
+            es.serviceType === "custom" &&
+            es.name &&
+            line.name &&
+            es.name === line.name
+          );
+        }
+        return (
+          es.serviceId &&
+          line.serviceId &&
+          es.serviceId.toString() === line.serviceId.toString()
+        );
+      });
+
+      let explicitMemId = inputItem?.appliedCustomerMembershipId;
+      if (explicitMemId === undefined && existingLine) {
+        if (existingLine.membershipOptOut) {
+          explicitMemId = null;
+        } else if (existingLine.appliedCustomerMembershipId) {
+          const existingIdStr =
+            existingLine.appliedCustomerMembershipId.toString();
+          const stillValid = activeMembershipsWithBenefits.some(
+            (e) => e.membership._id.toString() === existingIdStr,
+          );
+          explicitMemId = stillValid ? existingIdStr : undefined;
+        }
+      }
+
+      const dbServ = !isCustom
+        ? dbServices.find(
+            (ds) => ds._id.toString() === line.serviceId?.toString(),
+          )
+        : null;
+
+      const memResolution = await membershipService.resolveMembershipForLine({
+        explicitMembershipId: explicitMemId,
+        customerId,
+        branchId,
+        organizationId,
+        serviceDoc: dbServ
+          ? { _id: line.serviceId, categoryId: dbServ.categoryId }
+          : { _id: line.serviceId },
+        isCustom,
+        itemType: "service",
+        activeMembershipsWithBenefits,
+      });
+
+      if (memResolution.optedOut) {
+        line.membershipOptOut = true;
+        line.appliedCustomerMembershipId = null;
+        line.membershipCode = null;
+        line.membershipDiscountPercentage = 0;
+        line.membershipDiscountAmount = 0;
+      } else if (
+        memResolution.membership &&
+        memResolution.discountPercentage > 0
+      ) {
+        const lineDisc = Number(
+          ((line.price * memResolution.discountPercentage) / 100).toFixed(2),
+        );
+        line.membershipOptOut = false;
+        line.appliedCustomerMembershipId =
+          memResolution.membership._id.toString();
+        line.membershipCode = memResolution.membership.membershipCode;
+        line.membershipDiscountPercentage = memResolution.discountPercentage;
+        line.membershipDiscountAmount = lineDisc;
+        totalMembershipDiscount += lineDisc;
+      } else {
+        line.membershipOptOut = false;
+        line.appliedCustomerMembershipId = null;
+        line.membershipCode = null;
+        line.membershipDiscountPercentage = 0;
+        line.membershipDiscountAmount = 0;
+      }
+    }
+
+    return totalMembershipDiscount;
+  }
+
+  /**
    * CREATE APPOINTMENT
    */
   async createAppointment(data, organizationId, userId = null) {
@@ -943,12 +1068,20 @@ export class AppointmentService {
             serviceId: item,
             customPrice: undefined,
             appliedSubscriptionId: null,
+            appliedCustomerMembershipId: undefined,
           };
         }
         const isCustom =
           item.serviceType === "custom" ||
           item.type === "custom" ||
           (!item.serviceId && item.name && item.duration !== undefined);
+
+        const normalizedMemId =
+          item.appliedCustomerMembershipId === undefined
+            ? undefined
+            : item.appliedCustomerMembershipId === null
+              ? null
+              : item.appliedCustomerMembershipId.toString();
 
         if (isCustom) {
           if (item.appliedSubscriptionId) {
@@ -963,6 +1096,7 @@ export class AppointmentService {
             duration: Number(item.duration),
             price: Number(item.price ?? item.customPrice ?? 0),
             appliedSubscriptionId: null,
+            appliedCustomerMembershipId: normalizedMemId,
           };
         }
 
@@ -981,6 +1115,7 @@ export class AppointmentService {
               : item.appliedSubscriptionId === null
                 ? null
                 : item.appliedSubscriptionId.toString(),
+          appliedCustomerMembershipId: normalizedMemId,
         };
       });
     } else if (Array.isArray(serviceIds) && serviceIds.length > 0) {
@@ -989,6 +1124,7 @@ export class AppointmentService {
         serviceId: id.toString(),
         customPrice: undefined,
         appliedSubscriptionId: undefined, // omitted -> auto-apply eligible
+        appliedCustomerMembershipId: undefined,
       }));
     }
 
@@ -1029,6 +1165,7 @@ export class AppointmentService {
           branchId,
           organizationId,
         );
+        item.subscriptionOptOut = false;
       } else if (
         item.appliedSubscriptionId === "auto" ||
         item.appliedSubscriptionId === undefined
@@ -1045,9 +1182,11 @@ export class AppointmentService {
         } else {
           item.appliedSubscriptionId = null;
         }
+        item.subscriptionOptOut = false;
       } else {
         // Explicit opt-out (item.appliedSubscriptionId === null): do not auto-resolve
         item.appliedSubscriptionId = null;
+        item.subscriptionOptOut = true;
       }
     }
 
@@ -1065,6 +1204,7 @@ export class AppointmentService {
           duration: item.duration,
           price: item.price,
           appliedSubscriptionId: null,
+          subscriptionOptOut: false,
           isRedeemedViaSubscription: false,
           subscriptionUsageId: null,
         };
@@ -1088,6 +1228,7 @@ export class AppointmentService {
         duration: s.duration,
         price: resolvedPrice,
         appliedSubscriptionId: item.appliedSubscriptionId || null,
+        subscriptionOptOut: Boolean(item.subscriptionOptOut),
         isRedeemedViaSubscription: false,
         subscriptionUsageId: null,
       };
@@ -1167,50 +1308,73 @@ export class AppointmentService {
       );
     }
 
-    // Resolve customer membership benefits for automatic discount assignment
+    // Resolve customer membership benefits per line (supports explicit selection, opt-out, or auto-apply)
     const { membershipService } =
       await import("../memberships/membership.service.js");
-    const activeMembership =
-      await membershipService.resolveActiveMembershipForCustomer(
+    const activeMembershipsWithBenefits =
+      await membershipService.resolveActiveMembershipsForCustomerWithBenefits(
         customerId,
         branchId,
         organizationId,
       );
 
     let totalMembershipDiscount = 0;
-    if (activeMembership && activeMembership.planSnapshot?.benefits) {
-      const discountPct = Number(
-        activeMembership.planSnapshot.benefits.serviceDiscountPercentage || 0,
-      );
-      if (discountPct > 0) {
-        for (const line of serviceSnapshots) {
-          if (!line.appliedSubscriptionId && !line.isRedeemedViaSubscription) {
-            const isCustom = line.serviceType === "custom" || !line.serviceId;
-            let isEligible = false;
-            if (isCustom) {
-              isEligible = true;
-            } else {
-              const dbServ = dbServices.find(
-                (ds) => ds._id.toString() === line.serviceId?.toString(),
-              );
-              isEligible = isServiceEligibleForMembershipBenefits(
-                { _id: line.serviceId, categoryId: dbServ?.categoryId },
-                activeMembership.planSnapshot.benefits,
-              );
-            }
-            if (isEligible) {
-              const lineDisc = Number(
-                ((line.price * discountPct) / 100).toFixed(2),
-              );
-              line.appliedCustomerMembershipId =
-                activeMembership._id.toString();
-              line.membershipCode = activeMembership.membershipCode;
-              line.membershipDiscountPercentage = discountPct;
-              line.membershipDiscountAmount = lineDisc;
-              totalMembershipDiscount += lineDisc;
-            }
-          }
-        }
+    for (let idx = 0; idx < serviceSnapshots.length; idx++) {
+      const line = serviceSnapshots[idx];
+      const inputItem = normalizedServiceInputs[idx];
+
+      if (line.appliedSubscriptionId || line.isRedeemedViaSubscription) {
+        line.appliedCustomerMembershipId = null;
+        line.membershipOptOut = false;
+        line.membershipCode = null;
+        line.membershipDiscountPercentage = 0;
+        line.membershipDiscountAmount = 0;
+        continue;
+      }
+
+      const isCustom = line.serviceType === "custom" || !line.serviceId;
+      const dbServ = !isCustom
+        ? dbServices.find(
+            (ds) => ds._id.toString() === line.serviceId?.toString(),
+          )
+        : null;
+
+      const memResolution = await membershipService.resolveMembershipForLine({
+        explicitMembershipId: inputItem?.appliedCustomerMembershipId,
+        customerId,
+        branchId,
+        organizationId,
+        serviceDoc: dbServ
+          ? { _id: line.serviceId, categoryId: dbServ.categoryId }
+          : { _id: line.serviceId },
+        isCustom,
+        itemType: "service",
+        activeMembershipsWithBenefits,
+      });
+
+      if (memResolution.optedOut) {
+        line.membershipOptOut = true;
+        line.appliedCustomerMembershipId = null;
+        line.membershipCode = null;
+        line.membershipDiscountPercentage = 0;
+        line.membershipDiscountAmount = 0;
+      } else if (memResolution.membership && memResolution.discountPercentage > 0) {
+        const lineDisc = Number(
+          ((line.price * memResolution.discountPercentage) / 100).toFixed(2),
+        );
+        line.membershipOptOut = false;
+        line.appliedCustomerMembershipId =
+          memResolution.membership._id.toString();
+        line.membershipCode = memResolution.membership.membershipCode;
+        line.membershipDiscountPercentage = memResolution.discountPercentage;
+        line.membershipDiscountAmount = lineDisc;
+        totalMembershipDiscount += lineDisc;
+      } else {
+        line.membershipOptOut = false;
+        line.appliedCustomerMembershipId = null;
+        line.membershipCode = null;
+        line.membershipDiscountPercentage = 0;
+        line.membershipDiscountAmount = 0;
       }
     }
 
@@ -1425,6 +1589,7 @@ export class AppointmentService {
             serviceId: item,
             customPrice: undefined,
             appliedSubscriptionId: null,
+            appliedCustomerMembershipId: undefined,
             _id: undefined,
           };
         }
@@ -1432,6 +1597,13 @@ export class AppointmentService {
           item.serviceType === "custom" ||
           item.type === "custom" ||
           (!item.serviceId && item.name && item.duration !== undefined);
+
+        const normalizedMemId =
+          item.appliedCustomerMembershipId === undefined
+            ? undefined
+            : item.appliedCustomerMembershipId === null
+              ? null
+              : item.appliedCustomerMembershipId.toString();
 
         if (isCustom) {
           if (item.appliedSubscriptionId) {
@@ -1453,6 +1625,7 @@ export class AppointmentService {
                   ? Number(item.customPrice)
                   : undefined,
             appliedSubscriptionId: null,
+            appliedCustomerMembershipId: normalizedMemId,
           };
         }
 
@@ -1472,6 +1645,7 @@ export class AppointmentService {
               : item.appliedSubscriptionId === null
                 ? null
                 : item.appliedSubscriptionId.toString(),
+          appliedCustomerMembershipId: normalizedMemId,
         };
       });
     } else if (Array.isArray(serviceIds) && serviceIds.length > 0) {
@@ -1480,6 +1654,7 @@ export class AppointmentService {
         serviceId: id.toString(),
         customPrice: undefined,
         appliedSubscriptionId: undefined, // omitted -> auto-apply eligible
+        appliedCustomerMembershipId: undefined,
       }));
     }
 
@@ -1524,6 +1699,7 @@ export class AppointmentService {
             branchId,
             organizationId,
           );
+          item.subscriptionOptOut = false;
         } else if (
           item.appliedSubscriptionId === "auto" ||
           item.appliedSubscriptionId === undefined
@@ -1540,9 +1716,11 @@ export class AppointmentService {
           } else {
             item.appliedSubscriptionId = null;
           }
+          item.subscriptionOptOut = false;
         } else {
           // Explicit opt-out (item.appliedSubscriptionId === null): do not auto-resolve
           item.appliedSubscriptionId = null;
+          item.subscriptionOptOut = true;
         }
       }
 
@@ -1584,6 +1762,7 @@ export class AppointmentService {
             duration: resolvedDuration,
             price: resolvedPrice,
             appliedSubscriptionId: null,
+            subscriptionOptOut: false,
             isRedeemedViaSubscription: false,
             subscriptionUsageId: null,
           };
@@ -1620,6 +1799,8 @@ export class AppointmentService {
         totalDuration += s.duration;
         subtotal += resolvedPrice;
 
+        const isAlreadyRedeemed = Boolean(existingLine?.isRedeemedViaSubscription);
+
         return {
           _id: existingLine?._id || undefined,
           serviceType: "registered",
@@ -1627,11 +1808,14 @@ export class AppointmentService {
           name: s.name,
           duration: s.duration,
           price: resolvedPrice,
-          appliedSubscriptionId:
-            item.appliedSubscriptionId ||
-            (existingLine?.appliedSubscriptionId
-              ? existingLine.appliedSubscriptionId.toString()
-              : null),
+          appliedSubscriptionId: isAlreadyRedeemed
+            ? (existingLine?.appliedSubscriptionId
+                ? existingLine.appliedSubscriptionId.toString()
+                : null)
+            : (item.appliedSubscriptionId || null),
+          subscriptionOptOut: isAlreadyRedeemed
+            ? false
+            : Boolean(item.subscriptionOptOut),
           isRedeemedViaSubscription: existingLine
             ? existingLine.isRedeemedViaSubscription
             : false,
@@ -1639,6 +1823,16 @@ export class AppointmentService {
             ? existingLine.subscriptionUsageId
             : null,
         };
+      });
+
+      await this.applyMembershipResolutionToServiceSnapshots({
+        serviceSnapshots,
+        normalizedServiceInputs,
+        existingServices,
+        dbServices,
+        customerId,
+        branchId,
+        organizationId,
       });
 
       // Calculate start and end times deterministically from scheduled startAt and totalDuration
@@ -2120,25 +2314,31 @@ export class AppointmentService {
 
     // Terminal state checks
     if (["completed", "cancelled", "no_show"].includes(currentStatus)) {
-      throw new AppError(
+      const err = new AppError(
         `Appointment is in terminal status '${currentStatus}' and cannot be modified`,
         400,
       );
+      err.errorCode = "TERMINAL_APPOINTMENT_STATUS";
+      throw err;
     }
 
     // Status transition rules
     if (status === "in_progress") {
       if (!appointment.staffId) {
-        throw new AppError(
+        const err = new AppError(
           "Cannot start service without an assigned staff member",
           400,
         );
+        err.errorCode = "STAFF_REQUIRED_TO_START";
+        throw err;
       }
       if (currentStatus !== "scheduled") {
-        throw new AppError(
+        const err = new AppError(
           `Invalid status transition from '${currentStatus}' to 'in_progress'`,
           400,
         );
+        err.errorCode = "INVALID_STATUS_TRANSITION";
+        throw err;
       }
 
       // Future start rejection guard:
@@ -3628,6 +3828,7 @@ export class AppointmentService {
             serviceId: item,
             customPrice: undefined,
             appliedSubscriptionId: null,
+            appliedCustomerMembershipId: undefined,
             _id: undefined,
           };
         }
@@ -3635,6 +3836,13 @@ export class AppointmentService {
           item.serviceType === "custom" ||
           item.type === "custom" ||
           (!item.serviceId && item.name && item.duration !== undefined);
+
+        const normalizedMemId =
+          item.appliedCustomerMembershipId === undefined
+            ? undefined
+            : item.appliedCustomerMembershipId === null
+              ? null
+              : item.appliedCustomerMembershipId.toString();
 
         if (isCustom) {
           if (item.appliedSubscriptionId) {
@@ -3656,6 +3864,7 @@ export class AppointmentService {
                   ? Number(item.customPrice)
                   : undefined,
             appliedSubscriptionId: null,
+            appliedCustomerMembershipId: normalizedMemId,
           };
         }
 
@@ -3675,6 +3884,7 @@ export class AppointmentService {
               : item.appliedSubscriptionId === null
                 ? null
                 : item.appliedSubscriptionId.toString(),
+          appliedCustomerMembershipId: normalizedMemId,
         };
       });
     } else if (Array.isArray(serviceIds) && serviceIds.length > 0) {
@@ -3683,6 +3893,7 @@ export class AppointmentService {
         serviceId: sid.toString(),
         customPrice: undefined,
         appliedSubscriptionId: undefined, // omitted -> auto-apply eligible
+        appliedCustomerMembershipId: undefined,
       }));
     } else {
       throw new AppError("At least one service must be selected", 400);
@@ -3715,7 +3926,8 @@ export class AppointmentService {
     let totalDuration = 0;
     let subtotal = 0;
 
-    const proposedServiceSnapshots = normalizedServiceInputs.map((item) => {
+    const proposedServiceSnapshots = [];
+    for (const item of normalizedServiceInputs) {
       if (item.serviceType === "custom") {
         const existingLine = item._id
           ? existingServices.find(
@@ -3741,7 +3953,7 @@ export class AppointmentService {
         totalDuration += resolvedDuration;
         subtotal += resolvedPrice;
 
-        return {
+        proposedServiceSnapshots.push({
           _id: existingLine?._id || undefined,
           serviceType: "custom",
           serviceId: null,
@@ -3749,9 +3961,11 @@ export class AppointmentService {
           duration: resolvedDuration,
           price: resolvedPrice,
           appliedSubscriptionId: null,
+          subscriptionOptOut: false,
           isRedeemedViaSubscription: false,
           subscriptionUsageId: null,
-        };
+        });
+        continue;
       }
 
       const s = dbServices.find(
@@ -3783,20 +3997,47 @@ export class AppointmentService {
       subtotal += resolvedPrice;
 
       let resolvedAppliedSubscriptionId;
-      if (item.appliedSubscriptionId && item.appliedSubscriptionId !== "auto") {
+      let subscriptionOptOut = false;
+      if (existingLine?.isRedeemedViaSubscription) {
+        resolvedAppliedSubscriptionId = existingLine.appliedSubscriptionId
+          ? existingLine.appliedSubscriptionId.toString()
+          : null;
+      } else if (
+        item.appliedSubscriptionId &&
+        item.appliedSubscriptionId !== "auto"
+      ) {
+        await this.validateSubscriptionEntitlement(
+          item.appliedSubscriptionId,
+          s._id.toString(),
+          appointment.customerId,
+          branchId,
+          organizationId,
+        );
         resolvedAppliedSubscriptionId = item.appliedSubscriptionId;
+      } else if (item.appliedSubscriptionId === "auto") {
+        const eligibleSub = await this.findEligibleSubscriptionForService(
+          appointment.customerId,
+          s._id.toString(),
+          branchId,
+          organizationId,
+        );
+        resolvedAppliedSubscriptionId = eligibleSub
+          ? eligibleSub._id.toString()
+          : null;
       } else if (item.appliedSubscriptionId === null) {
         // Explicit opt-out
         resolvedAppliedSubscriptionId = null;
+        subscriptionOptOut = true;
       } else {
-        // item.appliedSubscriptionId === undefined || item.appliedSubscriptionId === "auto"
-        // Retain existing line's applied subscription if present and valid, or leave as null for preview
+        // item.appliedSubscriptionId === undefined
+        // Retain existing line's applied subscription or opt-out state
         resolvedAppliedSubscriptionId = existingLine?.appliedSubscriptionId
           ? existingLine.appliedSubscriptionId.toString()
           : null;
+        subscriptionOptOut = Boolean(existingLine?.subscriptionOptOut);
       }
 
-      return {
+      proposedServiceSnapshots.push({
         _id: existingLine?._id || undefined,
         serviceType: "registered",
         serviceId: s._id.toString(),
@@ -3804,14 +4045,15 @@ export class AppointmentService {
         duration: s.duration,
         price: resolvedPrice,
         appliedSubscriptionId: resolvedAppliedSubscriptionId,
+        subscriptionOptOut,
         isRedeemedViaSubscription: existingLine
           ? existingLine.isRedeemedViaSubscription
           : false,
         subscriptionUsageId: existingLine
           ? existingLine.subscriptionUsageId
           : null,
-      };
-    });
+      });
+    }
 
     const branch = await Branch.findOne({ _id: branchId, organizationId });
     const tz = branch?.timezone || DEFAULT_TIMEZONE;
@@ -3852,51 +4094,15 @@ export class AppointmentService {
     const initiatingFormattedStart = formatUTCToLocal(startAt, tz);
 
     // Resolve customer membership benefits for preview discount calculation
-    const { membershipService } =
-      await import("../memberships/membership.service.js");
-    const activeMembership =
-      await membershipService.resolveActiveMembershipForCustomer(
-        appointment.customerId,
-        branchId,
-        organizationId,
-      );
-
-    let totalMembershipDiscount = 0;
-    if (activeMembership && activeMembership.planSnapshot?.benefits) {
-      const discountPct = Number(
-        activeMembership.planSnapshot.benefits.serviceDiscountPercentage || 0,
-      );
-      if (discountPct > 0) {
-        for (const line of proposedServiceSnapshots) {
-          if (!line.appliedSubscriptionId && !line.isRedeemedViaSubscription) {
-            const isCustom = line.serviceType === "custom" || !line.serviceId;
-            let isEligible = false;
-            if (isCustom) {
-              isEligible = true;
-            } else {
-              const dbServ = dbServices.find(
-                (ds) => ds._id.toString() === line.serviceId?.toString(),
-              );
-              isEligible = isServiceEligibleForMembershipBenefits(
-                { _id: line.serviceId, categoryId: dbServ?.categoryId },
-                activeMembership.planSnapshot.benefits,
-              );
-            }
-            if (isEligible) {
-              const lineDisc = Number(
-                ((line.price * discountPct) / 100).toFixed(2),
-              );
-              line.appliedCustomerMembershipId =
-                activeMembership._id.toString();
-              line.membershipCode = activeMembership.membershipCode;
-              line.membershipDiscountPercentage = discountPct;
-              line.membershipDiscountAmount = lineDisc;
-              totalMembershipDiscount += lineDisc;
-            }
-          }
-        }
-      }
-    }
+    await this.applyMembershipResolutionToServiceSnapshots({
+      serviceSnapshots: proposedServiceSnapshots,
+      normalizedServiceInputs,
+      existingServices,
+      dbServices,
+      customerId: appointment.customerId,
+      branchId,
+      organizationId,
+    });
 
     const proposedPricing = calculateAppointmentPricing({
       services: proposedServiceSnapshots,
@@ -4161,6 +4367,11 @@ export class AppointmentService {
         price: Number(s.price),
         duration: Number(s.duration),
         subId: s.appliedSubscriptionId ? String(s.appliedSubscriptionId) : "",
+        subOptOut: Boolean(s.subscriptionOptOut),
+        memId: s.appliedCustomerMembershipId
+          ? String(s.appliedCustomerMembershipId)
+          : "",
+        memOptOut: Boolean(s.membershipOptOut),
       }))
       .sort(
         (a, b) =>
@@ -4716,6 +4927,11 @@ export class AppointmentService {
                   );
                 if (isPermitted) {
                   line.appliedSubscriptionId = newSubscription._id;
+                  line.subscriptionCode = subscriptionCode;
+                  line.appliedCustomerMembershipId = null;
+                  line.membershipCode = null;
+                  line.membershipDiscountPercentage = 0;
+                  line.membershipDiscountAmount = 0;
                   newlyCoveredCount++;
                 }
               }
@@ -4745,12 +4961,13 @@ export class AppointmentService {
         });
         await auditLog.save({ session });
 
-        const { membershipService } =
-          await import("../memberships/membership.service.js");
-        await membershipService.syncUnbilledAppointmentsForCustomer(
+        const { subscriptionService } =
+          await import("../subscriptions/subscription.service.js");
+        await subscriptionService.reassessCustomerUpcomingAppointments(
           appointment.customerId,
           organizationId,
-          { session },
+          newSubscription,
+          session,
         );
         const syncedAppointment = await Appointment.findById(
           appointment._id,

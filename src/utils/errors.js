@@ -93,6 +93,9 @@ const sendErrorDev = (err, req, res) => {
   if (err.errors) {
     response.errors = err.errors;
   }
+  if (err.errorCode) {
+    response.errorCode = err.errorCode;
+  }
   return res.status(err.statusCode).json(response);
 };
 
@@ -105,6 +108,9 @@ const sendErrorProd = (err, req, res) => {
     };
     if (err.errors) {
       response.errors = err.errors;
+    }
+    if (err.errorCode) {
+      response.errorCode = err.errorCode;
     }
     return res.status(err.statusCode).json(response);
   }

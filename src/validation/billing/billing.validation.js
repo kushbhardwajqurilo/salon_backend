@@ -9,6 +9,7 @@ const invoiceProductLineInputSchema = z.object({
   productId: objectIdSchema,
   quantity: z.coerce.number().positive("Quantity must be greater than zero"),
   soldByStaffId: objectIdSchema.nullable().optional(),
+  appliedCustomerMembershipId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
 });
 
 const membershipBenefitsInputSchema = z.object({
@@ -60,7 +61,8 @@ const invoiceCustomServiceLineInputSchema = z.object({
     .max(1, "Each walk-in service can only be added once per invoice")
     .default(1),
   unitPrice: z.coerce.number().min(0).optional(),
-  appliedSubscriptionId: objectIdSchema.optional().nullable(),
+  appliedSubscriptionId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
+  appliedCustomerMembershipId: objectIdSchema.or(z.literal("auto")).optional().nullable(),
   performedByStaffId: objectIdSchema.nullable().optional(),
 });
 
