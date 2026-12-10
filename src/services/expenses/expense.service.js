@@ -135,6 +135,7 @@ export class ExpenseService {
     if (query.paymentMethod) filter.paymentMethod = query.paymentMethod;
     if (query.approvalStatus) filter.approvalStatus = query.approvalStatus;
     if (query.paymentStatus) filter.paymentStatus = query.paymentStatus;
+    if (query.sourceType) filter.sourceType = query.sourceType;
 
     if (query.startDate || query.endDate) {
       filter.expenseDate = {};
