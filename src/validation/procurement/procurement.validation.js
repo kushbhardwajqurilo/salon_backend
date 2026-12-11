@@ -157,6 +157,8 @@ export const createSupplierInvoiceSchema = z.object({
     invoiceDate: z.string().datetime().optional().or(z.string().optional()),
     dueDate: z.string().datetime().optional().or(z.string()),
     totalAmount: z.number().positive("Invoice total must be positive"),
+    invoiceType: z.enum(["inventory_stock", "operating_expense"]).optional(),
+    expenseCategory: z.string().trim().optional(),
     notes: z.string().trim().optional(),
   }),
 });
@@ -177,7 +179,7 @@ export const recordSupplierPaymentSchema = z.object({
     supplierId: objectIdSchema,
     supplierInvoiceId: objectIdSchema,
     amount: z.number().positive("Payment amount must be greater than zero"),
-    paymentMethod: z.enum(["cash", "card", "bank_transfer", "upi", "other"]),
+    paymentMethod: z.enum(["petty_cash", "cash", "card", "bank_transfer", "upi", "other"]),
     referenceNote: z.string().trim().optional(),
     paymentDate: z.string().datetime().optional().or(z.string().optional()),
     idempotencyKey: z.string().trim().optional(),

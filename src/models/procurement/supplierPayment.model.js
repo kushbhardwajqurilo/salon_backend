@@ -38,7 +38,7 @@ const supplierPaymentSchema = new mongoose.Schema(
     },
     paymentMethod: {
       type: String,
-      enum: ["cash", "card", "bank_transfer", "upi", "other"],
+      enum: ["petty_cash", "cash", "card", "bank_transfer", "upi", "other"],
       required: true,
     },
     referenceNote: {

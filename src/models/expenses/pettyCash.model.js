@@ -21,7 +21,13 @@ const pettyCashTransactionSchema = new mongoose.Schema(
     },
     type: {
       type: String,
-      enum: ["opening_balance", "replenishment", "expense_payout", "payout_reversal"],
+      enum: [
+        "opening_balance",
+        "replenishment",
+        "expense_payout",
+        "supplier_payout",
+        "payout_reversal",
+      ],
       required: true,
       index: true,
     },
@@ -38,6 +44,12 @@ const pettyCashTransactionSchema = new mongoose.Schema(
     linkedExpenseId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Expense",
+      default: null,
+      index: true,
+    },
+    linkedSupplierPaymentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "SupplierPayment",
       default: null,
       index: true,
     },

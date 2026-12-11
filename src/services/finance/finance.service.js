@@ -574,22 +574,44 @@ export class FinanceService {
       expenseDate: { $gte: startUtc, $lte: endUtc },
     };
 
-    const expenseAgg = await Expense.aggregate([
-      { $match: expenseMatch },
-      {
-        $group: {
-          _id: "$category",
-          categoryPaise: {
-            $sum: { $round: [{ $multiply: ["$amount", 100] }, 0] },
+    const [expenseAgg, nonStockInvoiceAgg] = await Promise.all([
+      Expense.aggregate([
+        { $match: expenseMatch },
+        {
+          $group: {
+            _id: "$category",
+            categoryPaise: {
+              $sum: { $round: [{ $multiply: ["$amount", 100] }, 0] },
+            },
           },
         },
-      },
+      ]),
+      SupplierInvoice.aggregate([
+        {
+          $match: {
+            organizationId: orgId,
+            ...branchFilter,
+            invoiceType: "operating_expense",
+            status: { $ne: "cancelled" },
+            invoiceDate: { $gte: startUtc, $lte: endUtc },
+          },
+        },
+        {
+          $group: {
+            _id: { $ifNull: ["$expenseCategory", "procurement_services"] },
+            categoryPaise: {
+              $sum: { $round: [{ $multiply: ["$totalAmount", 100] }, 0] },
+            },
+          },
+        },
+      ]),
     ]);
 
     const operatingExpenses = {};
     let totalExpensePaise = 0;
-    for (const row of expenseAgg) {
-      operatingExpenses[row._id] = row.categoryPaise / 100;
+    for (const row of [...expenseAgg, ...nonStockInvoiceAgg]) {
+      operatingExpenses[row._id] =
+        (operatingExpenses[row._id] || 0) + row.categoryPaise / 100;
       totalExpensePaise += row.categoryPaise;
     }
 
@@ -1496,7 +1518,26 @@ export class FinanceService {
                 totalOutflowPaise: {
                   $sum: {
                     $cond: [
-                      { $eq: ["$direction", "outflow"] },
+                      {
+                        $and: [
+                          { $eq: ["$direction", "outflow"] },
+                          {
+                            $not: [
+                              {
+                                $and: [
+                                  {
+                                    $in: [
+                                      "$sourceType",
+                                      ["expense", "supplier_payment"],
+                                    ],
+                                  },
+                                  { $eq: ["$method", "petty_cash"] },
+                                ],
+                              },
+                            ],
+                          },
+                        ],
+                      },
                       "$amountPaise",
                       0,
                     ],

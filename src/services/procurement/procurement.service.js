@@ -15,6 +15,7 @@ import { SupplierInvoice } from "../../models/procurement/supplierInvoice.model.
 import { AuditLog, AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import { createOutboxEvent } from "../notifications/outbox.service.js";
 import { validateQuantityForUnit } from "../../validation/inventory/inventory.validation.js";
+import { PettyCashService } from "../expenses/pettyCash.service.js";
 
 export class ProcurementService {
   roundQuantity(val) {
@@ -775,6 +776,8 @@ export class ProcurementService {
       totalAmount: payload.totalAmount,
       amountPaid: 0,
       status: "unpaid",
+      invoiceType: payload.invoiceType || "inventory_stock",
+      expenseCategory: payload.expenseCategory || null,
       notes: payload.notes || "",
       createdBy: userId,
     });
@@ -925,6 +928,22 @@ export class ProcurementService {
         session,
       );
 
+      let pettyCashTransaction = null;
+      if (paymentMethod === "petty_cash") {
+        pettyCashTransaction = await PettyCashService.disburse({
+          organizationId,
+          branchId: invoice.branchId,
+          amount,
+          type: "supplier_payout",
+          linkedSupplierPaymentId: payment._id,
+          description: `Supplier payment ${paymentNumber} for invoice ${invoice.invoiceNumber}`,
+          userId,
+          idempotencyKey: `SPAY_PC_${payment._id.toString()}`,
+          transactionDate: payment.paymentDate,
+          session,
+        });
+      }
+
       const audit = new AuditLog({
         organizationId,
         branchId: invoice.branchId,
@@ -936,8 +955,10 @@ export class ProcurementService {
         metadata: {
           paymentNumber,
           amount,
+          paymentMethod,
           invoiceNumber: invoice.invoiceNumber,
           invoiceStatus: invoice.status,
+          pettyCashTransactionId: pettyCashTransaction?._id?.toString() || null,
         },
       });
       await audit.save({ session });
@@ -945,18 +966,18 @@ export class ProcurementService {
       try {
         await createOutboxEvent({
           organizationId,
-          branchId: po.branchId,
-          eventType: "procurement.goods_received",
-          idempotencyKey: `po-grn:${grn._id}`,
+          branchId: invoice.branchId,
+          eventType: "procurement.payment_recorded",
+          idempotencyKey: `spay:${payment._id}`,
           payload: {
-            grnId: String(grn._id),
-            grnNumber,
-            poId: String(po._id),
-            poNumber: po.poNumber,
-            supplierId: po.supplierId ? String(po.supplierId) : undefined,
-            poStatus: po.status,
-            isPartial: po.status === "partially_received",
-            itemsCount: receivedItemsRecord.length,
+            paymentId: String(payment._id),
+            paymentNumber,
+            supplierInvoiceId: String(invoice._id),
+            invoiceNumber: invoice.invoiceNumber,
+            supplierId: invoice.supplierId ? String(invoice.supplierId) : undefined,
+            amount,
+            paymentMethod,
+            invoiceStatus: invoice.status,
             actorId: String(userId),
           },
           session,
@@ -968,6 +989,7 @@ export class ProcurementService {
       return {
         payment,
         invoice,
+        pettyCashTransaction,
       };
     });
   }

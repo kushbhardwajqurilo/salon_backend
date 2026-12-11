@@ -7,6 +7,7 @@ import { Sequence } from "../../models/sequence/sequence.model.js";
 import { AppError } from "../../utils/errors.js";
 import { runInTransaction } from "../../utils/transaction.js";
 import { emitExpenseOutboxEvent } from "./expenseNotificationOutbox.service.js";
+import { PettyCashService } from "./pettyCash.service.js";
 
 export class ExpenseService {
   /**
@@ -32,6 +33,18 @@ export class ExpenseService {
    * If paymentMethod === 'petty_cash' and amount <= approvalThreshold, creates PettyCashTransaction atomically.
    */
   static async createExpense(organizationId, branchId, userId, payload) {
+    if (
+      ["procurement_invoice", "procurement_payment", "inventory_consumption"].includes(
+        payload.sourceType
+      ) ||
+      payload.supplierInvoiceId
+    ) {
+      throw new AppError(
+        "Supplier invoices, supplier payments, and inventory consumption must be managed in Procurement/Inventory, not Operational Expenses.",
+        400
+      );
+    }
+
     const org = await Organization.findById(organizationId).lean();
     if (!org) throw new AppError("Organization not found", 404);
 
@@ -78,27 +91,18 @@ export class ExpenseService {
 
       let pettyCashTransaction = null;
       if (payload.paymentMethod === "petty_cash" && approvalStatus === "approved") {
-        const txNumber = await ExpenseService.getNextSequence(organizationId, "PC");
-        const idempotencyKey = `EXP_PAYOUT_${newExpense._id.toString()}`;
-
-        const [payout] = await PettyCashTransaction.create(
-          [
-            {
-              organizationId,
-              branchId,
-              transactionNumber: txNumber,
-              type: "expense_payout",
-              amount: payload.amount,
-              linkedExpenseId: newExpense._id,
-              description: `Payout for expense ${newExpense.expenseCode}: ${newExpense.payeeName}`,
-              idempotencyKey,
-              recordedBy: userId,
-              transactionDate: newExpense.expenseDate,
-            },
-          ],
-          { session }
-        );
-        pettyCashTransaction = payout;
+        pettyCashTransaction = await PettyCashService.disburse({
+          organizationId,
+          branchId,
+          amount: payload.amount,
+          type: "expense_payout",
+          linkedExpenseId: newExpense._id,
+          description: `Payout for expense ${newExpense.expenseCode}: ${newExpense.payeeName}`,
+          userId,
+          idempotencyKey: `EXP_PAYOUT_${newExpense._id.toString()}`,
+          transactionDate: newExpense.expenseDate,
+          session,
+        });
       }
 
       const expenseJson = newExpense.toJSON();
@@ -267,28 +271,19 @@ export class ExpenseService {
 
       let pettyCashTransaction = null;
       if (expense.paymentMethod === "petty_cash" && expense.paymentStatus === "unpaid") {
-        const txNumber = await ExpenseService.getNextSequence(organizationId, "PC");
-        const idempotencyKey = `EXP_PAYOUT_${expense._id.toString()}`;
-
-        const [payout] = await PettyCashTransaction.create(
-          [
-            {
-              organizationId,
-              branchId: expense.branchId,
-              transactionNumber: txNumber,
-              type: "expense_payout",
-              amount: expense.amount,
-              linkedExpenseId: expense._id,
-              description: `Payout for approved expense ${expense.expenseCode}: ${expense.payeeName}`,
-              idempotencyKey,
-              recordedBy: userId,
-              transactionDate: new Date(),
-            },
-          ],
-          { session }
-        );
+        pettyCashTransaction = await PettyCashService.disburse({
+          organizationId,
+          branchId: expense.branchId,
+          amount: expense.amount,
+          type: "expense_payout",
+          linkedExpenseId: expense._id,
+          description: `Payout for approved expense ${expense.expenseCode}: ${expense.payeeName}`,
+          userId,
+          idempotencyKey: `EXP_PAYOUT_${expense._id.toString()}`,
+          transactionDate: new Date(),
+          session,
+        });
         expense.paymentStatus = "settled";
-        pettyCashTransaction = payout;
       }
 
       await expense.save({ session });
@@ -447,7 +442,11 @@ export class ExpenseService {
           },
           totalOutflow: {
             $sum: {
-              $cond: [{ $eq: ["$type", "expense_payout"] }, "$amount", 0],
+              $cond: [
+                { $in: ["$type", ["expense_payout", "supplier_payout"]] },
+                "$amount",
+                0,
+              ],
             },
           },
         },

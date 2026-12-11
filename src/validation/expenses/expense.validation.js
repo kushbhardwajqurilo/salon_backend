@@ -11,7 +11,7 @@ export const createExpenseSchema = z.object({
     invoiceNumber: z.string().trim().optional().nullable(),
     receiptUrl: z.string().trim().url("Invalid receipt URL").optional().nullable(),
     description: z.string().trim().optional().nullable(),
-    sourceType: z.enum(["manual", "procurement_invoice", "procurement_payment", "inventory_consumption", "payroll", "other"]).optional().default("manual"),
+    sourceType: z.enum(["manual", "other"]).optional().default("manual"),
     sourceReference: z.string().trim().optional().nullable(),
     supplierId: z.string().regex(/^[0-9a-fA-F]{24}$/, "Valid supplierId required").optional().nullable(),
     supplierInvoiceId: z.string().regex(/^[0-9a-fA-F]{24}$/, "Valid supplierInvoiceId required").optional().nullable(),

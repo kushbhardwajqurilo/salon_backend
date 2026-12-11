@@ -73,6 +73,18 @@ const supplierInvoiceSchema = new mongoose.Schema(
       default: "unpaid",
       index: true,
     },
+    invoiceType: {
+      type: String,
+      enum: ["inventory_stock", "operating_expense"],
+      default: "inventory_stock",
+      index: true,
+    },
+    expenseCategory: {
+      type: String,
+      trim: true,
+      lowercase: true,
+      default: null,
+    },
     notes: {
       type: String,
       trim: true,
