@@ -875,7 +875,7 @@ export function generateInvoiceHtml({
         <th style="width: 5%;">#</th>
         <th style="width: 40%;">Service Description</th>
         <th style="width: 18%;" class="text-right">Unit Price</th>
-        <th style="width: 22%;">Subscription Benefit</th>
+        <th style="width: 22%;">Benefit / Waived</th>
         <th style="width: 15%;" class="text-right">Payable</th>
       </tr>
     </thead>

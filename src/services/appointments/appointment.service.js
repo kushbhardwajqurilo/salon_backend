@@ -1,5 +1,6 @@
 import { settlementFulfillmentEventService } from "../incentives/settlementFulfillmentEvent.service.js";
 import { createOutboxEvent } from "../notifications/outbox.service.js";
+import { Invoice } from "../../models/billing/invoice.model.js";
 import {
   calculateAppointmentPricing,
   reconcileAppointmentPricing,
@@ -1533,8 +1534,30 @@ export class AppointmentService {
     if (!appointment) {
       throw new AppError("Appointment not found", 404);
     }
-    appointment.pricing = reconcileAppointmentPricing(appointment);
-    return appointment;
+    const activeInvoice = await Invoice.findOne({
+      appointmentId: appointment._id,
+      organizationId,
+      status: { $ne: "cancelled" },
+      isDeleted: false,
+    })
+      .select("_id invoiceNumber status")
+      .lean();
+
+    const result =
+      typeof appointment.toObject === "function"
+        ? appointment.toObject()
+        : { ...appointment };
+    result.pricing = reconcileAppointmentPricing(appointment);
+    if (activeInvoice) {
+      result.invoiceId = activeInvoice._id.toString();
+      result.invoice = {
+        id: activeInvoice._id.toString(),
+        _id: activeInvoice._id.toString(),
+        invoiceNumber: activeInvoice.invoiceNumber,
+        status: activeInvoice.status,
+      };
+    }
+    return result;
   }
 
   /**
