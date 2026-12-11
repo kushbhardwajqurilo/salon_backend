@@ -240,7 +240,12 @@ export function generatePayslipHtml(record) {
         </thead>
         <tbody>
           <tr>
-            <td>Gross Base Salary</td>
+            <td>
+              Gross Base Salary
+              ${calc.unpaidLeaveDeduction > 0 || (att.unpaidLeaveDays || 0) > 0
+                ? `<div style="font-size: 10px; color: #6b7280; margin-top: 2px;">&#8627; Unpaid Leave (LOP): ${att.unpaidLeaveDays || 0} day${(att.unpaidLeaveDays || 0) === 1 ? "" : "s"} (${formatCurrency(calc.unpaidLeaveDeduction)} &mdash; already excluded from base)</div>`
+                : ""}
+            </td>
             <td class="text-right font-mono">${formatCurrency(calc.grossBaseSalary)}</td>
           </tr>
           ${allowancesRows}
@@ -261,11 +266,7 @@ export function generatePayslipHtml(record) {
           </tr>
         </thead>
         <tbody>
-          <tr>
-            <td>Unpaid Leave (LOP)</td>
-            <td class="text-right font-mono">${formatCurrency(calc.unpaidLeaveDeduction)}</td>
-          </tr>
-          ${deductionsRows}
+          ${deductionsRows || '<tr><td colspan="2" style="color: #6b7280;">No fixed deductions</td></tr>'}
           <tr style="font-weight: bold; background: #fafafa;">
             <td>Total Deductions</td>
             <td class="text-right font-mono">${formatCurrency(calc.totalDeductions)}</td>
