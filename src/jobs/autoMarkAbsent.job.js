@@ -153,9 +153,9 @@ async function getStaffOnApprovedLeave(organizationId, branchId, staffIds, atten
   const start = new Date(`${attendanceDate}T00:00:00.000Z`);
   const end = new Date(Date.parse(`${attendanceDate}T00:00:00.000Z`) + 24 * 60 * 60 * 1000);
 
+  // Approved leaves block staff organization-wide regardless of the origin branch where leave was submitted.
   const leaves = await Leave.find({
     organizationId,
-    branchId,
     staffId: { $in: staffIds },
     status: "approved",
     isDeleted: { $ne: true },

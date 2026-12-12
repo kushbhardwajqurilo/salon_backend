@@ -53,6 +53,9 @@ describe("LeaveService Phase 4", () => {
 
   beforeEach(() => {
     jest.restoreAllMocks();
+    const outboxFindQuery = Promise.resolve(null);
+    outboxFindQuery.session = jest.fn().mockReturnValue(outboxFindQuery);
+    jest.spyOn(OutboxEvent, "findOne").mockReturnValue(outboxFindQuery);
     jest.spyOn(OutboxEvent, "create").mockResolvedValue([{ eventId: "mock-evt" }]);
     jest.useFakeTimers();
     jest.setSystemTime(new Date("2026-08-20T10:00:00.000Z"));
@@ -70,6 +73,7 @@ describe("LeaveService Phase 4", () => {
     };
     staffBranchRepo = {
       findOne: jest.fn(),
+      find: jest.fn().mockResolvedValue({ data: [] }),
     };
     userRepo = {
       findById: jest.fn(),
@@ -620,22 +624,29 @@ describe("LeaveService Phase 4", () => {
     ).rejects.toThrow(new AppError("Concurrent leave update conflict", 409));
   });
 
-  it("returns list/get DTOs without dates and enforces branch isolation", async () => {
+  it("returns list/get DTOs without dates, populates requested branch, and enforces staff-branch visibility", async () => {
     leaveRepo.find.mockResolvedValue({
-      data: [baseLeave({ staffId: { _id: actorStaffId, name: "Jane Staff" } })],
+      data: [baseLeave({ staffId: { _id: actorStaffId, name: "Jane Staff" }, branchId: { _id: branchId, name: "Main Branch" } })],
       meta: { total: 1, page: 1, limit: 10, totalPages: 1 },
     });
     leaveRepo.findById.mockResolvedValue(baseLeave({ branchId: otherBranchId }));
+    // Staff is NOT assigned to branchId -> should deny visibility for a leave originated in otherBranchId
+    staffBranchRepo.findOne.mockResolvedValueOnce(null);
 
     const listResult = await service.listLeaves({ status: "pending" }, { page: 1 }, orgId, branchId);
     expect(listResult.data[0].dates).toBeUndefined();
     expect(listResult.data[0].staffId).toBe(actorStaffId.toString());
     expect(listResult.data[0].name).toBe("Jane Staff");
+    expect(listResult.data[0].branchId).toBe(branchId.toString());
+    expect(listResult.data[0].branchName).toBe("Main Branch");
     expect(leaveRepo.find).toHaveBeenCalledWith(
       expect.objectContaining({ status: "pending", branchId }),
       expect.objectContaining({
         select: "-dates -__v -isDeleted -deletedAt -deletedBy",
-        populate: [{ path: "staffId", select: "name" }],
+        populate: [
+          { path: "staffId", select: "name" },
+          { path: "branchId", select: "name" },
+        ],
       }),
       orgId
     );
@@ -643,6 +654,30 @@ describe("LeaveService Phase 4", () => {
     await expect(service.getLeaveById(leaveId, orgId, branchId)).rejects.toThrow(
       new AppError("Access denied. Leave is not visible within your active branch scope.", 403)
     );
+  });
+
+  it("includes and allows viewing leaves of multi-branch staff assigned to the active branch", async () => {
+    staffBranchRepo.find.mockResolvedValueOnce({ data: [{ staffId: actorStaffId }] });
+    leaveRepo.find.mockResolvedValue({
+      data: [baseLeave({ branchId: { _id: otherBranchId, name: "Branch B" }, staffId: { _id: actorStaffId, name: "Jane Staff" } })],
+      meta: { total: 1, page: 1, limit: 10, totalPages: 1 },
+    });
+
+    const listResult = await service.listLeaves({ status: "pending" }, { page: 1 }, orgId, branchId);
+    expect(listResult.data[0].branchName).toBe("Branch B");
+    expect(leaveRepo.find).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: "pending",
+        $and: [{ $or: [{ branchId }, { staffId: { $in: [actorStaffId] } }] }],
+      }),
+      expect.any(Object),
+      orgId
+    );
+
+    leaveRepo.findById.mockResolvedValueOnce(baseLeave({ branchId: otherBranchId, staffId: actorStaffId }));
+    staffBranchRepo.findOne.mockResolvedValueOnce({ staffId: actorStaffId, branchId, isActive: true });
+    const detailResult = await service.getLeaveById(leaveId, orgId, branchId);
+    expect(detailResult.id).toBe(leaveId.toString());
   });
 
   it("propagates transaction sessions to create/update/audit paths", async () => {

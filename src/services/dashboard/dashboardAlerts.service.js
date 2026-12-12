@@ -4,13 +4,15 @@ import { Leave } from "../../models/leaves/leave.model.js";
 import { SupplierInvoice } from "../../models/procurement/supplierInvoice.model.js";
 import { CustomerMembership } from "../../models/memberships/customerMembership.model.js";
 import { Attendance } from "../../models/attendance/attendance.model.js";
+import { StaffBranch } from "../../models/staff/staffBranch.model.js";
 import { logger } from "../../utils/logger.js";
 
 export class DashboardAlertsService {
   /**
    * Generates real-time actionable business exceptions across modules, filtered by user permissions.
    */
-  async getAlerts(organizationId, branchId, userPermissions = []) {
+  async getAlerts(organizationId, branchId, userPermissions = [], options = {}) {
+    const { hasOrgWideAccess = false } = options;
     const alerts = [];
     const now = new Date();
 
@@ -124,13 +126,40 @@ export class DashboardAlertsService {
     // 2. Pending Staff Leave Requests (Requires employees.leaves.view)
     if (userPermissions.includes("employees.leaves.view")) {
       try {
-        const pendingLeaves = await Leave.countDocuments({
-          organizationId: new mongoose.Types.ObjectId(organizationId),
+        const orgObjectId = new mongoose.Types.ObjectId(organizationId);
+        const leaveFilter = {
+          organizationId: orgObjectId,
           status: "pending",
           isDeleted: { $ne: true },
-        });
+        };
+
+        // Org-wide users (e.g., Owner) receive alerts for all pending leaves across the organization.
+        // Branch-scoped users receive alerts for leaves originating in their branch or belonging to staff assigned to their branch.
+        if (branchId && !hasOrgWideAccess) {
+          const branchObjectId = new mongoose.Types.ObjectId(branchId);
+          const branchAssignments = await StaffBranch.find({
+            organizationId: orgObjectId,
+            branchId: branchObjectId,
+            isActive: true,
+          })
+            .select("staffId")
+            .lean();
+          const branchStaffIds = branchAssignments.map((a) => a.staffId);
+
+          leaveFilter.$or = [
+            { branchId: branchObjectId },
+            ...(branchStaffIds.length > 0 ? [{ staffId: { $in: branchStaffIds } }] : []),
+          ];
+        }
+
+        const pendingLeaves = await Leave.countDocuments(leaveFilter);
 
         if (pendingLeaves > 0) {
+          const targetUrl =
+            hasOrgWideAccess && branchId
+              ? "/leaves?status=pending&scope=all"
+              : "/leaves?status=pending";
+
           alerts.push({
             id: "ALERT_HR_PENDING_LEAVES",
             category: "hr",
@@ -138,7 +167,7 @@ export class DashboardAlertsService {
             title: `${pendingLeaves} Staff Leave Requests Awaiting Approval`,
             description: `Employees have submitted leave requests requiring management review and decision.`,
             sourceModule: "Leaves",
-            targetUrl: "/leaves",
+            targetUrl,
             actionLabel: "Review Requests",
             count: pendingLeaves,
             timestamp: now.toISOString(),

@@ -235,7 +235,6 @@ async function getStaffAttendanceDetail({
       .lean(),
     Leave.find({
       organizationId,
-      branchId,
       staffId,
       status: "approved",
       isDeleted: { $ne: true },
@@ -474,16 +473,25 @@ async function listLeaveAppointmentConflicts({
   date,
 }) {
   const attendanceDate = assertDateOnly(date);
-  const { end } = dateWindow(attendanceDate);
-  const leaves = await Leave.find({
+  const branchStaffLinks = await StaffBranch.find({
     organizationId,
     branchId,
-    status: "approved",
-    isDeleted: { $ne: true },
-    ...leaveDateCondition(attendanceDate),
+    isActive: true,
   })
-    .select("leaveCode staffId dates startDate endDate")
+    .select("staffId")
     .lean();
+  const branchStaffIds = branchStaffLinks.map(({ staffId }) => staffId);
+  const leaves = branchStaffIds.length
+    ? await Leave.find({
+        organizationId,
+        staffId: { $in: branchStaffIds },
+        status: "approved",
+        isDeleted: { $ne: true },
+        ...leaveDateCondition(attendanceDate),
+      })
+        .select("leaveCode staffId dates startDate endDate")
+        .lean()
+    : [];
   const results = [];
   for (const leave of leaves) {
     const conflicts = await getAppointmentConflictsForStaff({
@@ -521,7 +529,6 @@ async function resolveLeaveAppointmentConflict({
   const leave = await Leave.findOne({
     _id: leaveId,
     organizationId,
-    branchId,
     status: "approved",
     isDeleted: { $ne: true },
     ...leaveDateCondition(attendanceDate),
@@ -611,13 +618,25 @@ async function recordLeaveException({
   const leave = await Leave.findOne({
     _id: leaveId,
     organizationId,
-    branchId,
     status: "approved",
     isDeleted: { $ne: true },
     ...leaveDateCondition(resolvedDate),
   });
   if (!leave)
     throw new AppError("Approved leave was not found for this date.", 404);
+  if (String(leave.branchId) !== String(branchId)) {
+    const staffInBranch = await StaffBranch.findOne({
+      organizationId,
+      branchId,
+      staffId: leave.staffId,
+      isActive: true,
+    })
+      .select("_id")
+      .lean();
+    if (!staffInBranch) {
+      throw new AppError("Approved leave was not found for this branch.", 404);
+    }
+  }
   const exception = await AttendanceLeaveException.findOneAndUpdate(
     { organizationId, leaveId, resolvedDate, isActive: true },
     {

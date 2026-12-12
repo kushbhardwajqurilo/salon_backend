@@ -140,7 +140,6 @@ export class AttendanceBonusService {
         }).session(session).lean();
       const leaves = await Leave.find({
           organizationId,
-          branchId,
           staffId,
           status: "approved",
           isDeleted: { $ne: true },

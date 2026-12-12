@@ -44,11 +44,13 @@ export const getAlerts = asyncHandler(async (req, res) => {
   const organizationId = req.organizationId;
   const branchId = req.branchId;
   const userPermissions = req.user?.permissions || [];
+  const hasOrgWideAccess = req.user?.hasOrgWideAccess === true;
 
   const result = await alertsService.getAlerts(
     organizationId,
     branchId,
-    userPermissions
+    userPermissions,
+    { hasOrgWideAccess }
   );
 
   res.status(200).json(result);

@@ -1,5 +1,6 @@
 import { settlementFulfillmentEventService } from "../incentives/settlementFulfillmentEvent.service.js";
 import { refundService } from "./refund.service.js";
+import { FinanceService } from "../finance/finance.service.js";
 import mongoose from "mongoose";
 import { AppError } from "../../utils/errors.js";
 import { Invoice } from "../../models/billing/invoice.model.js";
@@ -6222,6 +6223,16 @@ export class BillingService {
       );
       await updatedInvoice.save({ session });
 
+      const paymentDate = new Date();
+      if (method === "cash") {
+        await FinanceService.assertCashBusinessDateUnlocked({
+          organizationId,
+          branchId,
+          eventDate: paymentDate,
+          session,
+        });
+      }
+
       const paymentNumber = await this.generatePaymentNumber(organizationId);
 
       const paymentDoc = new Payment({
@@ -6237,7 +6248,7 @@ export class BillingService {
         requestPayloadHash: idempotencyKey ? requestPayloadHash : null,
         status: "completed",
         recordedBy: userId,
-        paymentDate: new Date(),
+        paymentDate,
       });
 
       try {
@@ -6873,6 +6884,15 @@ export class BillingService {
 
       if (payment.status === "voided") {
         throw new AppError("Payment is already voided", 400);
+      }
+
+      if (payment.method === "cash") {
+        await FinanceService.assertCashBusinessDateUnlocked({
+          organizationId,
+          branchId,
+          eventDate: payment.paymentDate,
+          session,
+        });
       }
 
       const invoice = await Invoice.findOne({

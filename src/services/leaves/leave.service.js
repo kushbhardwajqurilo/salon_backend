@@ -309,10 +309,32 @@ export class LeaveService {
   async listLeaves(filter = {}, options = {}, organizationId, branchId) {
     const queryFilter = { ...filter };
     if (branchId) {
-      queryFilter.branchId = branchId;
+      const assignmentsResult =
+        typeof this.staffBranchRepo.find === "function"
+          ? await this.staffBranchRepo.find(
+              { branchId, isActive: true },
+              { all: true, select: "staffId" },
+              organizationId,
+            )
+          : null;
+      const branchStaffIds = (assignmentsResult?.data || [])
+        .map((assignment) => assignment.staffId)
+        .filter(Boolean);
+
+      if (branchStaffIds.length > 0) {
+        queryFilter.$and = [
+          ...(queryFilter.$and || []),
+          { $or: [{ branchId }, { staffId: { $in: branchStaffIds } }] },
+        ];
+      } else {
+        queryFilter.branchId = branchId;
+      }
     }
 
-    const populate = options.populate || [{ path: "staffId", select: "name" }];
+    const populate = options.populate || [
+      { path: "staffId", select: "name" },
+      { path: "branchId", select: "name" },
+    ];
     const result = await this.leaveRepo.find(
       queryFilter,
       {
@@ -330,11 +352,12 @@ export class LeaveService {
   }
 
   async getLeaveById(id, organizationId, branchId) {
-    //
     const leave = await this.leaveRepo.findById(
       id,
       organizationId,
       [
+        { path: "staffId", select: "name" },
+        { path: "branchId", select: "name" },
         { path: "submittedBy", select: "name" },
         { path: "cancelledBy", select: "name" },
       ],
@@ -344,7 +367,7 @@ export class LeaveService {
       throw new AppError("Leave not found", 404);
     }
 
-    this.assertLeaveBranchVisibility(leave, branchId);
+    await this.assertLeaveBranchVisibility(leave, branchId, organizationId);
     return this.toLeaveDTO(leave);
   }
 
@@ -365,7 +388,7 @@ export class LeaveService {
           throw new AppError("Leave not found", 404);
         }
 
-        this.assertLeaveBranchVisibility(leave, branchId);
+        await this.assertLeaveBranchVisibility(leave, branchId, organizationId);
         this.assertPendingStatus(leave, "Only pending leaves can be updated");
 
         const actorUser = await this.getActorUser(
@@ -466,20 +489,13 @@ export class LeaveService {
               leaveCode: updatedLeave.leaveCode,
               updatedFields,
             },
-            branchId: updatedLeave.branchId,
+              branchId: updatedLeave.branchId,
+              actorId,
+            },
+            organizationId,
             actorId,
-          },
-          organizationId,
-          actorId,
-          session,
-        );
-
-        await emitLeaveStatusOutboxEvent({
-          eventType: "leave.approved",
-          leave: updatedLeave,
-          organizationId,
-          session,
-        });
+            session,
+          );
 
         return this.toLeaveDTO(updatedLeave);
       });
@@ -503,7 +519,7 @@ export class LeaveService {
       throw new AppError("Leave not found", 404);
     }
 
-    this.assertLeaveBranchVisibility(leave, branchId);
+    await this.assertLeaveBranchVisibility(leave, branchId, organizationId);
 
     let startAt = leave.startAt;
     let endAt = leave.endAt;
@@ -532,6 +548,7 @@ export class LeaveService {
 
     const conflictingAppointments = await Appointment.find(conflictFilter)
       .populate("customerId", "name")
+      .populate("branchId", "name")
       .sort({ startAt: 1 })
       .lean()
       .exec();
@@ -540,6 +557,8 @@ export class LeaveService {
       id: apt._id.toString(),
       appointmentCode: apt.appointmentCode,
       customerName: apt.customerId?.name || "Walk-in Customer",
+      branchId: normalizeId(apt.branchId),
+      branchName: apt.branchId?.name ?? null,
       serviceNames: (apt.services || []).map((s) => s.name),
       startTime: apt.startTime,
       endTime: apt.endTime,
@@ -615,6 +634,7 @@ export class LeaveService {
 
         const conflictingAppointments = await Appointment.find(conflictFilter)
           .populate("customerId", "name")
+          .populate("branchId", "name")
           .session(session)
           .lean()
           .exec();
@@ -624,6 +644,8 @@ export class LeaveService {
             id: apt._id.toString(),
             appointmentCode: apt.appointmentCode,
             customerName: apt.customerId?.name || "Walk-in Customer",
+            branchId: normalizeId(apt.branchId),
+            branchName: apt.branchId?.name ?? null,
             serviceNames: (apt.services || []).map((s) => s.name),
             startTime: apt.startTime,
             endTime: apt.endTime,
@@ -822,7 +844,7 @@ export class LeaveService {
         );
 
         await emitLeaveStatusOutboxEvent({
-          eventType: "leave.approved",
+          eventType: "leave.rejected",
           leave: updatedLeave,
           organizationId,
           session,
@@ -934,7 +956,7 @@ export class LeaveService {
         );
 
         await emitLeaveStatusOutboxEvent({
-          eventType: "leave.approved",
+          eventType: "leave.cancelled",
           leave: updatedLeave,
           organizationId,
           session,
@@ -1112,13 +1134,27 @@ export class LeaveService {
     }
   }
 
-  assertLeaveBranchVisibility(leave, branchId) {
-    if (branchId && !isObjectIdEqual(leave.branchId, branchId)) {
-      throw new AppError(
-        "Access denied. Leave is not visible within your active branch scope.",
-        403,
-      );
+  async assertLeaveBranchVisibility(leave, branchId, organizationId = null) {
+    if (!branchId || isObjectIdEqual(leave.branchId, branchId)) {
+      return;
     }
+
+    const staffId = normalizeId(leave.staffId);
+    const orgId = organizationId ?? normalizeId(leave.organizationId);
+    if (staffId && orgId && typeof this.staffBranchRepo.findOne === "function") {
+      const assignment = await this.staffBranchRepo.findOne(
+        { staffId, branchId, isActive: true },
+        orgId,
+      );
+      if (assignment) {
+        return;
+      }
+    }
+
+    throw new AppError(
+      "Access denied. Leave is not visible within your active branch scope.",
+      403,
+    );
   }
 
   assertManagePermission(permissions) {
@@ -1150,6 +1186,7 @@ export class LeaveService {
     return {
       id: normalizeId(leave._id),
       branchId: normalizeId(leave.branchId),
+      branchName: leave.branchId?.name ?? null,
       staffId: normalizeId(leave.staffId),
       name: leave.staffId?.name ?? null,
       leaveCode: leave.leaveCode,

@@ -157,4 +157,48 @@ describe("Dashboard Accuracy & Permission Regression Tests (Unit)", () => {
     expect(attFindSpy).toHaveBeenCalled();
     expect(leaveFindSpy).toHaveBeenCalled();
   });
+
+  test("DashboardAlertsService shows org-wide pending leaves with scope=all for org-wide users, and branch/staff scoped for branch users", async () => {
+    const branchStaffId = new mongoose.Types.ObjectId();
+    jest.spyOn(StaffBranch, "find").mockReturnValue({
+      select: jest.fn().mockReturnValue({
+        lean: jest.fn().mockResolvedValue([{ staffId: branchStaffId }]),
+      }),
+    });
+    const leaveCountSpy = jest.spyOn(Leave, "countDocuments").mockResolvedValue(2);
+
+    const alertsService = new DashboardAlertsService();
+
+    // Org-wide user (Owner) viewing Branch A sees all org pending leaves & gets /leaves?status=pending&scope=all
+    const ownerRes = await alertsService.getAlerts(
+      orgId,
+      branchA,
+      ["employees.leaves.view"],
+      { hasOrgWideAccess: true }
+    );
+    expect(leaveCountSpy).toHaveBeenNthCalledWith(1, {
+      organizationId: new mongoose.Types.ObjectId(orgId),
+      status: "pending",
+      isDeleted: { $ne: true },
+    });
+    expect(ownerRes.alerts[0].targetUrl).toBe("/leaves?status=pending&scope=all");
+
+    // Branch-scoped manager sees pending leaves for branchA or staff assigned to branchA
+    const managerRes = await alertsService.getAlerts(
+      orgId,
+      branchA,
+      ["employees.leaves.view"],
+      { hasOrgWideAccess: false }
+    );
+    expect(leaveCountSpy).toHaveBeenNthCalledWith(2, {
+      organizationId: new mongoose.Types.ObjectId(orgId),
+      status: "pending",
+      isDeleted: { $ne: true },
+      $or: [
+        { branchId: new mongoose.Types.ObjectId(branchA) },
+        { staffId: { $in: [branchStaffId] } },
+      ],
+    });
+    expect(managerRes.alerts[0].targetUrl).toBe("/leaves?status=pending");
+  });
 });

@@ -16,12 +16,78 @@ router.use(authenticate);
 router.use(requireOrganizationScope);
 
 // ==========================================
+// Main Cash Register Operations
+// ==========================================
+const requireRegisterView = authorize(["finance.view", "finance.cash_register.view"]);
+
+router.get(
+  "/cash-register/status",
+  requireActiveBranch,
+  requireRegisterView,
+  validate(financeValidation.cashRegisterStatusQuerySchema),
+  financeController.getCashRegisterStatus
+);
+
+router.post(
+  "/cash-register/initialize",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.edit"),
+  validate(financeValidation.initializeCashRegisterSchema),
+  financeController.initializeCashRegister
+);
+
+router.post(
+  "/cash-register/open",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.create"),
+  validate(financeValidation.openCashRegisterSchema),
+  financeController.openCashRegister
+);
+
+router.post(
+  "/cash-register/movements",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.create"),
+  validate(financeValidation.createCashMovementSchema),
+  financeController.recordCashMovement
+);
+
+router.get(
+  "/cash-register/movements",
+  requireActiveBranch,
+  requireRegisterView,
+  validate(financeValidation.listCashMovementsQuerySchema),
+  financeController.listCashMovements
+);
+
+router.post(
+  "/cash-register/movements/:movementId/confirm-receiver",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.edit"),
+  validate(financeValidation.confirmCashMovementReceiverSchema),
+  financeController.confirmCashMovementReceiver
+);
+
+router.post(
+  "/cash-register/close",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.create"),
+  validate(financeValidation.submitCashRegisterCloseSchema),
+  financeController.submitCashRegisterClose
+);
+
+// ==========================================
 // Day-End Register Closures
 // ==========================================
 router.get(
   "/day-closure/system-totals",
   requireActiveBranch,
-  authorize("finance.view"),
+  requireRegisterView,
   validate(financeValidation.getSystemTotalsQuerySchema),
   financeController.getSystemTotals
 );
@@ -29,6 +95,7 @@ router.get(
 router.post(
   "/day-closure",
   requireActiveBranch,
+  requireRegisterView,
   authorize("finance.create"),
   validate(financeValidation.submitDayClosureSchema),
   financeController.submitDayClosure
@@ -37,22 +104,50 @@ router.post(
 router.patch(
   "/day-closure/:id/approve",
   requireActiveBranch,
+  requireRegisterView,
   authorize("finance.edit"),
   validate(financeValidation.approveDayClosureSchema),
   financeController.approveDayClosure
 );
 
+router.post(
+  "/day-closure/:id/return-for-correction",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.edit"),
+  validate(financeValidation.returnForCorrectionSchema),
+  financeController.returnForCorrection
+);
+
+router.post(
+  "/day-closure/:id/reopen",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.edit"),
+  validate(financeValidation.reopenDayClosureSchema),
+  financeController.reopenDayClosure
+);
+
+router.post(
+  "/day-closure/:id/resolve-drift",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.edit"),
+  validate(financeValidation.resolveCarryForwardDriftSchema),
+  financeController.resolveCarryForwardDrift
+);
+
 router.get(
   "/day-closure/:id",
   requireBranchScope,
-  authorize("finance.view"),
+  requireRegisterView,
   financeController.getDayClosureById
 );
 
 router.get(
   "/day-closure",
   requireBranchScope,
-  authorize("finance.view"),
+  requireRegisterView,
   validate(financeValidation.listDayClosuresQuerySchema),
   financeController.listDayClosures
 );

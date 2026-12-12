@@ -11,6 +11,7 @@ import { loyaltyService } from "../loyalty/loyalty.service.js";
 import { subscriptionService } from "../subscriptions/subscription.service.js";
 import { settlementFulfillmentEventService } from "../incentives/settlementFulfillmentEvent.service.js";
 import { computeBenefitAccountingForInvoice } from "./benefitAccounting.service.js";
+import { FinanceService } from "../finance/finance.service.js";
 import { AppError } from "../../utils/errors.js";
 
 const SUPPORTED_REFUND_METHODS = ["cash", "card", "upi", "other"];
@@ -710,7 +711,18 @@ class RefundService {
           );
         }
 
-        const paymentNumber = `PAY-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${crypto
+        const effectiveRefundMethod = payload?.refundMethod || refundCase.refundMethod;
+        const paymentDate = new Date();
+        if (effectiveRefundMethod === "cash") {
+          await FinanceService.assertCashBusinessDateUnlocked({
+            organizationId,
+            branchId: refundCase.branchId,
+            eventDate: paymentDate,
+            session,
+          });
+        }
+
+        const paymentNumber = `PAY-${paymentDate.toISOString().slice(0, 10).replace(/-/g, "")}-${crypto
           .randomBytes(3)
           .toString("hex")
           .toUpperCase()}`;
@@ -725,13 +737,13 @@ class RefundService {
               paymentNumber,
               amount: -(settleAmountPaise / 100),
               type: "refund",
-              method: payload?.refundMethod || refundCase.refundMethod,
+              method: effectiveRefundMethod,
               referenceNote:
                 payload?.referenceNote ||
                 `Manual refund settlement for ${refundCase.refundNumber}`,
               status: "completed",
               recordedBy: userId,
-              paymentDate: new Date(),
+              paymentDate,
               idempotencyKey: `REFUND_CASE_SETTLE:${refundCase._id}`,
               isManualRefundRecord: true,
               refundCaseId: refundCase._id,

@@ -462,6 +462,12 @@ export const CANONICAL_PERMISSIONS = [
     description: "Access corporate cash flow logs, net profits, and consolidated tax ledgers."
   },
   {
+    name: "finance.cash_register.view",
+    module: "Finance",
+    action: "View Cash Register",
+    description: "View active branch Main Cash Register status, daily cash movements, and branch closure history."
+  },
+  {
     name: "finance.create",
     module: "Finance",
     action: "Submit Day Closure",

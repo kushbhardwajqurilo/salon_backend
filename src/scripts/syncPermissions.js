@@ -94,7 +94,7 @@ export const syncPermissionsLogic = async () => {
    - Unchanged: ${unchangedCount}`);
 
   // 2. Synchronize Owner Role permissions
-  let ownerRole = await Role.findOne({ name: "owner" });
+  let ownerRole = await Role.findOne({ name: "owner", isSystem: true });
   if (!ownerRole) {
     logger.warn("Owner role not found in database. Creating a new one...");
     ownerRole = await Role.create({
@@ -108,8 +108,10 @@ export const syncPermissionsLogic = async () => {
   }
 
   // Assign ALL and ONLY canonical registry permission IDs
-  ownerRole.permissions = canonicalPermissionIds;
-  await ownerRole.save();
+  await Role.updateOne(
+    { _id: ownerRole._id },
+    { $set: { permissions: canonicalPermissionIds, isSystem: true } }
+  );
   logger.info(
     `Owner role updated with exactly ${canonicalPermissionIds.length} canonical permissions.`,
   );
@@ -169,8 +171,9 @@ export const syncPermissionsLogic = async () => {
     "expenses.create",
     "expenses.update",
     "expenses.delete",
-    // Finance (Manager day closures, transactions, audit, and view)
+    // Finance (Manager day closures, cash register, transactions, audit, and view)
     "finance.view",
+    "finance.cash_register.view",
     "finance.create",
     "finance.edit",
     "finance.transactions.view",

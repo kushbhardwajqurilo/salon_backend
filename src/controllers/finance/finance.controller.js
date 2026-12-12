@@ -2,8 +2,264 @@ import { FinanceService } from "../../services/finance/finance.service.js";
 import { asyncHandler, AppError } from "../../utils/errors.js";
 import { AuditLogService, extractAuditContext } from "../../services/audit/auditLog.service.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
+import { hasUserPermission } from "../../middleware/rbac.js";
 
 const auditLogService = new AuditLogService();
+
+export const getCashRegisterStatus = asyncHandler(async (req, res) => {
+  const result = await FinanceService.getCashRegisterStatus(
+    req.organizationId,
+    req.branchId,
+    req.query.businessDate
+  );
+  res.status(200).json({ success: true, data: result });
+});
+
+export const initializeCashRegister = asyncHandler(async (req, res) => {
+  const { closure, isIdempotentReplay } = await FinanceService.initializeCashRegister(
+    req.organizationId,
+    req.branchId,
+    req.user._id,
+    req.body
+  );
+  if (!isIdempotentReplay) {
+    await auditLogService.createAuditLog(
+      {
+        action: AUDIT_ACTIONS.CASH_REGISTER_INITIALIZED,
+        entityType: "DayClosure",
+        entityId: closure._id || closure.id,
+        branchId: req.branchId,
+        description: `Main Cash Register initialized for ${req.body.businessDate}`,
+        ...extractAuditContext(req),
+        metadata: {
+          businessDate: req.body.businessDate,
+          initialOpeningCashPaise: req.body.initialOpeningCashPaise,
+          notes: req.body.notes || "",
+        },
+      },
+      req.organizationId,
+      req.user._id
+    );
+  }
+  res.status(isIdempotentReplay ? 200 : 201).json({
+    success: true,
+    data: closure,
+    isIdempotentReplay,
+  });
+});
+
+export const openCashRegister = asyncHandler(async (req, res) => {
+  const { closure, isIdempotentReplay } = await FinanceService.openCashRegister(
+    req.organizationId,
+    req.branchId,
+    req.user,
+    req.body
+  );
+  if (!isIdempotentReplay) {
+    await auditLogService.createAuditLog(
+      {
+        action: AUDIT_ACTIONS.CASH_REGISTER_OPENED,
+        entityType: "DayClosure",
+        entityId: closure._id || closure.id,
+        branchId: req.branchId,
+        description: `Main Cash Register opened for ${req.body.businessDate}`,
+        ...extractAuditContext(req),
+        metadata: {
+          businessDate: req.body.businessDate,
+          opening: closure.opening,
+        },
+      },
+      req.organizationId,
+      req.user._id
+    );
+  }
+  res.status(isIdempotentReplay ? 200 : 201).json({
+    success: true,
+    data: closure,
+    isIdempotentReplay,
+  });
+});
+
+export const recordCashMovement = asyncHandler(async (req, res) => {
+  const { movement, isIdempotentReplay } = await FinanceService.recordCashMovement(
+    req.organizationId,
+    req.branchId,
+    req.user._id,
+    req.body
+  );
+  if (!isIdempotentReplay) {
+    await auditLogService.createAuditLog(
+      {
+        action: AUDIT_ACTIONS.CASH_MOVEMENT_RECORDED,
+        entityType: "CashRegisterMovement",
+        entityId: movement._id || movement.id,
+        branchId: req.branchId,
+        description: `Cash register movement (${movement.type}) recorded to ${movement.destination}`,
+        ...extractAuditContext(req),
+        metadata: {
+          businessDate: movement.businessDate,
+          type: movement.type,
+          amountPaise: movement.amountPaise,
+          destination: movement.destination,
+          reason: movement.reason,
+          referenceNumber: movement.referenceNumber,
+          receiverConfirmation: movement.receiverConfirmation,
+        },
+      },
+      req.organizationId,
+      req.user._id
+    );
+  }
+  res.status(isIdempotentReplay ? 200 : 201).json({
+    success: true,
+    data: movement,
+    isIdempotentReplay,
+  });
+});
+
+export const listCashMovements = asyncHandler(async (req, res) => {
+  const result = await FinanceService.listCashMovements(
+    req.organizationId,
+    req.branchId,
+    req.query.businessDate
+  );
+  res.status(200).json({ success: true, data: result });
+});
+
+export const confirmCashMovementReceiver = asyncHandler(async (req, res) => {
+  const result = await FinanceService.confirmCashMovementReceiver(
+    req.organizationId,
+    req.branchId,
+    req.params.movementId,
+    req.user._id,
+    req.body
+  );
+  res.status(result.isIdempotentReplay ? 200 : 201).json({
+    success: true,
+    data: result.movement,
+    isIdempotentReplay: result.isIdempotentReplay,
+  });
+});
+
+export const submitCashRegisterClose = asyncHandler(async (req, res) => {
+  const { closure, isIdempotentReplay } =
+    await FinanceService.submitCashRegisterClose(
+      req.organizationId,
+      req.branchId,
+      req.user._id,
+      req.body
+    );
+  if (!isIdempotentReplay) {
+    await auditLogService.createAuditLog(
+      {
+        action: AUDIT_ACTIONS.CASH_REGISTER_CLOSED,
+        entityType: "DayClosure",
+        entityId: closure._id || closure.id,
+        branchId: req.branchId,
+        description: `Main Cash Register closure submitted for ${req.body.businessDate}`,
+        ...extractAuditContext(req),
+        metadata: {
+          businessDate: req.body.businessDate,
+          cashRegisterSummary: closure.cashRegisterSummary,
+          discrepancy: closure.discrepancy,
+          isResubmission: Boolean(closure.revisionHistory?.length),
+        },
+      },
+      req.organizationId,
+      req.user._id
+    );
+  }
+  res.status(isIdempotentReplay ? 200 : 201).json({
+    success: true,
+    data: closure,
+    isIdempotentReplay,
+  });
+});
+
+export const returnForCorrection = asyncHandler(async (req, res) => {
+  const { closure, previousSnapshot } =
+    await FinanceService.returnForCorrection(
+      req.organizationId,
+      req.params.id,
+      req.branchId,
+      req.user._id,
+      req.body.reason
+    );
+  await auditLogService.createAuditLog(
+    {
+      action: AUDIT_ACTIONS.CASH_CLOSURE_RETURNED_FOR_CORRECTION,
+      entityType: "DayClosure",
+      entityId: req.params.id,
+      branchId: closure.branchId || req.branchId,
+      description: `Submitted day closure returned for correction`,
+      ...extractAuditContext(req),
+      metadata: {
+        businessDate: closure.businessDate,
+        reason: req.body.reason,
+        previousSnapshot,
+      },
+    },
+    req.organizationId,
+    req.user._id
+  );
+  res.status(200).json({ success: true, data: closure });
+});
+
+export const reopenDayClosure = asyncHandler(async (req, res) => {
+  const { closure, previousSnapshot } =
+    await FinanceService.reopenDayClosure(
+      req.organizationId,
+      req.params.id,
+      req.branchId,
+      req.user._id,
+      req.body.reason
+    );
+  await auditLogService.createAuditLog(
+    {
+      action: AUDIT_ACTIONS.CASH_REGISTER_REOPENED,
+      entityType: "DayClosure",
+      entityId: req.params.id,
+      branchId: closure.branchId || req.branchId,
+      description: `Approved day closure reopened for audited correction`,
+      ...extractAuditContext(req),
+      metadata: {
+        businessDate: closure.businessDate,
+        reason: req.body.reason,
+        previousSnapshot,
+      },
+    },
+    req.organizationId,
+    req.user._id
+  );
+  res.status(200).json({ success: true, data: closure });
+});
+
+export const resolveCarryForwardDrift = asyncHandler(async (req, res) => {
+  const closure = await FinanceService.resolveCarryForwardDrift(
+    req.organizationId,
+    req.params.id,
+    req.branchId,
+    req.user._id,
+    req.body.resolutionNote
+  );
+  await auditLogService.createAuditLog(
+    {
+      action: AUDIT_ACTIONS.CARRY_FORWARD_DRIFT_RESOLVED,
+      entityType: "DayClosure",
+      entityId: req.params.id,
+      branchId: closure.branchId || req.branchId,
+      description: `Carry-forward drift resolved for ${closure.businessDate}`,
+      ...extractAuditContext(req),
+      metadata: {
+        businessDate: closure.businessDate,
+        carryForwardDrift: closure.carryForwardDrift,
+      },
+    },
+    req.organizationId,
+    req.user._id
+  );
+  res.status(200).json({ success: true, data: closure });
+});
 
 export const getSystemTotals = asyncHandler(async (req, res) => {
   const organizationId = req.organizationId;
@@ -65,7 +321,11 @@ export const approveDayClosure = asyncHandler(async (req, res) => {
       branchId: result?.branchId || branchId || null,
       description: `Day closure approved and reconciled`,
       ...extractAuditContext(req),
-      metadata: { managerNotes },
+      metadata: {
+        managerNotes,
+        cashRegisterSummary: result?.cashRegisterSummary || null,
+        reopenCount: result?.revisionHistory?.length || 0,
+      },
     },
     organizationId,
     req.user._id
@@ -76,6 +336,10 @@ export const approveDayClosure = asyncHandler(async (req, res) => {
 export const listDayClosures = asyncHandler(async (req, res) => {
   const organizationId = req.organizationId;
   const branchId = req.branchId;
+
+  if (!branchId && !(await hasUserPermission(req.user, "finance.view"))) {
+    throw new AppError("Active branch selection (X-Branch-Id) is required.", 400);
+  }
 
   const result = await FinanceService.listDayClosures(
     organizationId,
@@ -89,6 +353,10 @@ export const getDayClosureById = asyncHandler(async (req, res) => {
   const organizationId = req.organizationId;
   const branchId = req.branchId;
   const closureId = req.params.id;
+
+  if (!branchId && !(await hasUserPermission(req.user, "finance.view"))) {
+    throw new AppError("Active branch selection (X-Branch-Id) is required.", 400);
+  }
 
   const result = await FinanceService.getDayClosureById(
     organizationId,
