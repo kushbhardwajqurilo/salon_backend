@@ -230,6 +230,9 @@ describe("Subscription Sale Branch Resolution Regression Tests", () => {
     await Customer.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.disconnect();
   });
 

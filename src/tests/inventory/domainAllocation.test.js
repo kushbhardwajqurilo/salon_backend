@@ -114,6 +114,9 @@ describe("Manager-Controlled Stock Domain Allocation & Legacy Stock Isolation Su
     await Product.deleteMany({ organizationId: orgId });
     await StockBalance.deleteMany({ organizationId: orgId });
     await StockMovement.deleteMany({ organizationId: orgId });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
   });
 
   it("1. Verifies that legacy stock for a 'both' product starts unallocated and CANNOT be sold or consumed", async () => {

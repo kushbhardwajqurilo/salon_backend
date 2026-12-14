@@ -24,6 +24,9 @@ describe("Permissions Synchronization Integration Tests (Modern Canonical Suite)
     await Permission.deleteMany({});
     await Role.deleteMany({});
     await User.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   }, 30000);
 

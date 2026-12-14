@@ -133,6 +133,9 @@ describe("Multi-Beneficiary Membership Purchase & Lifecycle Integration", () => 
     await Customer.deleteMany({ organizationId: orgId });
     await Branch.deleteMany({ organizationId: orgId });
     await Organization.deleteOne({ _id: orgId });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.disconnect();
   });
 

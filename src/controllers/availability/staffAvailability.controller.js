@@ -28,6 +28,52 @@ const parseServiceIds = (param) => {
   return [];
 };
 
+const stripStaffContactDetails = (result) => {
+  const strip = (evaluation) => {
+    if (!evaluation?.staff || typeof evaluation.staff !== "object") return evaluation;
+    const { id, name, designation } = evaluation.staff;
+    return { ...evaluation, staff: { id, name, designation } };
+  };
+
+  if (Array.isArray(result?.staff)) {
+    return { ...result, staff: result.staff.map(strip) };
+  }
+  return strip(result);
+};
+
+const stripScheduleDetailsForCreateOnly = (result) => {
+  const strip = (evaluation) => {
+    if (!evaluation || typeof evaluation !== "object") return evaluation;
+    return {
+      staffId: evaluation.staffId,
+      branchId: evaluation.branchId,
+      date: evaluation.date,
+      startAt: evaluation.startAt,
+      endAt: evaluation.endAt,
+      status: evaluation.status,
+      isAvailable: evaluation.isAvailable,
+      staff: evaluation.staff
+        ? {
+            id: evaluation.staff.id,
+            name: evaluation.staff.name,
+            designation: evaluation.staff.designation,
+          }
+        : null,
+      branch: evaluation.branch
+        ? {
+            id: evaluation.branch.id,
+            name: evaluation.branch.name,
+          }
+        : null,
+    };
+  };
+
+  if (Array.isArray(result?.staff)) {
+    return { ...result, staff: result.staff.map(strip) };
+  }
+  return strip(result);
+};
+
 /**
  * GET /api/v1/appointments/availability/staff
  * Lookup staff availability for appointment booking/rescheduling
@@ -49,6 +95,10 @@ export const getStaffAvailability = asyncHandler(async (req, res) => {
     req.headers["x-branch-id"] ||
     req.headers["X-Branch-Id"] ||
     req.branchId;
+
+  const canViewAvailability = (req.user?.permissions || []).includes(
+    "appointments.view",
+  );
 
   if (!branchId || branchId === "all") {
     // If "all" and org-wide access, can find available staff across all branches
@@ -84,7 +134,16 @@ export const getStaffAvailability = asyncHandler(async (req, res) => {
       excludeAppointmentId,
     });
 
-    return sendResponse(res, 200, "Staff availability evaluated", result);
+    const responseData = canViewAvailability
+      ? stripStaffContactDetails(result)
+      : stripScheduleDetailsForCreateOnly(stripStaffContactDetails(result));
+
+    return sendResponse(
+      res,
+      200,
+      "Staff availability evaluated",
+      responseData,
+    );
   }
 
   // Batch evaluation for all assigned staff in target branch
@@ -99,7 +158,16 @@ export const getStaffAvailability = asyncHandler(async (req, res) => {
     excludeAppointmentId,
   });
 
-  return sendResponse(res, 200, "Available staff retrieved successfully", result);
+  const responseData = canViewAvailability
+    ? stripStaffContactDetails(result)
+    : stripScheduleDetailsForCreateOnly(stripStaffContactDetails(result));
+
+  return sendResponse(
+    res,
+    200,
+    "Available staff retrieved successfully",
+    responseData,
+  );
 });
 
 /**
@@ -122,6 +190,13 @@ export const getCalendarAvailability = asyncHandler(async (req, res) => {
     req.branchId;
 
   // Authorization check
+  if (branchId === "all" && req.user?.hasOrgWideAccess !== true) {
+    throw new AppError(
+      "Access denied. All-branches availability requires organization-wide branch access.",
+      403,
+    );
+  }
+
   if (branchId && branchId !== "all") {
     const { hasOrgWideAccess, branchAccess } = req.user || {};
     const isAuthorized =
@@ -141,6 +216,7 @@ export const getCalendarAvailability = asyncHandler(async (req, res) => {
     startDate,
     endDate,
     staffId,
+    hasOrgWideAccess: req.user?.hasOrgWideAccess === true,
   });
 
   return sendResponse(res, 200, "Calendar staff availability retrieved", result);

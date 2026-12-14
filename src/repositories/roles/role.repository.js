@@ -28,6 +28,14 @@ export class RoleRepository extends BaseRepository {
     return this.find(filter, options, ["permissions"]);
   }
 
+  async findAssignableRolesForOrganization(organizationId) {
+    return this.find(
+      { organizationId, isSystem: false },
+      { limit: "all" },
+      ["permissions"],
+    );
+  }
+
   async findRoleByIdAndOrg(roleId, organizationId) {
     const filter = {
       _id: roleId,

@@ -27,7 +27,9 @@ export const createPermission = asyncHandler(async (req, res) => {
 });
 
 export const listPermissions = asyncHandler(async (req, res) => {
-  const result = await permissionService.listPermissions(req.query);
+  const result = await permissionService.listPermissions(req.query, {
+    organizationId: req.organizationId,
+  });
   return sendResponse(res, 200, "Permissions retrieved successfully", result.data, result.meta);
 });
 

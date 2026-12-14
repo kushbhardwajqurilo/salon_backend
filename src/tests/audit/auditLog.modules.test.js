@@ -54,6 +54,9 @@ describe("Audit Logging Across ERP Modules (Persisted AuditLog Verification)", (
 
   afterAll(async () => {
     await AuditLog.collection.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.disconnect();
   });
 

@@ -1230,8 +1230,15 @@ export class StaffAvailabilityService {
     startDate,
     endDate,
     staffId = null,
+    hasOrgWideAccess = false,
   }) {
     const isAllBranches = !branchId || branchId === "all";
+    if (isAllBranches && hasOrgWideAccess !== true) {
+      throw new AppError(
+        "Access denied. All-branches availability requires organization-wide branch access.",
+        403,
+      );
+    }
     let branches = [];
     if (isAllBranches) {
       branches = await Branch.find({ organizationId, isActive: true }).lean();

@@ -13,6 +13,10 @@ import { emailQueue } from "../../queues/client.js";
 import { logger } from "../../utils/logger.js";
 
 import { assertCanManageBranches } from "../../utils/branchAuthorization.js";
+import {
+  assertCanDelegateRole,
+  canDelegateRole,
+} from "../../utils/roleDelegation.js";
 import { validateUserUpdate } from "../../utils/userValidation.js";
 import { AuditLogService, extractAuditContext } from "../../services/audit/auditLog.service.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
@@ -60,6 +64,35 @@ export const getUserById = asyncHandler(async (req, res) => {
     "User retrieved successfully",
     toUserResponseDTO(user),
   );
+});
+
+export const listAssignableRoles = asyncHandler(async (req, res) => {
+  const organizationId = req.organizationId;
+  const callerPermissions = req.user?.permissions;
+
+  if (!organizationId) {
+    throw new AppError("Organization scope context missing", 400);
+  }
+  if (!Array.isArray(callerPermissions) || callerPermissions.length === 0) {
+    throw new AppError("Access denied. You cannot delegate roles.", 403);
+  }
+
+  const result =
+    await roleRepo.findAssignableRolesForOrganization(organizationId);
+  const roles = result.data
+    .filter(
+      (role) =>
+        role.organizationId?.toString() === organizationId.toString() &&
+        role.isSystem !== true &&
+        canDelegateRole(callerPermissions, role.permissions),
+    )
+    .map((role) => ({
+      id: role._id.toString(),
+      name: role.name,
+      description: role.description || "",
+    }));
+
+  return sendResponse(res, 200, "Assignable roles listed successfully", roles);
 });
 
 export const createUser = asyncHandler(async (req, res) => {
@@ -136,32 +169,8 @@ export const createUser = asyncHandler(async (req, res) => {
     throw new AppError("Role not found", 404);
   }
 
-  // 4. Role delegation guard (Owner / org-wide access users inherently have all permissions)
-  const isOwner =
-    req.user.role?.toLowerCase() === "owner" || req.user.hasOrgWideAccess;
-
-  if (!isOwner) {
-    const adminRoleObj = await roleRepo.findByNameInOrg(
-      req.user.role.toLowerCase(),
-      organizationId,
-    );
-    if (adminRoleObj && adminRoleObj.populate) {
-      await adminRoleObj.populate("permissions");
-    }
-    const adminPermissions = adminRoleObj
-      ? adminRoleObj.permissions.map((p) => p.name)
-      : [];
-    const targetPermissions = role.permissions.map((p) => p.name);
-    const hasAllPermissions = targetPermissions.every((p) =>
-      adminPermissions.includes(p),
-    );
-    if (!hasAllPermissions) {
-      throw new AppError(
-        "Access denied. You cannot assign a role with permissions you do not possess.",
-        403,
-      );
-    }
-  }
+  // Role permission delegation is independent of branch/org-wide scope.
+  assertCanDelegateRole(req.user, role);
 
   // 5. Generate temporary password
   const tempPassword = crypto.randomBytes(8).toString("hex");
@@ -278,31 +287,8 @@ export const updateUser = asyncHandler(async (req, res) => {
       throw new AppError("Role not found", 404);
     }
 
-    const isOwner =
-      req.user.role?.toLowerCase() === "owner" || req.user.hasOrgWideAccess;
-
-    if (!isOwner) {
-      const adminRoleObj = await roleRepo.findByNameInOrg(
-        req.user.role.toLowerCase(),
-        organizationId,
-      );
-      if (adminRoleObj && adminRoleObj.populate) {
-        await adminRoleObj.populate("permissions");
-      }
-      const adminPermissions = adminRoleObj
-        ? adminRoleObj.permissions.map((p) => p.name)
-        : [];
-      const targetPermissions = role.permissions.map((p) => p.name);
-      const hasAllPermissions = targetPermissions.every((p) =>
-        adminPermissions.includes(p),
-      );
-      if (!hasAllPermissions) {
-        throw new AppError(
-          "Access denied. You cannot assign a role with permissions you do not possess.",
-          403,
-        );
-      }
-    }
+    // Role permission delegation is independent of branch/org-wide scope.
+    assertCanDelegateRole(req.user, role);
     updateData.role = roleId;
   }
 

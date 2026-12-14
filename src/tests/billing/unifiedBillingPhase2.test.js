@@ -234,6 +234,9 @@ describe("Phase 2: Unified Billing Engine & Same-Appointment Upsell Suite", () =
     await User.deleteMany({ organizationId: { $in: [orgId, foreignOrgId] } });
     await Role.deleteMany({ organizationId: { $in: [orgId, foreignOrgId] } });
     await Organization.deleteMany({ _id: { $in: [orgId, foreignOrgId] } });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
   });
 
   describe("1. 4-in-1 Unified Invoice Creation & Authoritative Price Resolution", () => {

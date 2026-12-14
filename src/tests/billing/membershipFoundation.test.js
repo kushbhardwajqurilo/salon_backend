@@ -63,6 +63,9 @@ describe("Phase 1: Membership Foundation & Unified Invoice Schema Groundwork", (
     await Customer.deleteMany({ organizationId: { $in: [orgId, foreignOrgId] } });
     await Branch.deleteMany({ organizationId: { $in: [orgId, foreignOrgId] } });
     await Organization.deleteMany({ _id: { $in: [orgId, foreignOrgId] } });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
   });
 
   describe("1. MembershipPlan Model Validation & Constraints", () => {

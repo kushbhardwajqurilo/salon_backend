@@ -478,6 +478,9 @@ describe("Stage 4 — Incentive Calculation & Evaluation Engine Suite", () => {
     await IncentiveScheme.deleteMany({});
     await IncentiveLedger.deleteMany({});
     await Staff.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 });

@@ -168,6 +168,9 @@ describe("Walk-in Service Single Selection & Subscription Deduction/Reversal Lif
       await Branch.deleteMany({ organizationId: orgId });
       await Organization.deleteMany({ _id: orgId });
     }
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

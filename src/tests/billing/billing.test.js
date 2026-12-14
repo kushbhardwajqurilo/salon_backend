@@ -68,6 +68,9 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
     await Branch.deleteMany({});
     await Organization.deleteMany({});
     await AuditLog.collection.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 
@@ -1042,6 +1045,48 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
     expect(res.body.message).toMatch(/(Please select a Branch|branchId .* is required for this mutation)/);
   });
 
+  it("requires payments.receive even when the caller has billing.checkout", async () => {
+    const checkoutPermission = await Permission.findOne({
+      name: "billing.checkout",
+    });
+    const checkoutOnlyRole = await Role.create({
+      name: `checkout_only_${Date.now()}_${Math.random()}`,
+      organizationId: orgAId,
+      permissions: [checkoutPermission._id],
+    });
+    const checkoutOnlyUser = await User.create({
+      name: "Checkout Only User",
+      username: `checkout_only_${Date.now()}_${Math.random()}`,
+      email: `checkout_only_${Date.now()}@test.com`,
+      phone: `+9199966${String(Date.now()).slice(-5)}`,
+      password: "Password@123",
+      role: checkoutOnlyRole._id,
+      organizationId: orgAId,
+      status: "active",
+      hasOrgWideAccess: false,
+      branchAccess: [
+        {
+          branchId: branchA1Id,
+          branchName: "Branch A1",
+          isActive: true,
+        },
+      ],
+    });
+    const checkoutOnlyToken = jwt.sign(
+      { id: checkoutOnlyUser._id, role: "cashier" },
+      env.JWT_SECRET,
+      { expiresIn: "1h" },
+    );
+
+    const response = await request(app)
+      .post(`/api/v1/billing/invoices/${new mongoose.Types.ObjectId()}/payments`)
+      .set("Authorization", `Bearer ${checkoutOnlyToken}`)
+      .set("X-Branch-Id", branchA1Id.toString())
+      .send({ amount: 100, method: "cash" });
+
+    expect(response.status).toBe(403);
+  });
+
   it("18. RBAC and unauthenticated protection", async () => {
     const apt = await createTestAppointment();
 
@@ -1824,6 +1869,47 @@ describe("Billing / POS Module Comprehensive Test Suite", () => {
     // Verify only ONE Payment document exists in DB
     const count = await Payment.countDocuments({ idempotencyKey });
     expect(count).toBe(1);
+  });
+
+  it("30A. payment idempotency replay rejects a replay against another branch", async () => {
+    const apt = await createTestAppointment();
+    const createRes = await request(app)
+      .post("/api/v1/billing/invoices")
+      .set("Authorization", `Bearer ${ownerTokenA}`)
+      .set("X-Branch-Id", branchA1Id.toString())
+      .send({ appointmentId: apt._id.toString() });
+    expect(createRes.status).toBe(201);
+    const invoiceId = createRes.body.data._id;
+
+    await request(app)
+      .post(`/api/v1/billing/invoices/${invoiceId}/finalize`)
+      .set("Authorization", `Bearer ${ownerTokenA}`)
+      .set("X-Branch-Id", branchA1Id.toString())
+      .send();
+
+    const idempotencyKey = `cross-branch-idemp-${Date.now()}`;
+    const firstPayment = await request(app)
+      .post(`/api/v1/billing/invoices/${invoiceId}/payments`)
+      .set("Authorization", `Bearer ${ownerTokenA}`)
+      .set("X-Branch-Id", branchA1Id.toString())
+      .set("Idempotency-Key", idempotencyKey)
+      .send({ amount: 500, method: "cash" });
+    expect(firstPayment.status).toBe(201);
+
+    const crossBranchReplay = await request(app)
+      .post(`/api/v1/billing/invoices/${invoiceId}/payments`)
+      .set("Authorization", `Bearer ${ownerTokenA}`)
+      .set("X-Branch-Id", branchA2Id.toString())
+      .set("Idempotency-Key", idempotencyKey)
+      .send({ amount: 500, method: "cash" });
+
+    expect(crossBranchReplay.status).toBe(400);
+    expect(crossBranchReplay.body.message).toMatch(/invoice branch|payment branch/i);
+    expect(crossBranchReplay.body).not.toHaveProperty("data");
+
+    const invoiceAfterReplay = await Invoice.findById(invoiceId).lean();
+    expect(invoiceAfterReplay.amountPaid).toBe(firstPayment.body.data.invoice.amountPaid);
+    expect(await Payment.countDocuments({ idempotencyKey })).toBe(1);
   });
 
   it("31. payment idempotency conflict: reusing same key with different amount or method rejects with 409", async () => {

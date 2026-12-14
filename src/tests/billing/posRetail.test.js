@@ -171,6 +171,9 @@ describe("Retail POS & Unified Invoice Checkout Integration Test Suite", () => {
     await StockReservation.deleteMany({ organizationId: orgId });
     await Invoice.deleteMany({ organizationId: orgId });
     await Payment.deleteMany({ organizationId: orgId });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
   });
 
   describe("1. Walk-in Retail-Only Checkout Flow", () => {

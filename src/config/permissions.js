@@ -45,7 +45,15 @@ export const CANONICAL_PERMISSIONS = [
     name: "roles.update",
     module: "Roles & Permissions",
     action: "Update",
-    description: "Update permissions assigned to a role."
+    description: "Update permissions assigned to a role.",
+    dependencies: [
+      {
+        anyOf: ["roles.view"],
+        type: "advisory",
+        reason: "The /roles UI requires roles.view to load roles before editing; API-only updates require only roles.update.",
+        unavailableImpact: "The /roles page will not be accessible in the UI without roles.view."
+      }
+    ]
   },
   {
     name: "roles.delete",
@@ -736,4 +744,271 @@ export const PERMISSION_ALIASES = Object.freeze({
   "customers.update": ["customers.update", "customers.edit"],
   "customers.edit": ["customers.edit", "customers.update"],
 });
+
+/**
+ * Authoritative conditional dependency resolvers.
+ * Each resolver evaluates a conditionId against organization-specific context.
+ * Unresolved conditions safely return { active: null, source: "unresolved" }.
+ */
+export const CONDITION_RESOLVERS = Object.freeze({
+  subscription_completion_workflow: () => ({
+    active: true,
+    source: "route_contract",
+  }),
+  invoice_coupon_workflow: () => ({
+    active: true,
+    source: "route_contract",
+  }),
+  cash_register_operations: () => ({
+    active: true,
+    source: "route_contract",
+  }),
+});
+
+export const resolveCondition = (conditionId, context = {}) => {
+  if (!conditionId || typeof CONDITION_RESOLVERS[conditionId] !== "function") {
+    return { active: null, source: "unresolved" };
+  }
+  try {
+    const result = CONDITION_RESOLVERS[conditionId](context);
+    if (!result || typeof result.active !== "boolean") {
+      return { active: null, source: "unresolved" };
+    }
+    return { active: result.active, source: result.source || "resolver" };
+  } catch {
+    return { active: null, source: "unresolved" };
+  }
+};
+
+/**
+ * Approved permission dependency edges keyed by canonical permission name.
+ * Stored as a lookup map merged onto CANONICAL_PERMISSIONS entries at runtime
+ * so CANONICAL_PERMISSIONS remains the sole canonical registry.
+ */
+const APPROVED_DEPENDENCY_EDGES = Object.freeze({
+  "appointments.create": [
+    {
+      anyOf: ["appointments.view"],
+      type: "advisory",
+      reason: "Optional schedule visibility; booking uses scoped availability and server-side conflict validation.",
+      unavailableImpact: "Full branch appointment list is not visible."
+    },
+    {
+      anyOf: ["employees.leaves.view"],
+      type: "advisory",
+      reason: "Optional HR leave visibility; staff availability already accounts for approved leaves.",
+      unavailableImpact: "Detailed employee leave records are not visible."
+    }
+  ],
+  "appointments.assign_staff": [
+    {
+      anyOf: ["employees.view"],
+      type: "advisory",
+      reason: "Optional full staff profile visibility; staff assignment can use a scoped eligible-staff lookup.",
+      unavailableImpact: "Full employee profiles are not visible."
+    }
+  ],
+  "appointments.update_status": [
+    {
+      anyOf: ["subscriptions.redeem"],
+      type: "conditional",
+      conditionId: "subscription_completion_workflow",
+      reason: "Required only when completing an appointment using a customer subscription.",
+      unavailableImpact: "Completing appointments with subscription redemption will return 403."
+    }
+  ],
+  "billing.checkout": [
+    {
+      anyOf: ["coupons.apply"],
+      type: "conditional",
+      conditionId: "invoice_coupon_workflow",
+      reason: "Required only when applying or removing coupons on an invoice.",
+      unavailableImpact: "Coupon controls on the invoice page will be unavailable."
+    },
+    {
+      anyOf: ["payments.receive"],
+      type: "advisory",
+      reason: "Checkout does not grant payment-recording authority; recording a payment requires payments.receive.",
+      unavailableImpact: "Recording payments on finalized invoices will be unavailable."
+    }
+  ],
+  "finance.create": [
+    {
+      anyOf: ["finance.view", "finance.cash_register.view"],
+      type: "conditional",
+      conditionId: "cash_register_operations",
+      reason: "Cash-register create operations require either finance.view or finance.cash_register.view.",
+      unavailableImpact: "Cash-register open, movement, close, and day-closure actions will return 403."
+    }
+  ],
+  "finance.edit": [
+    {
+      anyOf: ["finance.view", "finance.cash_register.view"],
+      type: "conditional",
+      conditionId: "cash_register_operations",
+      reason: "Cash-register initialize and day-closure review actions require either finance.view or finance.cash_register.view.",
+      unavailableImpact: "Cash-register initialize and day-closure review actions will return 403."
+    }
+  ]
+});
+
+const CANONICAL_BY_NAME = new Map(
+  CANONICAL_PERMISSIONS.map((perm) => [perm.name, perm])
+);
+
+export const isCanonicalPermission = (permissionName) =>
+  CANONICAL_BY_NAME.has(permissionName);
+
+const getEdgesForPermission = (permissionName) => {
+  const entry = CANONICAL_BY_NAME.get(permissionName);
+  if (entry?.dependencies?.length) return entry.dependencies;
+  return APPROVED_DEPENDENCY_EDGES[permissionName] || [];
+};
+
+export const resolvePermissionDependencies = (permissionName, context = {}) => {
+  const grouped = { mandatory: [], conditional: [], advisory: [] };
+  const edges = getEdgesForPermission(permissionName);
+
+  for (const edge of edges) {
+    const resolvedAnyOf = (edge.anyOf || []).map((key) => {
+      const target = CANONICAL_BY_NAME.get(key);
+      return {
+        key,
+        name: target ? `${target.module}: ${target.action}` : key,
+      };
+    });
+
+    const descriptor = {
+      anyOf: resolvedAnyOf,
+      reason: edge.reason,
+      ...(edge.unavailableImpact ? { unavailableImpact: edge.unavailableImpact } : {}),
+    };
+
+    if (edge.type === "conditional") {
+      const evaluated = resolveCondition(edge.conditionId, context);
+      grouped.conditional.push({
+        ...descriptor,
+        conditionId: edge.conditionId,
+        conditionActive: evaluated.active,
+        conditionSource: evaluated.source,
+      });
+    } else if (edge.type === "mandatory") {
+      grouped.mandatory.push(descriptor);
+    } else {
+      grouped.advisory.push(descriptor);
+    }
+  }
+
+  return grouped;
+};
+
+export const validateDependencyRegistry = () => {
+  const errors = [];
+  const validTypes = new Set(["mandatory", "conditional", "advisory"]);
+
+  for (const perm of CANONICAL_PERMISSIONS) {
+    const edges = getEdgesForPermission(perm.name);
+    const seenEdges = new Set();
+
+    for (const edge of edges) {
+      if (!validTypes.has(edge.type)) {
+        errors.push(`Invalid dependency type '${edge.type}' on '${perm.name}'`);
+      }
+      if (!Array.isArray(edge.anyOf) || edge.anyOf.length === 0) {
+        errors.push(`Empty anyOf on '${perm.name}'`);
+        continue;
+      }
+      if (edge.type === "conditional" && !CONDITION_RESOLVERS[edge.conditionId]) {
+        errors.push(`Unregistered conditionId '${edge.conditionId}' on '${perm.name}'`);
+      }
+
+      const sig = `${edge.type}:${[...edge.anyOf].sort().join("|")}:${edge.conditionId || ""}`;
+      if (seenEdges.has(sig)) {
+        errors.push(`Duplicate dependency '${sig}' on '${perm.name}'`);
+      }
+      seenEdges.add(sig);
+
+      for (const targetKey of edge.anyOf) {
+        if (targetKey === perm.name) {
+          errors.push(`Self-dependency on '${perm.name}'`);
+        }
+        if (!CANONICAL_BY_NAME.has(targetKey)) {
+          errors.push(`Unknown dependency key '${targetKey}' on '${perm.name}'`);
+        }
+      }
+    }
+  }
+
+  // Cycle detection on mandatory edges
+  const visiting = new Set();
+  const visited = new Set();
+  const hasMandatoryCycle = (node) => {
+    if (visiting.has(node)) return true;
+    if (visited.has(node)) return false;
+    visiting.add(node);
+    const mandatoryEdges = getEdgesForPermission(node).filter((e) => e.type === "mandatory");
+    for (const edge of mandatoryEdges) {
+      for (const dep of edge.anyOf || []) {
+        if (hasMandatoryCycle(dep)) return true;
+      }
+    }
+    visiting.delete(node);
+    visited.add(node);
+    return false;
+  };
+
+  for (const perm of CANONICAL_PERMISSIONS) {
+    if (hasMandatoryCycle(perm.name)) {
+      errors.push(`Mandatory dependency cycle detected involving '${perm.name}'`);
+    }
+  }
+
+  return errors;
+};
+
+export const validatePermissionSetDependencies = (permissionNames = [], context = {}) => {
+  const effectiveSet = new Set();
+  for (const name of permissionNames) {
+    effectiveSet.add(name);
+    const aliases = PERMISSION_ALIASES[name] || [];
+    for (const alias of aliases) {
+      effectiveSet.add(alias);
+    }
+  }
+
+  const missingDependencies = [];
+
+  for (const parentKey of permissionNames) {
+    const deps = resolvePermissionDependencies(parentKey, context);
+
+    const checkEdges = (edges, type) => {
+      for (const edge of edges) {
+        if (type === "conditional" && edge.conditionActive !== true) {
+          continue;
+        }
+        const anyOfKeys = (edge.anyOf || []).map((item) => item.key);
+        const satisfied = anyOfKeys.some((reqKey) => {
+          if (effectiveSet.has(reqKey)) return true;
+          const aliases = PERMISSION_ALIASES[reqKey] || [];
+          return aliases.some((alias) => effectiveSet.has(alias));
+        });
+
+        if (!satisfied) {
+          missingDependencies.push({
+            parentKey,
+            anyOf: anyOfKeys,
+            type,
+            ...(edge.conditionId ? { conditionId: edge.conditionId } : {}),
+            reason: edge.reason,
+          });
+        }
+      }
+    };
+
+    checkEdges(deps.mandatory, "mandatory");
+    checkEdges(deps.conditional, "conditional");
+  }
+
+  return missingDependencies;
+};
 

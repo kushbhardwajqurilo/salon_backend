@@ -47,6 +47,9 @@ describe("Explicit Subscription & Membership Selection / Opt-Out (Appointments &
   });
 
   afterAll(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

@@ -222,6 +222,9 @@ describe('Attendance Web Punch & Monthly Muster Roll Suite', () => {
     await User.deleteMany({ organizationId: orgId });
     await Role.deleteMany({ organizationId: orgId });
     await Leave.deleteMany({ organizationId: orgId });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

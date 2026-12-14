@@ -179,6 +179,13 @@ export const requireAllPermissions = (requiredPermissions) => {
       ? requiredPermissions
       : [requiredPermissions];
 
+    if (requiredList.length === 0) {
+      throw new AppError(
+        "Access denied. You do not have the required permissions.",
+        403,
+      );
+    }
+
     const hasAll = requiredList.every((reqPerm) => {
       const candidatePermissions = PERMISSION_ALIASES[reqPerm] || [reqPerm];
       return candidatePermissions.some((perm) => permissions.includes(perm));

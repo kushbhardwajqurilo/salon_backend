@@ -27,6 +27,9 @@ describe("Phase 2 — Marketing Attribution & Campaign Performance Test Suite", 
   });
 
   afterAll(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

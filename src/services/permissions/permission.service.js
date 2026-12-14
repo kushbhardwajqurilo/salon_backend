@@ -1,4 +1,8 @@
 import { PermissionRepository } from "../../repositories/permissions/permission.repository.js";
+import {
+  resolvePermissionDependencies,
+  isCanonicalPermission,
+} from "../../config/permissions.js";
 import { AppError } from "../../utils/errors.js";
 import { redis } from "../../utils/redis.js";
 
@@ -21,8 +25,21 @@ export class PermissionService {
     return created;
   }
 
-  async listPermissions(options) {
-    return this.permissionRepo.listPermissions(options);
+  async listPermissions(options, context = {}) {
+    const result = await this.permissionRepo.listPermissions(options);
+    const enrichedData = (result.data || []).map((item) => {
+      const plain = typeof item.toObject === "function" ? item.toObject() : { ...item };
+      const permKey = plain.name || plain.key;
+      return {
+        ...plain,
+        isCanonical: isCanonicalPermission(permKey),
+        dependencies: resolvePermissionDependencies(permKey, context),
+      };
+    });
+    return {
+      ...result,
+      data: enrichedData,
+    };
   }
 
   async listModules() {

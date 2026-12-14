@@ -89,6 +89,9 @@ describe("Historical Stock Record Acceptance Suite (Zero Domain Fields)", () => 
     await Product.deleteMany({ organizationId: orgId });
     await StockBalance.deleteMany({ organizationId: orgId });
     await StockMovement.deleteMany({ organizationId: orgId });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.disconnect();
   });
 

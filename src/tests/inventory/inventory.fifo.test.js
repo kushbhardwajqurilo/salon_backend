@@ -35,6 +35,9 @@ describe("Phase 2 — Inventory FIFO / COGS Subledger Test Suite", () => {
   });
 
   afterAll(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 
