@@ -24,6 +24,9 @@ describe("Subscription Invoice Lifecycle & Regeneration Regression Suite", () =>
   });
 
   afterAll(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.disconnect();
   });
 

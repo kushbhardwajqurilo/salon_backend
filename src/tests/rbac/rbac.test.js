@@ -1,5 +1,9 @@
 import { jest } from "@jest/globals";
-import { authorize } from "../../middleware/rbac.js";
+import {
+  authorize,
+  requireAllPermissions,
+  requirePermission,
+} from "../../middleware/rbac.js";
 import { RoleRepository } from "../../repositories/roles/role.repository.js";
 import { redis } from "../../utils/redis.js";
 import { AppError } from "../../utils/errors.js";
@@ -247,5 +251,47 @@ describe("RBAC Authorization Middleware", () => {
     const middleware = authorize("customers.create", true);
 
     await expect(runMiddleware(middleware, req, res)).resolves.toBeUndefined();
+  });
+
+  it("should deny requireAllPermissions when the required permission list is empty", async () => {
+    const tenantCacheKey = "rbac:org:org-1:role:stylist:permissions";
+    await redis.setex(
+      tenantCacheKey,
+      86400,
+      JSON.stringify(["customers.view", "customers.create"]),
+    );
+
+    await expect(
+      runMiddleware(requireAllPermissions([]), req, res),
+    ).rejects.toThrow(
+      new AppError("Access denied. You do not have the required permissions.", 403),
+    );
+  });
+
+  it("should preserve requirePermission as ANY-of and requireAllPermissions as ALL-of", async () => {
+    const tenantCacheKey = "rbac:org:org-1:role:stylist:permissions";
+    await redis.setex(
+      tenantCacheKey,
+      86400,
+      JSON.stringify(["customers.view"]),
+    );
+
+    await expect(
+      runMiddleware(
+        requirePermission(["customers.view", "customers.create"]),
+        req,
+        res,
+      ),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      runMiddleware(
+        requireAllPermissions(["customers.view", "customers.create"]),
+        req,
+        res,
+      ),
+    ).rejects.toThrow(
+      new AppError("Access denied. You do not have the required permissions.", 403),
+    );
   });
 });

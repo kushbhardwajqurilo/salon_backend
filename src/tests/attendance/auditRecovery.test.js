@@ -65,6 +65,9 @@ describe("Attendance Reconciliation Audit Recovery Idempotency", () => {
       await Staff.deleteMany({ organizationId: orgId });
       await Branch.deleteMany({ organizationId: orgId });
       await Organization.deleteMany({ _id: orgId });
+      if (mongoose.connection.readyState === 1) {
+        await mongoose.connection.dropDatabase();
+      }
       await mongoose.connection.close();
     }
   });

@@ -18,6 +18,7 @@ import { Branch } from "../../models/branches/branch.model.js";
 import { Role } from "../../models/roles/role.model.js";
 import { Staff } from "../../models/staff/staff.model.js";
 import { StaffBranch } from "../../models/staff/staffBranch.model.js";
+import { AuditLogService } from "../../services/audit/auditLog.service.js";
 
 // Mock dependencies
 UserRepository.prototype.find = jest.fn();
@@ -34,6 +35,10 @@ Branch.findOne = jest.fn();
 Role.findById = jest.fn();
 Staff.findOne = jest.fn();
 StaffBranch.find = jest.fn();
+AuditLogService.createAuditLog = jest.fn().mockResolvedValue(null);
+if (AuditLogService.prototype) {
+  AuditLogService.prototype.createAuditLog = jest.fn().mockResolvedValue(null);
+}
 
 describe("Branch Authorization Scope Integration & Policy Verification", () => {
   let orgAId;
@@ -132,6 +137,7 @@ describe("Branch Authorization Scope Integration & Policy Verification", () => {
         id: "caller-1",
         organizationId: orgAId,
         role: "admin",
+        permissions: ["users.create", "users.view", "customers.view"],
         hasOrgWideAccess: false,
         branchAccess: [
           { branchId: branchAId, isActive: true },
@@ -180,6 +186,7 @@ describe("Branch Authorization Scope Integration & Policy Verification", () => {
         id: "caller-1",
         organizationId: orgAId,
         role: "admin",
+        permissions: ["users.create", "users.view", "customers.view"],
         hasOrgWideAccess: false,
         branchAccess: [
           { branchId: branchAId, isActive: true },
@@ -222,6 +229,7 @@ describe("Branch Authorization Scope Integration & Policy Verification", () => {
         id: "caller-1",
         organizationId: orgAId,
         role: "admin",
+        permissions: ["users.create", "users.view", "customers.view"],
         hasOrgWideAccess: false,
         branchAccess: [{ branchId: branchAId, isActive: true }, { branchId: branchBId, isActive: true }],
       },
@@ -257,6 +265,7 @@ describe("Branch Authorization Scope Integration & Policy Verification", () => {
       user: {
         id: "caller-1",
         role: "admin",
+        permissions: ["users.create", "users.view", "customers.view"],
         hasOrgWideAccess: false,
         branchAccess: [{ branchId: branchAId, isActive: true }, { branchId: branchBId, isActive: true }],
       },
@@ -283,6 +292,7 @@ describe("Branch Authorization Scope Integration & Policy Verification", () => {
       user: {
         id: "caller-1",
         role: "admin",
+        permissions: ["users.create", "users.view", "customers.view"],
         hasOrgWideAccess: false,
         branchAccess: [{ branchId: branchAId, isActive: true }, { branchId: branchBId, isActive: true }],
       },

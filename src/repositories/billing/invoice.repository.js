@@ -177,67 +177,14 @@ export class InvoiceRepository extends BaseRepository {
           ],
           totalCount: [{ $count: "count" }],
           summary: [
-            {
-              $match: {
-                status: "finalized",
-                paymentStatus: { $ne: "refunded" },
-              },
-            },
-            {
-              $lookup: {
-                from: "payments",
-                let: { invoiceId: "$_id" },
-                pipeline: [
-                  {
-                    $match: {
-                      $expr: { $eq: ["$invoiceId", "$$invoiceId"] },
-                      isDeleted: false,
-                      status: "completed",
-                    },
-                  },
-                  { $project: { amount: 1, type: 1 } },
-                ],
-                as: "__completedPayments",
-              },
-            },
+            { $match: { status: { $ne: "cancelled" } } },
             {
               $group: {
                 _id: null,
                 totalInvoices: { $sum: 1 },
                 totalBilled: { $sum: "$payableAmount" },
-                totalPaid: {
-                  $sum: {
-                    $let: {
-                      vars: {
-                        netPaid: {
-                          $reduce: {
-                            input: "$__completedPayments",
-                            initialValue: 0,
-                            in: {
-                              $add: [
-                                "$$value",
-                                {
-                                  $cond: [
-                                    { $eq: ["$$this.type", "payment"] },
-                                    { $ifNull: ["$$this.amount", 0] },
-                                    {
-                                      $multiply: [
-                                        -1,
-                                        { $abs: { $ifNull: ["$$this.amount", 0] } },
-                                      ],
-                                    },
-                                  ],
-                                },
-                              ],
-                            },
-                          },
-                        },
-                      },
-                      in: { $max: [0, "$$netPaid"] },
-                    },
-                  },
-                },
-                totalOutstanding: { $sum: { $ifNull: ["$amountDue", 0] } },
+                totalPaid: { $sum: "$amountPaid" },
+                totalOutstanding: { $sum: "$amountDue" },
               },
             },
           ],

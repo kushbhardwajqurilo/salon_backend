@@ -36,6 +36,9 @@ describe("Production-Grade Subscription Cancellation, Usage Reversal & Rebilling
   beforeAll(async () => {
     const testUri = getIsolatedTestMongoUri("sub_test");
     if (mongoose.connection.readyState !== 0) {
+      if (mongoose.connection.readyState === 1) {
+        await mongoose.connection.dropDatabase();
+      }
       await mongoose.disconnect();
     }
     await mongoose.connect(testUri);

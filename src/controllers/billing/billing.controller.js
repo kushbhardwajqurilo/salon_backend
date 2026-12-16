@@ -224,8 +224,8 @@ export const listInvoices = asyncHandler(async (req, res) => {
   if (endDate) filter.endDate = endDate;
   if (search) filter.search = search;
 
-  // Branch filter: if caller provides query branchId and user has access, or fallback to header branchId
-  const effectiveBranchId = branchId || req.branchId;
+  // Server-validated req.branchId takes precedence over caller-supplied query branchId
+  const effectiveBranchId = req.branchId || branchId;
 
   const result = await billingService.listInvoices(
     filter,
@@ -278,7 +278,7 @@ export const getInvoicePdf = asyncHandler(async (req, res) => {
 
 export const getCheckoutQueue = asyncHandler(async (req, res) => {
   const { date, branchId, customerId } = req.query;
-  const effectiveBranchId = branchId || req.branchId;
+  const effectiveBranchId = req.branchId || branchId;
 
   const result = await billingService.getCheckoutQueue({
     organizationId: req.user.organizationId,

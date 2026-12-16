@@ -19,6 +19,14 @@ describe("TASK 02 — recordPayment Outbox Event Regression", () => {
     paymentStatus: "paid",
   };
 
+  beforeEach(() => {
+    jest.spyOn(OutboxEvent, "findOne").mockReturnValue({
+      session: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockResolvedValue(null),
+      then: (resolve, reject) => Promise.resolve(null).then(resolve, reject),
+    });
+  });
+
   afterEach(() => {
     jest.restoreAllMocks();
   });

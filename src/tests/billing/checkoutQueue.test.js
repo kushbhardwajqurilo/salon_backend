@@ -55,6 +55,9 @@ describe("POS Checkout Queue Endpoint (GET /api/v1/billing/checkout-queue)", () 
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

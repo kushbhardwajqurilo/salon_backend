@@ -32,6 +32,12 @@ router.get(
 );
 
 router.get(
+  "/assignable-roles",
+  authorize(["users.create", "users.update"]),
+  controller.listAssignableRoles
+);
+
+router.get(
   "/:id",
   authorize("users.view"),
   controller.getUserById

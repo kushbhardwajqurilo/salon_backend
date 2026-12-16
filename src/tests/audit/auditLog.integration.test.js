@@ -37,6 +37,9 @@ describe("Audit Logs Module Integration Test Suite", () => {
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

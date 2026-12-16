@@ -60,6 +60,9 @@ describe("Subscription & Membership Cancellation Appointment Sync by Status", ()
   });
 
   afterAll(async () => {
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

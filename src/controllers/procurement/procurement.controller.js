@@ -94,7 +94,7 @@ export const listSuppliers = async (req, res, next) => {
 // ---------------------------------------------------------
 export const createPurchaseOrder = async (req, res, next) => {
   try {
-    const branchId = req.body.branchId || req.branchId;
+    const branchId = req.branchId || req.body.branchId;
     const po = await procurementService.createPurchaseOrder(
       req.body,
       req.user.organizationId,
@@ -140,7 +140,7 @@ export const getPurchaseOrder = async (req, res, next) => {
 
 export const listPurchaseOrders = async (req, res, next) => {
   try {
-    const branchId = req.query.branchId || req.branchId;
+    const branchId = req.branchId || req.query.branchId;
     const { page, limit, supplierId, status, search } = req.query;
     const result = await procurementService.listPurchaseOrders(
       {
@@ -188,7 +188,7 @@ export const receiveGoods = async (req, res, next) => {
 
 export const listGoodsReceipts = async (req, res, next) => {
   try {
-    const branchId = req.query.branchId || req.branchId;
+    const branchId = req.branchId || req.query.branchId;
     const { page, limit, purchaseOrderId, supplierId } = req.query;
     const result = await procurementService.listGoodsReceipts(
       {
@@ -216,7 +216,7 @@ export const listGoodsReceipts = async (req, res, next) => {
 // ---------------------------------------------------------
 export const createSupplierInvoice = async (req, res, next) => {
   try {
-    const branchId = req.body.branchId || req.branchId;
+    const branchId = req.branchId || req.body.branchId;
     const invoice = await procurementService.createSupplierInvoice(
       req.body,
       req.user.organizationId,
@@ -292,7 +292,7 @@ export const getSupplierInvoicePdf = async (req, res, next) => {
 
 export const listSupplierInvoices = async (req, res, next) => {
   try {
-    const branchId = req.query.branchId || req.branchId;
+    const branchId = req.branchId || req.query.branchId;
     const { page, limit, supplierId, status } = req.query;
     const result = await procurementService.listSupplierInvoices(
       { organizationId: req.user.organizationId, branchId, supplierId, status },
@@ -316,7 +316,7 @@ export const listSupplierInvoices = async (req, res, next) => {
 export const recordSupplierPayment = async (req, res, next) => {
   try {
     const idempotencyKey = getIdempotencyKey(req);
-    const branchId = req.body.branchId || req.branchId;
+    const branchId = req.branchId || req.body.branchId;
     const payload = {
       ...req.body,
       idempotencyKey,
@@ -340,7 +340,7 @@ export const recordSupplierPayment = async (req, res, next) => {
 
 export const listSupplierPayments = async (req, res, next) => {
   try {
-    const branchId = req.query.branchId || req.branchId;
+    const branchId = req.branchId || req.query.branchId;
     const { page, limit, supplierId, supplierInvoiceId } = req.query;
     const result = await procurementService.listSupplierPayments(
       {
@@ -368,7 +368,7 @@ export const listSupplierPayments = async (req, res, next) => {
 // ---------------------------------------------------------
 export const getProcurementOverview = async (req, res, next) => {
   try {
-    const branchId = req.query.branchId || req.branchId || null;
+    const branchId = req.branchId || req.query.branchId || null;
     const overview = await procurementService.getProcurementOverview(
       req.user.organizationId,
       branchId,

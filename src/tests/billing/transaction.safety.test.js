@@ -16,6 +16,9 @@ describe("Production Transaction Safety & Verification Suite", () => {
     try {
       await col.drop();
     } catch (_) {}
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

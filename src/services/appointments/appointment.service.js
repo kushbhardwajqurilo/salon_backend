@@ -388,25 +388,77 @@ export class AppointmentService {
       throw new AppError("Customer record not found", 404);
     }
 
+    const channel = appointment.reminder?.channel || "sms";
+    const { EmailService } = await import("../notifications/email.service.js");
+    const { SmsService } = await import("../notifications/sms.service.js");
+
+    const emailService = new EmailService();
+    const smsService = new SmsService();
+
     const branch = await Branch.findOne({ _id: branchId, organizationId });
     const tz = branch?.timezone || "Asia/Kolkata";
     const formattedStart = formatUTCToLocal(appointment.startAt, tz);
 
-    await createOutboxEvent({
-      eventType: "appointment.reminder_due",
-      organizationId,
-      branchId,
-      idempotencyKey: `appointment.reminder_due.manual:${appointment._id}:${Date.now()}`,
-      payload: {
-        appointmentId: appointment._id.toString(),
-        appointmentCode: appointment.appointmentCode,
-        customerId: customer._id.toString(),
-        customerName: customer.name,
-        startAt: `${formattedStart.dateStr} at ${formattedStart.timeStr}`,
-      },
-    });
+    const now = new Date();
+    const channelResults = {};
 
-    return appointment;
+    if (channel === "email" || channel === "both") {
+      if (!customer.email) {
+        channelResults.email = {
+          status: "failed",
+          failedAt: now,
+          failureReason: "Customer has no email address configured",
+        };
+      } else {
+        try {
+          await emailService.sendMail({
+            to: customer.email,
+            subject: `Appointment Reminder — ${appointment.appointmentCode}`,
+            text: `Hello ${customer.name}, this is a reminder for your upcoming salon appointment on ${formattedStart.dateStr} at ${formattedStart.timeStr}.`,
+            html: `<p>Hello <strong>${customer.name}</strong>,</p><p>This is a reminder for your upcoming salon appointment (Code: <code>${appointment.appointmentCode}</code>) scheduled on <strong>${formattedStart.dateStr}</strong> at <strong>${formattedStart.timeStr}</strong>.</p>`,
+          });
+          channelResults.email = {
+            status: "sent",
+            sentAt: now,
+            failureReason: null,
+          };
+        } catch (err) {
+          channelResults.email = {
+            status: "failed",
+            failedAt: now,
+            failureReason: `Email dispatch failed: ${err.message}`,
+          };
+        }
+      }
+    }
+
+    if (channel === "sms" || channel === "both") {
+      if (!customer.phone) {
+        channelResults.sms = {
+          status: "failed",
+          failedAt: now,
+          failureReason: "Customer has no phone number configured",
+        };
+      } else {
+        try {
+          await smsService.sendSms({
+            phone: customer.phone,
+            message: `Reminder: Your appointment ${appointment.appointmentCode} is scheduled for ${formattedStart.dateStr} at ${formattedStart.timeStr}.`,
+          });
+          channelResults.sms = {
+            status: "sent",
+            sentAt: now,
+            failureReason: null,
+          };
+        } catch (err) {
+          channelResults.sms = {
+            status: "failed",
+            failedAt: now,
+            failureReason: `SMS dispatch failed: ${err.message}`,
+          };
+        }
+      }
+    }
 
     // Build update object
     const updateObj = {};
@@ -1568,7 +1620,6 @@ export class AppointmentService {
       branchId,
       serviceIds,
       services,
-      staffId,
       notes,
       discount,
       reminder,
@@ -1883,8 +1934,7 @@ export class AppointmentService {
         status: "pending",
       });
 
-      const targetStaffId =
-        staffId !== undefined ? staffId : appointment.staffId;
+      const targetStaffId = appointment.staffId;
       if (targetStaffId) {
         updates.slotMinutes = generateSlotMinutes(startAt, endAt);
       }
@@ -1895,50 +1945,14 @@ export class AppointmentService {
       });
     }
 
-    let staffAvailabilityValidated = false;
-    if (staffId !== undefined && staffId !== appointment.staffId?.toString()) {
-      if (staffId) {
-        const registeredServiceIds = (
-          updates.services ||
-          appointment.services ||
-          []
-        )
-          .filter((s) => s.serviceType === "registered" && s.serviceId)
-          .map((s) => s.serviceId.toString());
-
-        await this.validateStaffAvailability(
-          staffId,
-          organizationId,
-          branchId,
-          appointment.appointmentDate,
-          appointment.startAt,
-          updates.endAt || appointment.endAt,
-          id,
-          registeredServiceIds,
-        );
-        staffAvailabilityValidated = true;
-        updates.staffId = staffId;
-        updates.slotMinutes = generateSlotMinutes(
-          appointment.startAt,
-          updates.endAt || appointment.endAt,
-        );
-      } else {
-        updates.staffId = null;
-        updates.slotMinutes = [];
-        staffAvailabilityValidated = true;
-      }
-    }
-
     // Re-validate staff availability if service duration or qualifications changed for an existing assigned staff
-    const activeStaffId =
-      updates.staffId !== undefined ? updates.staffId : appointment.staffId;
-    if (!staffAvailabilityValidated && updates.services && activeStaffId) {
+    if (updates.services && appointment.staffId) {
       const registeredServiceIds = (updates.services || [])
         .filter((s) => s.serviceType === "registered" && s.serviceId)
         .map((s) => s.serviceId.toString());
 
       await this.validateStaffAvailability(
-        activeStaffId,
+        appointment.staffId,
         organizationId,
         branchId,
         appointment.appointmentDate,
@@ -1965,12 +1979,6 @@ export class AppointmentService {
           userId,
         )
         .catch(() => {});
-      await flushAppointmentOutboxEntry(
-        appointment._id,
-        organizationId,
-        rescheduledEntry,
-      );
-
       return updated;
     } catch (err) {
       if (err.code === 11000 && err.keyPattern?.slotMinutes) {

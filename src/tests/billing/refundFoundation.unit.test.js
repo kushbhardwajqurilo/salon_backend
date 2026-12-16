@@ -4,6 +4,7 @@ import { Appointment } from "../../../src/models/appointments/appointment.model.
 import { Invoice } from "../../../src/models/billing/invoice.model.js";
 import { Payment } from "../../../src/models/billing/payment.model.js";
 import { RefundCase } from "../../../src/models/billing/refundCase.model.js";
+import { ScopeLock } from "../../../src/models/incentives/scopeLock.model.js";
 import { refundService } from "../../../src/services/billing/refund.service.js";
 import { previewRefundSchema } from "../../../src/validation/billing/billing.validation.js";
 
@@ -199,6 +200,18 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
       mockLeanChain([{ amount: 900, type: "payment", status: "completed" }])
     );
     jest.spyOn(RefundCase, "find").mockReturnValue(mockLeanChain([]));
+    jest.spyOn(mongoose, "startSession").mockResolvedValue({
+      withTransaction: jest.fn(async (fn) => fn()),
+      endSession: jest.fn().mockResolvedValue(undefined),
+    });
+    jest.spyOn(RefundCase, "findOne").mockReturnValue({
+      select: jest.fn().mockReturnThis(),
+      sort: jest.fn().mockReturnThis(),
+      session: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockResolvedValue(null),
+      then: (resolve, reject) => Promise.resolve(null).then(resolve, reject),
+    });
+    jest.spyOn(ScopeLock, "findOneAndUpdate").mockResolvedValue({});
     const createSpy = jest.spyOn(RefundCase, "create");
     const payCreateSpy = jest.spyOn(Payment, "create");
 
@@ -281,20 +294,39 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
     );
     jest.spyOn(RefundCase, "find").mockReturnValue(mockLeanChain([]));
     jest.spyOn(Appointment, "findOne").mockReturnValue(
-      mockLeanChain({ status: "scheduled" }),
+      mockLeanChain({ status: "cancelled" }),
     );
 
+    jest.spyOn(mongoose, "startSession").mockResolvedValue({
+      withTransaction: jest.fn(async (fn) => fn()),
+      endSession: jest.fn().mockResolvedValue(undefined),
+    });
+    jest.spyOn(RefundCase, "findOne").mockReturnValue({
+      select: jest.fn().mockReturnThis(),
+      sort: jest.fn().mockReturnThis(),
+      session: jest.fn().mockReturnThis(),
+      lean: jest.fn().mockResolvedValue(null),
+      then: (resolve, reject) => Promise.resolve(null).then(resolve, reject),
+    });
+    jest.spyOn(ScopeLock, "findOneAndUpdate").mockResolvedValue({});
+    const createSpy = jest.spyOn(RefundCase, "create");
+
     await expect(
-      refundService.previewRefund(
+      refundService.createPendingRefundCase(
         invoice._id,
         {
           refundMode: "item_linked",
           items: [{ lineId: line2Id.toString(), quantity: 1 }],
+          reason: "Partial service refund",
+          idempotencyKey: "idem-partial-cancelled-1",
         },
         orgId,
         branchId,
+        userId,
+        "idem-partial-cancelled-1",
       ),
     ).rejects.toThrow(/All remaining service lines must be refunded together/);
+    expect(createSpy).not.toHaveBeenCalled();
 
     const preview = await refundService.previewRefund(
       invoice._id,

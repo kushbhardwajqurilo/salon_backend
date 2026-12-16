@@ -6025,6 +6025,10 @@ export class BillingService {
     branchId,
     userId,
   ) {
+    if (!branchId || branchId === "all") {
+      throw new AppError("Please select a specific Branch", 400);
+    }
+
     const { amount, referenceNote = "", idempotencyKey } = paymentData;
     const method = paymentData.method || paymentData.paymentMethod;
     const paymentAmount = Number(Number(amount).toFixed(2));
@@ -6051,11 +6055,21 @@ export class BillingService {
     if (idempotencyKey) {
       const existingPayment = await Payment.findOne({
         organizationId,
+        branchId,
         idempotencyKey,
         isDeleted: false,
       });
 
       if (existingPayment) {
+        if (
+          !existingPayment.branchId ||
+          existingPayment.branchId.toString() !== branchId.toString()
+        ) {
+          throw new AppError(
+            "Target branchId does not match payment branch",
+            400,
+          );
+        }
         if (
           existingPayment.requestPayloadHash !== requestPayloadHash ||
           existingPayment.invoiceId.toString() !== invoiceId.toString()
@@ -6069,8 +6083,21 @@ export class BillingService {
         const invoice = await Invoice.findOne({
           _id: invoiceId,
           organizationId,
+          branchId,
           isDeleted: false,
         });
+        if (!invoice) {
+          throw new AppError(
+            "Target branchId does not match invoice branch",
+            400,
+          );
+        }
+        if (invoice.branchId.toString() !== branchId.toString()) {
+          throw new AppError(
+            "Target branchId does not match invoice branch",
+            400,
+          );
+        }
 
         return {
           payment: existingPayment,
@@ -6086,11 +6113,21 @@ export class BillingService {
       if (idempotencyKey) {
         const racePayment = await Payment.findOne({
           organizationId,
+          branchId,
           idempotencyKey,
           isDeleted: false,
         }).session(session);
 
         if (racePayment) {
+          if (
+            !racePayment.branchId ||
+            racePayment.branchId.toString() !== branchId.toString()
+          ) {
+            throw new AppError(
+              "Target branchId does not match payment branch",
+              400,
+            );
+          }
           if (
             racePayment.requestPayloadHash !== requestPayloadHash ||
             racePayment.invoiceId.toString() !== invoiceId.toString()
@@ -6103,8 +6140,21 @@ export class BillingService {
           const invoice = await Invoice.findOne({
             _id: invoiceId,
             organizationId,
+            branchId,
             isDeleted: false,
           }).session(session);
+          if (!invoice) {
+            throw new AppError(
+              "Target branchId does not match invoice branch",
+              400,
+            );
+          }
+          if (invoice.branchId.toString() !== branchId.toString()) {
+            throw new AppError(
+              "Target branchId does not match invoice branch",
+              400,
+            );
+          }
           return {
             payment: racePayment,
             invoice,

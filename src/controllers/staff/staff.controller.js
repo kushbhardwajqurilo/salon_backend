@@ -74,7 +74,7 @@ const getActiveBranchContext = async (req) => {
 };
 
 export const createStaff = asyncHandler(async (req, res) => {
-  const activeBranchId = req.body.branchId || req.branchId || req.headers["x-branch-id"] || req.headers["X-Branch-Id"] || null;
+  const activeBranchId = req.branchId || req.body.branchId || req.headers["x-branch-id"] || req.headers["X-Branch-Id"] || null;
   const staff = await staffService.createStaff(
     { ...req.body, branchId: activeBranchId },
     req.organizationId,
@@ -91,7 +91,7 @@ export const createStaff = asyncHandler(async (req, res) => {
 });
 
 export const listStaff = asyncHandler(async (req, res) => {
-  const activeBranchId = req.query.branchId || req.branchId || req.headers["x-branch-id"] || req.headers["X-Branch-Id"] || null;
+  const activeBranchId = req.branchId || req.query.branchId || req.headers["x-branch-id"] || req.headers["X-Branch-Id"] || null;
   const options = { ...req.query };
   if (activeBranchId && !options.branchId) {
     options.branchId = activeBranchId;

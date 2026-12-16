@@ -40,4 +40,9 @@ describe("RBAC Endpoints Integration Contract Tests", () => {
     const res = await request(app).delete("/api/v1/rbac/roles/64abc1234567890123456789");
     expect(res.status).toBe(401);
   });
+
+  it("should respond with 401 Unauthorized on unauthenticated GET /api/v1/rbac/relationship-catalog", async () => {
+    const res = await request(app).get("/api/v1/rbac/relationship-catalog");
+    expect(res.status).toBe(401);
+  });
 });

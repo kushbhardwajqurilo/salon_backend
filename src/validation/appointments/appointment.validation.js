@@ -115,12 +115,32 @@ export const createAppointmentSchema = z.object({
     ),
 });
 
+export const appointmentBookingLookupSchema = z.object({
+  params: z.object({
+    kind: z.enum(["customers", "services", "staff"]),
+  }),
+  query: z.object({
+    branchId: objectIdSchema,
+    search: z.string().trim().max(100).optional(),
+    customerId: objectIdSchema.optional(),
+    customerGender: z
+      .enum(["male", "female", "other", "prefer_not_to_say"])
+      .optional(),
+    serviceIds: z.union([objectIdSchema, z.array(objectIdSchema)]).optional(),
+  }),
+});
+
 export const updateAppointmentSchema = z.object({
   body: z.object({
     branchId: objectIdSchema,
     serviceIds: z.array(objectIdSchema).optional().nullable(),
     services: z.array(appointmentServiceItemSchema).optional().nullable(),
-    staffId: objectIdSchema.optional().nullable(),
+    staffId: z.never().optional(),
+    status: z.never().optional(),
+    appointmentDate: z.never().optional(),
+    date: z.never().optional(),
+    startTime: z.never().optional(),
+    endTime: z.never().optional(),
     notes: z.string().max(1000).optional(),
     discount: z.number().min(0).optional(),
     reminder: z

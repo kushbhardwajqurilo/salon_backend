@@ -201,7 +201,7 @@ export const triggerReminder = asyncHandler(async (req, res) => {
 
 export const requestConsumptionOTP = asyncHandler(async (req, res) => {
   const branchId =
-    req.body.branchId || req.branchId || req.headers["x-branch-id"];
+    req.branchId || req.body.branchId || req.headers["x-branch-id"];
   const result = await appointmentService.requestConsumptionOTP(
     req.params.id,
     branchId,

@@ -173,6 +173,7 @@ class RefundService {
       benefitAccounting,
       reconciliationRequired,
       reconciliationReasons,
+      appointmentStatus,
     } = await this._buildRefundableItemsWithBenefits({
       invoice,
       organizationId,
@@ -187,6 +188,7 @@ class RefundService {
       invoiceDate: invoice.createdAt,
       invoiceStatus: invoice.status,
       invoicePaymentStatus: effectivePaymentStatus,
+      appointmentStatus,
       eligibility,
       summary: {
         originalPayablePaise: toPaise(invoice.payableAmount),

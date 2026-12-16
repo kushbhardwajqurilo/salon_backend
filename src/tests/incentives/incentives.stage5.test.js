@@ -186,6 +186,9 @@ describe("Stage 5 — Incentives Configuration & API Foundation Suite", () => {
     await User.deleteMany({});
     await Role.deleteMany({});
     await Permission.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

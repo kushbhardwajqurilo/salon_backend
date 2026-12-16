@@ -41,6 +41,9 @@ describe("Incentives Stage 2 — Service Foundations Test Suite", () => {
     await Organization.deleteMany({});
     await User.deleteMany({});
     await Role.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

@@ -406,9 +406,10 @@ describe("refundService.orchestrateDomainReversals (unit)", () => {
     expect(res.status).toBe("completed");
   });
 
-  test("7. rejects completed or in-progress service refunds", async () => {
+  test("7. allows completed or in-progress service refunds without cancelling the appointment", async () => {
     const apptId = new mongoose.Types.ObjectId();
     for (const appointmentStatus of ["completed", "in_progress"]) {
+      const saveSpy = jest.fn().mockResolvedValue(true);
       const rc = makeRefundCase({
         allocations: [
           {
@@ -424,18 +425,19 @@ describe("refundService.orchestrateDomainReversals (unit)", () => {
       });
       mockAppointmentFindOne.mockReturnValue({
         session: () =>
-          Promise.resolve({ _id: apptId, status: appointmentStatus }),
+          Promise.resolve({ _id: apptId, status: appointmentStatus, save: saveSpy }),
       });
 
-      await expect(
-        refundService.orchestrateDomainReversals({
-          invoice: { ...makeInvoice(), appointmentId: apptId },
-          refundCase: rc,
-          refundPayment: makeRefundPayment(),
-          userId,
-          session: mockSession,
-        }),
-      ).rejects.toMatchObject({ statusCode: 409 });
+      const result = await refundService.orchestrateDomainReversals({
+        invoice: { ...makeInvoice(), appointmentId: apptId },
+        refundCase: rc,
+        refundPayment: makeRefundPayment(),
+        userId,
+        session: mockSession,
+      });
+
+      expect(result.status).toBe("completed");
+      expect(saveSpy).not.toHaveBeenCalled();
     }
   });
 

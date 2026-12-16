@@ -60,6 +60,9 @@ describe("Loyalty Module Comprehensive Test Suite", () => {
     await Branch.deleteMany({});
     await Organization.deleteMany({});
     await AuditLog.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

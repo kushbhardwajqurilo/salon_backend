@@ -82,6 +82,9 @@ describe("Phase 6 — Subscription Billing, POS Sales, Auto-Coverage & Upsell In
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

@@ -1,5 +1,6 @@
 import { RoleRepository } from "../../repositories/roles/role.repository.js";
 import { PermissionRepository } from "../../repositories/permissions/permission.repository.js";
+import { validatePermissionSetDependencies } from "../../config/permissions.js";
 import { User } from "../../models/users/user.model.js";
 import { AppError } from "../../utils/errors.js";
 import { redis } from "../../utils/redis.js";
@@ -12,23 +13,44 @@ import { logger } from "../../utils/logger.js";
  * @param {string|null} organizationId
  * @param {string} roleName
  */
-export const invalidateRoleCache = async (organizationId, roleName) => {
+export const invalidateRoleCache = async (
+  organizationId,
+  roleName,
+  { maxRetries = 2 } = {},
+) => {
   if (!roleName) return;
   const normalizedRole = roleName.toLowerCase().trim();
   const orgScope = organizationId ? organizationId.toString() : "global";
   const cacheKey = `rbac:org:${orgScope}:role:${normalizedRole}:permissions`;
 
-  try {
-    await redis.del(cacheKey);
-    // If invalidating without org or in global scope, ensure the global key is purged
-    if (!organizationId || orgScope === "global") {
-      await redis.del(`rbac:org:global:role:${normalizedRole}:permissions`);
-    }
-    // Also clean up any legacy un-scoped cache key to prevent stale reads during migration
-    await redis.del(`rbac:role:${normalizedRole}:permissions`);
-  } catch (err) {
-    logger.warn(`Failed to invalidate Redis cache for key '${cacheKey}': ${err.message}`);
+  const keysToDelete = [cacheKey];
+  if (!organizationId || orgScope === "global") {
+    keysToDelete.push(`rbac:org:global:role:${normalizedRole}:permissions`);
   }
+  keysToDelete.push(`rbac:role:${normalizedRole}:permissions`);
+
+  let lastError = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      for (const key of keysToDelete) {
+        await redis.del(key);
+      }
+      return;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  logger.error(
+    `Failed to invalidate Redis cache for key '${cacheKey}' after ${maxRetries + 1} attempts: ${lastError?.message}`,
+  );
+  const error = new AppError(
+    "Role permissions were updated in the database, but authorization cache invalidation failed.",
+    503,
+  );
+  error.code = "CACHE_INVALIDATION_FAILED";
+  error.details = { cacheKey, databaseUpdated: true };
+  throw error;
 };
 
 export class RoleService {
@@ -83,6 +105,19 @@ export class RoleService {
     const permissions = await this.permissionRepo.findManyByNames(permissionNames);
     if (permissions.length !== permissionNames.length) {
       throw new AppError("One or more provided permission names are invalid", 400);
+    }
+
+    const missingDependencies = validatePermissionSetDependencies(permissionNames, {
+      organizationId: role.organizationId || organizationId,
+    });
+    if (missingDependencies.length > 0) {
+      const error = new AppError(
+        "One or more selected permissions require prerequisite permissions.",
+        422,
+      );
+      error.code = "MISSING_REQUIRED_PERMISSIONS";
+      error.details = { missingDependencies };
+      throw error;
     }
 
     role.permissions = permissions.map((p) => p._id);

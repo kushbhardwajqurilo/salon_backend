@@ -68,7 +68,10 @@ describe('Attendance MongoDB persistence integration', () => {
   });
 
   afterAll(async () => {
-    if (mongoose.connection.readyState === 1) await mongoose.disconnect();
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+      await mongoose.disconnect();
+    }
   });
 
   beforeEach(async () => {

@@ -32,6 +32,12 @@ router.get(
   rbacController.listModules
 );
 
+router.get(
+  "/relationship-catalog",
+  authorize("roles.view"),
+  rbacController.getRelationshipCatalog
+);
+
 router.post(
   "/roles",
   authorize("roles.create"),

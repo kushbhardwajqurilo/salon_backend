@@ -65,7 +65,7 @@ export const listProducts = async (req, res, next) => {
 
 export const listBranchStock = async (req, res, next) => {
   try {
-    const branchId = req.query.branchId || req.branchId;
+    const branchId = req.branchId || req.query.branchId;
     const { page, limit, lowStock, search } = req.query;
     const result = await inventoryService.listBranchStock(
       req.user.organizationId,
@@ -83,7 +83,7 @@ export const recordManualConsumption = async (req, res, next) => {
     const idempotencyKey = getIdempotencyKey(req);
     const payload = {
       ...req.body,
-      branchId: req.body.branchId || req.branchId,
+      branchId: req.branchId || req.body.branchId,
       idempotencyKey
     };
     const result = await inventoryService.recordManualConsumption(
@@ -102,7 +102,7 @@ export const recordAdjustment = async (req, res, next) => {
     const idempotencyKey = getIdempotencyKey(req);
     const payload = {
       ...req.body,
-      branchId: req.body.branchId || req.branchId,
+      branchId: req.branchId || req.body.branchId,
       idempotencyKey
     };
     const result = await inventoryService.recordAdjustment(
@@ -204,6 +204,7 @@ export const reverseMovement = async (req, res, next) => {
     const result = await inventoryService.reverseMovement({
       movementId: id,
       organizationId: req.user.organizationId,
+      branchId: req.branchId,
       actorId: req.user.id,
       reason,
       returnQuantity,

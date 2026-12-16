@@ -41,6 +41,7 @@ describe("Appointment Module Comprehensive Test Suite", () => {
   let dbConnection;
   let orgId, branchAId, branchBId;
   let ownerToken, ownerUser;
+  let ownerRole;
   let customer;
   let staffA;
   let serviceHaircut, serviceColor;
@@ -64,6 +65,9 @@ describe("Appointment Module Comprehensive Test Suite", () => {
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 
@@ -103,6 +107,8 @@ describe("Appointment Module Comprehensive Test Suite", () => {
       "appointments.reminders.send",
       "appointments.edit",
       "appointments.force_early_start",
+      "roles.update",
+      "users.update",
     ];
 
     const perms = await Promise.all(
@@ -111,7 +117,7 @@ describe("Appointment Module Comprehensive Test Suite", () => {
       )
     );
 
-    const ownerRole = await Role.create({
+    ownerRole = await Role.create({
       name: "owner",
       description: "Owner Role",
       isSystem: true,
@@ -218,6 +224,341 @@ describe("Appointment Module Comprehensive Test Suite", () => {
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+  });
+
+  const createScopedToken = async (permissionNames, branchIds = [branchAId]) => {
+    const permissionDocs = await Permission.find({
+      name: { $in: permissionNames },
+    });
+    const roleName = `test_role_${new mongoose.Types.ObjectId().toString()}`;
+    const role = await Role.create({
+      name: roleName,
+      organizationId: orgId,
+      isSystem: false,
+      permissions: permissionDocs.map((permission) => permission._id),
+    });
+    const user = await User.create({
+      name: roleName,
+      email: `${roleName}@salon.com`,
+      phone: `+91${Date.now().toString().slice(-10)}`,
+      password: "Password@123",
+      role: role._id,
+      organizationId: orgId,
+      status: "active",
+      hasOrgWideAccess: false,
+      branchAccess: branchIds.map((branchId) => ({
+        branchId,
+        branchName: "Authorized Branch",
+        isActive: true,
+      })),
+    });
+
+    return jwt.sign({ id: user._id, role: roleName }, env.JWT_SECRET, {
+      expiresIn: "1h",
+    });
+  };
+
+  describe("GET /api/v1/appointments/booking-lookups/:kind", () => {
+    it("returns only minimal tenant- and branch-scoped lookup data to appointment creators", async () => {
+      const createOnlyToken = await createScopedToken(["appointments.create"]);
+
+      const customerRes = await request(app)
+        .get("/api/v1/appointments/booking-lookups/customers")
+        .query({ branchId: branchAId.toString(), search: "Alice" })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${createOnlyToken}`);
+
+      expect(customerRes.status).toBe(200);
+      expect(customerRes.body.data).toEqual([
+        expect.objectContaining({
+          id: customer._id.toString(),
+          name: "Alice Smith",
+          phone: customer.phone,
+          homeBranchId: branchAId.toString(),
+        }),
+      ]);
+      expect(customerRes.body.data[0]).not.toHaveProperty("email");
+      expect(customerRes.body.data[0]).not.toHaveProperty("preferences");
+
+      const servicesRes = await request(app)
+        .get("/api/v1/appointments/booking-lookups/services")
+        .query({ branchId: branchAId.toString(), customerGender: "female" })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${createOnlyToken}`);
+
+      expect(servicesRes.status).toBe(200);
+      expect(servicesRes.body.data.services).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            _id: serviceHaircut._id.toString(),
+            name: "Haircut",
+            pricing: { basePrice: 500 },
+          }),
+        ]),
+      );
+      expect(servicesRes.body.data.services[0]).not.toHaveProperty("description");
+      expect(servicesRes.body.data.categories[0]).toEqual(
+        expect.objectContaining({ name: "Hair Care" }),
+      );
+
+      const staffRes = await request(app)
+        .get("/api/v1/appointments/booking-lookups/staff")
+        .query({
+          branchId: branchAId.toString(),
+          serviceIds: [serviceHaircut._id.toString()],
+        })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${createOnlyToken}`);
+
+      expect(staffRes.status).toBe(200);
+      expect(staffRes.body.data).toEqual([
+        expect.objectContaining({
+          id: staffA._id.toString(),
+          name: "John Stylist",
+          serviceIds: [serviceHaircut._id.toString()],
+        }),
+      ]);
+      expect(staffRes.body.data[0]).not.toHaveProperty("email");
+      expect(staffRes.body.data[0]).not.toHaveProperty("phone");
+      expect(staffRes.body.data[0]).not.toHaveProperty("staffCode");
+    });
+
+    describe("GET /api/v1/users/assignable-roles", () => {
+      it("allows user-update callers and returns only minimal delegable role data", async () => {
+        const assignableRole = await Role.create({
+          name: `assignable_${new mongoose.Types.ObjectId().toString()}`,
+          organizationId: orgId,
+          isSystem: false,
+          permissions: [],
+        });
+        const updateOnlyToken = await createScopedToken(["users.update"]);
+
+        const response = await request(app)
+          .get("/api/v1/users/assignable-roles")
+          .set("Authorization", `Bearer ${updateOnlyToken}`);
+
+        expect(response.status).toBe(200);
+        expect(response.body.data).toContainEqual({
+          id: assignableRole._id.toString(),
+          name: assignableRole.name,
+          description: "",
+        });
+        expect(response.body.data[0]).not.toHaveProperty("permissions");
+      });
+    });
+
+    it("rejects callers without appointment creation permission and branches outside their access", async () => {
+      const editOnlyToken = await createScopedToken(["appointments.edit"]);
+      const unauthorizedRes = await request(app)
+        .get("/api/v1/appointments/booking-lookups/customers")
+        .query({ branchId: branchAId.toString() })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${editOnlyToken}`);
+      expect(unauthorizedRes.status).toBe(403);
+
+      const createOnlyToken = await createScopedToken(["appointments.create"]);
+      const crossBranchRes = await request(app)
+        .get("/api/v1/appointments/booking-lookups/customers")
+        .query({ branchId: branchBId.toString() })
+        .set("X-Branch-Id", branchBId.toString())
+        .set("Authorization", `Bearer ${createOnlyToken}`);
+      expect(crossBranchRes.status).toBe(403);
+    });
+  });
+
+  describe("PUT /api/v1/appointments/:id - detail editing permission", () => {
+    it("requires appointments.edit rather than appointments.create", async () => {
+      const createRes = await request(app)
+        .post("/api/v1/appointments")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          customerId: customer._id.toString(),
+          serviceIds: [serviceHaircut._id.toString()],
+          appointmentDate: getFutureDateStr(30),
+          startTime: "10:00",
+          bookingType: "advance",
+        });
+      expect(createRes.status).toBe(201);
+      const appointmentId = createRes.body.data.id || createRes.body.data._id;
+
+      const createOnlyToken = await createScopedToken(["appointments.create"]);
+      const createOnlyRes = await request(app)
+        .put(`/api/v1/appointments/${appointmentId}`)
+        .set("Authorization", `Bearer ${createOnlyToken}`)
+        .send({ branchId: branchAId.toString(), notes: "not authorized" });
+      expect(createOnlyRes.status).toBe(403);
+
+      const editOnlyToken = await createScopedToken(["appointments.edit"]);
+      const editRes = await request(app)
+        .put(`/api/v1/appointments/${appointmentId}`)
+        .set("Authorization", `Bearer ${editOnlyToken}`)
+        .send({ branchId: branchAId.toString(), notes: "detail edited" });
+      expect(editRes.status).toBe(200);
+      expect(editRes.body.data.notes).toBe("detail edited");
+    });
+
+    it("rejects status, staff, and schedule changes through the detail-edit endpoint", async () => {
+      const appointmentDate = getFutureDateStr(30);
+      const createRes = await request(app)
+        .post("/api/v1/appointments")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          customerId: customer._id.toString(),
+          serviceIds: [serviceHaircut._id.toString()],
+          appointmentDate,
+          startTime: "10:00",
+          bookingType: "advance",
+        });
+      expect(createRes.status).toBe(201);
+      const appointmentId = createRes.body.data.id || createRes.body.data._id;
+      const editOnlyToken = await createScopedToken(["appointments.edit"]);
+      const rejectedChanges = [
+        { status: "cancelled" },
+        { staffId: staffA._id.toString() },
+        { appointmentDate: getFutureDateStr(31) },
+        { date: getFutureDateStr(31) },
+        { startTime: "11:00" },
+        { endTime: "11:30" },
+      ];
+
+      for (const change of rejectedChanges) {
+        const response = await request(app)
+          .put(`/api/v1/appointments/${appointmentId}`)
+          .set("Authorization", `Bearer ${editOnlyToken}`)
+          .send({ branchId: branchAId.toString(), ...change });
+        expect(response.status).toBe(400);
+      }
+
+      const unchanged = await Appointment.findById(appointmentId).lean();
+      expect(unchanged.status).toBe("scheduled");
+      expect(unchanged.staffId).toBeNull();
+      expect(unchanged.appointmentDate).toBe(appointmentDate);
+      expect(unchanged.startTime).toBe("10:00");
+    });
+  });
+
+  describe("GET /api/v1/appointments/availability/staff - booking-only access", () => {
+    it("returns candidate-slot availability without exposing existing appointment or roster records", async () => {
+      const appointmentDate = getFutureDateStr(30);
+      const createRes = await request(app)
+        .post("/api/v1/appointments")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          customerId: customer._id.toString(),
+          staffId: staffA._id.toString(),
+          serviceIds: [serviceHaircut._id.toString()],
+          appointmentDate,
+          startTime: "10:00",
+          bookingType: "advance",
+        });
+      expect(createRes.status).toBe(201);
+      const appointment = createRes.body.data;
+      const appointmentId = appointment.id || appointment._id;
+      const createOnlyToken = await createScopedToken(["appointments.create"]);
+
+      const availabilityRes = await request(app)
+        .get("/api/v1/appointments/availability/staff")
+        .query({
+          branchId: branchAId.toString(),
+          date: appointmentDate,
+          startTime: "10:00",
+          duration: "30",
+          staffId: staffA._id.toString(),
+        })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${createOnlyToken}`);
+
+      expect(availabilityRes.status).toBe(200);
+      expect(availabilityRes.body.data.isAvailable).toBe(false);
+      expect(availabilityRes.body.data).not.toHaveProperty("reasons");
+      expect(availabilityRes.body.data).not.toHaveProperty("warnings");
+      expect(availabilityRes.body.data).not.toHaveProperty("evaluatedAt");
+      expect(availabilityRes.body.data).not.toHaveProperty("appointment");
+      expect(availabilityRes.body.data).not.toHaveProperty("appointmentId");
+      expect(availabilityRes.body.data).not.toHaveProperty("roster");
+      expect(availabilityRes.body.data).not.toHaveProperty("attendance");
+      expect(JSON.stringify(availabilityRes.body.data)).not.toContain(
+        appointmentId.toString(),
+      );
+      expect(JSON.stringify(availabilityRes.body.data)).not.toContain(
+        appointment.appointmentCode,
+      );
+
+      const viewerToken = await createScopedToken(["appointments.view"]);
+      const viewerRes = await request(app)
+        .get("/api/v1/appointments/availability/staff")
+        .query({
+          branchId: branchAId.toString(),
+          date: appointmentDate,
+          startTime: "10:00",
+          duration: "30",
+          staffId: staffA._id.toString(),
+        })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${viewerToken}`);
+
+      expect(viewerRes.status).toBe(200);
+      expect(viewerRes.body.data.isAvailable).toBe(false);
+      expect(viewerRes.body.data.reasons).toContain("APPOINTMENT_CONFLICT");
+      expect(viewerRes.body.data).not.toHaveProperty("appointment");
+      expect(viewerRes.body.data).not.toHaveProperty("appointmentId");
+      expect(viewerRes.body.data).not.toHaveProperty("roster");
+    });
+  });
+
+  describe("GET /api/v1/appointments/calendar/staff-availability - branch isolation", () => {
+    it("rejects branchId=all for a branch-limited caller", async () => {
+      const branchLimitedToken = await createScopedToken(
+        ["appointments.view"],
+        [branchAId],
+      );
+
+      const response = await request(app)
+        .get("/api/v1/appointments/calendar/staff-availability")
+        .query({ branchId: "all", date: getFutureDateStr(30) })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${branchLimitedToken}`);
+
+      expect(response.status).toBe(403);
+      expect(response.body.message).toMatch(/all-branches availability/i);
+    });
+
+    it("allows branchId=all for an organization-wide caller", async () => {
+      const response = await request(app)
+        .get("/api/v1/appointments/calendar/staff-availability")
+        .query({ branchId: "all", date: getFutureDateStr(30) })
+        .set("X-Branch-Id", branchAId.toString())
+        .set("Authorization", `Bearer ${ownerToken}`);
+
+      expect(response.status).toBe(200);
+      expect(response.body.data).toHaveProperty("isAllBranches", true);
+    });
+  });
+
+  describe("PUT /api/v1/rbac/roles/:roleId/permissions - system role protection", () => {
+    it("rejects direct permission changes to a system role for a caller with roles.update", async () => {
+      const originalPermissionIds = ownerRole.permissions
+        .map((permissionId) => permissionId.toString())
+        .sort();
+
+      const response = await request(app)
+        .put(`/api/v1/rbac/roles/${ownerRole._id}/permissions`)
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({ permissions: ["appointments.create"] });
+
+      expect(response.status).toBe(400);
+      expect(response.body.message).toBe(
+        "Cannot modify permissions for system roles",
+      );
+
+      const unchangedRole = await Role.findById(ownerRole._id).lean();
+      expect(
+        unchangedRole.permissions.map((permissionId) => permissionId.toString()).sort(),
+      ).toEqual(originalPermissionIds);
+    });
   });
 
   describe("POST /api/v1/appointments - Appointment Creation & Invariants", () => {
@@ -555,6 +896,33 @@ describe("Appointment Module Comprehensive Test Suite", () => {
   });
 
   describe("PATCH /api/v1/appointments/:id/reschedule - Rescheduling & Cross-Branch Guard", () => {
+    it("requires appointments.reschedule and rejects rescheduling with edit-only access", async () => {
+      const createRes = await request(app)
+        .post("/api/v1/appointments")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          customerId: customer._id.toString(),
+          serviceIds: [serviceHaircut._id.toString()],
+          appointmentDate: getFutureDateStr(30),
+          startTime: "10:00",
+          bookingType: "advance",
+        });
+      expect(createRes.status).toBe(201);
+
+      const editOnlyToken = await createScopedToken(["appointments.edit"]);
+      const response = await request(app)
+        .patch(`/api/v1/appointments/${createRes.body.data.id}/reschedule`)
+        .set("Authorization", `Bearer ${editOnlyToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          appointmentDate: getFutureDateStr(31),
+          startTime: "11:00",
+        });
+
+      expect(response.status).toBe(403);
+    });
+
     it("reschedules appointment date/time within the same branch", async () => {
       const createRes = await request(app)
         .post("/api/v1/appointments")
@@ -584,6 +952,32 @@ describe("Appointment Module Comprehensive Test Suite", () => {
       expect(res.body.data.appointmentDate).toBe(getFutureDateStr(31));
       expect(res.body.data.startTime).toBe("11:00");
       expect(res.body.data.status).toBe("scheduled");
+    });
+
+    it("requires appointments.assign_staff and rejects staff assignment with edit-only access", async () => {
+      const createRes = await request(app)
+        .post("/api/v1/appointments")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          customerId: customer._id.toString(),
+          serviceIds: [serviceHaircut._id.toString()],
+          appointmentDate: getFutureDateStr(30),
+          startTime: "10:00",
+          bookingType: "advance",
+        });
+      expect(createRes.status).toBe(201);
+
+      const editOnlyToken = await createScopedToken(["appointments.edit"]);
+      const response = await request(app)
+        .patch(`/api/v1/appointments/${createRes.body.data.id}/assign-staff`)
+        .set("Authorization", `Bearer ${editOnlyToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          staffId: staffA._id.toString(),
+        });
+
+      expect(response.status).toBe(403);
     });
 
     it("assign-staff assigns staff without modifying status to in_progress", async () => {
@@ -644,6 +1038,32 @@ describe("Appointment Module Comprehensive Test Suite", () => {
   });
 
   describe("PATCH /api/v1/appointments/:id/status - Status Machine & completedAt Guard", () => {
+    it("requires appointments.update_status for in-progress transitions", async () => {
+      const createRes = await request(app)
+        .post("/api/v1/appointments")
+        .set("Authorization", `Bearer ${ownerToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          customerId: customer._id.toString(),
+          serviceIds: [serviceHaircut._id.toString()],
+          appointmentDate: getFutureDateStr(30),
+          startTime: "10:00",
+          bookingType: "advance",
+        });
+      expect(createRes.status).toBe(201);
+
+      const editOnlyToken = await createScopedToken(["appointments.edit"]);
+      const response = await request(app)
+        .patch(`/api/v1/appointments/${createRes.body.data.id}/status`)
+        .set("Authorization", `Bearer ${editOnlyToken}`)
+        .send({
+          branchId: branchAId.toString(),
+          status: "in_progress",
+        });
+
+      expect(response.status).toBe(403);
+    });
+
     it("progresses status from scheduled -> in_progress -> completed, populating completedAt", async () => {
       const createRes = await request(app)
         .post("/api/v1/appointments")
@@ -1899,7 +2319,7 @@ describe("Appointment Module Comprehensive Test Suite", () => {
     });
 
     it("rejects commit when initiating appointment version changes concurrently after preview", async () => {
-      const targetDate = getFutureDateStr(34);
+      const targetDate = getFutureDateStr(35);
       const aptRes = await request(app)
         .post("/api/v1/appointments")
         .set("Authorization", `Bearer ${ownerToken}`)
@@ -1912,6 +2332,7 @@ describe("Appointment Module Comprehensive Test Suite", () => {
           startTime: "10:00",
           bookingType: "advance",
         });
+      expect(aptRes.status).toBe(201);
       const aptId = aptRes.body.data.id;
 
       await request(app)

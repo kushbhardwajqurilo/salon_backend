@@ -156,6 +156,9 @@ describe("Authoritative Staff Availability Engine - 28 Production Scenarios", ()
     await Role.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

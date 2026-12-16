@@ -199,6 +199,26 @@ export const createScheme = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
     const userId = req.user.id;
+    const { scopeType, scopeId } = req.body || {};
+
+    const isOrgWide = req.user?.role === "owner" || Boolean(req.user?.hasOrgWideAccess);
+    if (scopeType === "ORGANIZATION" && !isOrgWide) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Organization-wide incentive assignments require organization-wide access.",
+      });
+    }
+    if (scopeType === "BRANCH" && !isOrgWide) {
+      const allowedBranchIds = new Set(
+        (req.user?.branchAccess || []).map((b) => (b.branchId?._id || b.branchId || b).toString()),
+      );
+      if (!scopeId || !allowedBranchIds.has(scopeId.toString())) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You cannot create an incentive assignment for an unauthorized branch.",
+        });
+      }
+    }
     const { name, code, description, schemeType, calculationBasis, rules } =
       req.body;
 
@@ -341,6 +361,26 @@ export const updateScheme = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
     const userId = req.user.id;
+    const { scopeType, scopeId } = req.body || {};
+
+    const isOrgWide = req.user?.role === "owner" || Boolean(req.user?.hasOrgWideAccess);
+    if (scopeType === "ORGANIZATION" && !isOrgWide) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Organization-wide incentive assignments require organization-wide access.",
+      });
+    }
+    if (scopeType === "BRANCH" && !isOrgWide) {
+      const allowedBranchIds = new Set(
+        (req.user?.branchAccess || []).map((b) => (b.branchId?._id || b.branchId || b).toString()),
+      );
+      if (!scopeId || !allowedBranchIds.has(scopeId.toString())) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You cannot create an incentive assignment for an unauthorized branch.",
+        });
+      }
+    }
     const { id } = req.params;
 
     const scheme = await IncentiveScheme.findOne({ _id: id, organizationId });
@@ -410,6 +450,26 @@ export const activateScheme = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
     const userId = req.user.id;
+    const { scopeType, scopeId } = req.body || {};
+
+    const isOrgWide = req.user?.role === "owner" || Boolean(req.user?.hasOrgWideAccess);
+    if (scopeType === "ORGANIZATION" && !isOrgWide) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Organization-wide incentive assignments require organization-wide access.",
+      });
+    }
+    if (scopeType === "BRANCH" && !isOrgWide) {
+      const allowedBranchIds = new Set(
+        (req.user?.branchAccess || []).map((b) => (b.branchId?._id || b.branchId || b).toString()),
+      );
+      if (!scopeId || !allowedBranchIds.has(scopeId.toString())) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You cannot create an incentive assignment for an unauthorized branch.",
+        });
+      }
+    }
     const { id } = req.params;
 
     const scheme = await IncentiveScheme.findOne({ _id: id, organizationId });
@@ -449,6 +509,26 @@ export const pauseScheme = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
     const userId = req.user.id;
+    const { scopeType, scopeId } = req.body || {};
+
+    const isOrgWide = req.user?.role === "owner" || Boolean(req.user?.hasOrgWideAccess);
+    if (scopeType === "ORGANIZATION" && !isOrgWide) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Organization-wide incentive assignments require organization-wide access.",
+      });
+    }
+    if (scopeType === "BRANCH" && !isOrgWide) {
+      const allowedBranchIds = new Set(
+        (req.user?.branchAccess || []).map((b) => (b.branchId?._id || b.branchId || b).toString()),
+      );
+      if (!scopeId || !allowedBranchIds.has(scopeId.toString())) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You cannot create an incentive assignment for an unauthorized branch.",
+        });
+      }
+    }
     const { id } = req.params;
 
     const scheme = await IncentiveScheme.findOne({ _id: id, organizationId });
@@ -480,6 +560,26 @@ export const archiveScheme = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
     const userId = req.user.id;
+    const { scopeType, scopeId } = req.body || {};
+
+    const isOrgWide = req.user?.role === "owner" || Boolean(req.user?.hasOrgWideAccess);
+    if (scopeType === "ORGANIZATION" && !isOrgWide) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Organization-wide incentive assignments require organization-wide access.",
+      });
+    }
+    if (scopeType === "BRANCH" && !isOrgWide) {
+      const allowedBranchIds = new Set(
+        (req.user?.branchAccess || []).map((b) => (b.branchId?._id || b.branchId || b).toString()),
+      );
+      if (!scopeId || !allowedBranchIds.has(scopeId.toString())) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You cannot create an incentive assignment for an unauthorized branch.",
+        });
+      }
+    }
     const { id } = req.params;
 
     const scheme = await IncentiveScheme.findOne({ _id: id, organizationId });
@@ -511,6 +611,26 @@ export const createAssignment = async (req, res, next) => {
   try {
     const organizationId = req.user.organizationId;
     const userId = req.user.id;
+    const { scopeType, scopeId } = req.body || {};
+
+    const isOrgWide = req.user?.role === "owner" || Boolean(req.user?.hasOrgWideAccess);
+    if (scopeType === "ORGANIZATION" && !isOrgWide) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied. Organization-wide incentive assignments require organization-wide access.",
+      });
+    }
+    if (scopeType === "BRANCH" && !isOrgWide) {
+      const allowedBranchIds = new Set(
+        (req.user?.branchAccess || []).map((b) => (b.branchId?._id || b.branchId || b).toString()),
+      );
+      if (!scopeId || !allowedBranchIds.has(scopeId.toString())) {
+        return res.status(403).json({
+          success: false,
+          message: "Access denied. You cannot create an incentive assignment for an unauthorized branch.",
+        });
+      }
+    }
 
     const assignment = await schemeAssignmentService.createAssignment(
       req.body,

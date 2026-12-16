@@ -87,6 +87,9 @@ describe("Appointment ↔ Subscription Integration Flow Tests", () => {
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

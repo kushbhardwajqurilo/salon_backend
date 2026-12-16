@@ -209,6 +209,9 @@ describe("Incentives authenticated scope integration", () => {
         Organization.deleteMany({ _id: { $in: [organizationA._id, organizationB._id] } }),
       ]);
     }
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

@@ -239,6 +239,9 @@ describe("E2E Security Fixture Verification (Phase 5.4.2)", () => {
     await Staff.deleteMany({});
     await Session.deleteMany({});
     await Permission.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
   });
 

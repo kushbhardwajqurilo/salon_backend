@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import mongoose from "mongoose";
 import { AppError } from "../../utils/errors.js";
 import { LeaveService } from "../../services/leaves/leave.service.js";
+import { AuditLogService } from "../../services/audit/auditLog.service.js";
 import {
   approveLeave,
   cancelLeave,
@@ -23,6 +24,7 @@ describe("Leave Controller Phase 5", () => {
   let leaveDto;
 
   beforeEach(() => {
+    jest.spyOn(AuditLogService.prototype, "createAuditLog").mockResolvedValue({});
     jest.clearAllMocks();
 
     orgId = new mongoose.Types.ObjectId().toString();

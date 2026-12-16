@@ -198,7 +198,10 @@ export const syncPermissionsLogic = async () => {
     "branches.view",
     "logs.view",
   ];
-  let managerRoles = await Role.find({ name: "manager" });
+  let managerRoles = await Role.find({
+    name: "manager",
+    $or: [{ isSystem: true }, { organizationId: null }],
+  });
   const managerPermDocs = await Permission.find({
     name: { $in: DEFAULT_MANAGER_PERM_NAMES },
   });

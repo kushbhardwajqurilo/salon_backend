@@ -24,7 +24,13 @@ describe("Permissions Synchronization Integration Tests (Modern Canonical Suite)
     await Permission.deleteMany({});
     await Role.deleteMany({});
     await User.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.connection.close();
+    if (redis && typeof redis.quit === "function") {
+      await redis.quit().catch(() => {});
+    }
   }, 30000);
 
   beforeEach(async () => {
@@ -86,10 +92,16 @@ describe("Permissions Synchronization Integration Tests (Modern Canonical Suite)
   }, 30000);
 
   it("Manager receives configured operational defaults including incentives.view and incentives.rules.manage", async () => {
+    const sysOrgId = new mongoose.Types.ObjectId();
+    const customOrgId = new mongoose.Types.ObjectId();
+    await Role.create({ name: "manager", isSystem: true, organizationId: sysOrgId, permissions: [] });
+    await Role.create({ name: "manager", isSystem: false, organizationId: customOrgId, permissions: [] });
+
     await syncPermissionsLogic();
 
-    const manager = await Role.findOne({ name: "manager" }).populate("permissions");
+    const manager = await Role.findOne({ name: "manager", isSystem: true, organizationId: sysOrgId }).populate("permissions");
     expect(manager).toBeDefined();
+    expect(manager).not.toBeNull();
     const managerPermNames = manager.permissions.map((p) => p.name);
 
     // Manager must receive intended incentives permissions
@@ -100,6 +112,10 @@ describe("Permissions Synchronization Integration Tests (Modern Canonical Suite)
 
     // Manager must NOT receive all system permissions (e.g., settings.backups or superadmin privileges)
     expect(manager.permissions.length).toBeLessThan(CANONICAL_PERMISSIONS.length);
+
+    // Non-system custom manager role must remain untouched
+    const customManager = await Role.findOne({ name: "manager", isSystem: false, organizationId: customOrgId });
+    expect(customManager.permissions).toHaveLength(0);
   }, 30000);
 
   it("Synchronization is strictly idempotent without duplicates or ID mutation", async () => {

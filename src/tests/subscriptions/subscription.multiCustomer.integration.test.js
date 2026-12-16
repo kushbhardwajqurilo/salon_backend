@@ -57,6 +57,9 @@ describe("Multi-Customer Subscriptions, Member Isolation & Exact Idempotency Tes
     await Permission.deleteMany({});
     await Branch.deleteMany({});
     await Organization.deleteMany({});
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.disconnect();
   });
 

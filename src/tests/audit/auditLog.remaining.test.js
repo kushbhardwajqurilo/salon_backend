@@ -44,6 +44,9 @@ describe("Remaining Audit Module Integration Coverage", () => {
   afterAll(async () => {
     await AuditLog.collection.deleteMany({});
     await Branch.deleteMany({ organizationId: orgId });
+    if (mongoose.connection.readyState === 1) {
+      await mongoose.connection.dropDatabase();
+    }
     await mongoose.disconnect();
   });
 

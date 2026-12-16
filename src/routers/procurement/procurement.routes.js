@@ -36,6 +36,7 @@ const withIdParam = (schema = z.object({})) =>
 router.get(
   "/overview",
   authenticate,
+  requireBranchScope,
   authorize("procurement.orders.view"),
   procurementController.getProcurementOverview
 );
@@ -107,6 +108,7 @@ router.get(
 router.get(
   "/orders/:id",
   authenticate,
+  requireBranchScope,
   authorize("procurement.orders.view"),
   validate(withIdParam()),
   procurementController.getPurchaseOrder
@@ -115,6 +117,7 @@ router.get(
 router.patch(
   "/orders/:id/status",
   authenticate,
+  requireBranchScope,
   authorize("procurement.orders.update"),
   validate(updatePurchaseOrderStatusSchema),
   procurementController.updatePurchaseOrderStatus
@@ -165,6 +168,7 @@ router.get(
 router.get(
   "/invoices/:id",
   authenticate,
+  requireBranchScope,
   authorize("procurement.orders.view"),
   validate(withIdParam()),
   procurementController.getSupplierInvoice
@@ -173,6 +177,7 @@ router.get(
 router.get(
   "/invoices/:id/pdf",
   authenticate,
+  requireBranchScope,
   authorize("procurement.orders.view"),
   validate(withIdParam()),
   procurementController.getSupplierInvoicePdf

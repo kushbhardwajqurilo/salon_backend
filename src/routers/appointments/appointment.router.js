@@ -1,10 +1,11 @@
 import express from "express";
 import { authenticate } from "../../middleware/auth.js";
-import { requireOrganizationScope, requireBranchScope } from "../../middleware/branchScope.js";
+import { requireOrganizationScope, requireBranchScope, requireActiveBranch } from "../../middleware/branchScope.js";
 import { requirePermission } from "../../middleware/rbac.js";
 import { validate } from "../../middleware/validate.js";
 import {
   createAppointmentSchema,
+  appointmentBookingLookupSchema,
   updateAppointmentSchema,
   rescheduleAppointmentSchema,
   updateAppointmentStatusSchema,
@@ -35,6 +36,7 @@ import {
   upsellSubscription,
   upsellMembership,
 } from "../../controllers/appointments/appointment.controller.js";
+import { getAppointmentBookingLookup } from "../../controllers/appointments/appointmentBookingLookup.controller.js";
 import {
   getStaffAvailability,
   getCalendarAvailability,
@@ -88,9 +90,17 @@ router.use(requireOrganizationScope);
 
 // READ Operations
 router.get(
+  "/booking-lookups/:kind",
+  requireActiveBranch,
+  validate(appointmentBookingLookupSchema),
+  requirePermission(["appointments.create", "appointments.assign_staff"]),
+  getAppointmentBookingLookup
+);
+
+router.get(
   "/availability/staff",
   validate(getStaffAvailabilityQuerySchema),
-  requirePermission("appointments.view"),
+  requirePermission(["appointments.view", "appointments.create"]),
   getStaffAvailability
 );
 
@@ -128,7 +138,7 @@ router.put(
   "/:id",
   validateMutationBranch,
   validate(updateAppointmentSchema),
-  requirePermission("appointments.create"),
+  requirePermission("appointments.edit"),
   updateAppointment
 );
 

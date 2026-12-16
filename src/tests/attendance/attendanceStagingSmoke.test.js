@@ -283,6 +283,9 @@ describe('Attendance Staging Controlled Smoke Test Suite', () => {
 
   afterAll(async () => {
     if (mongoose.connection.readyState === 1) {
+      if (mongoose.connection.readyState === 1) {
+        await mongoose.connection.dropDatabase();
+      }
       await mongoose.connection.close();
     }
   });
