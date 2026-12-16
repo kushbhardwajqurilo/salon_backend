@@ -165,7 +165,7 @@ export const renewSubscription = asyncHandler(async (req, res) => {
 });
 
 export const sendRedemptionOTP = asyncHandler(async (req, res) => {
-  const branchId = req.body.branchId || req.branchId || req.headers["x-branch-id"];
+  const branchId = req.branchId || req.body.branchId || req.headers["x-branch-id"];
   const memberCustomerId = req.body.memberCustomerId || null;
   const result = await subscriptionService.sendRedemptionOTP(
     req.params.id,
@@ -178,7 +178,7 @@ export const sendRedemptionOTP = asyncHandler(async (req, res) => {
 });
 
 export const redeemSubscription = asyncHandler(async (req, res) => {
-  const branchId = req.body.branchId || req.branchId || req.headers["x-branch-id"];
+  const branchId = req.branchId || req.body.branchId || req.headers["x-branch-id"];
   const {
     otp,
     services,

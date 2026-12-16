@@ -19,7 +19,7 @@ router.post(
   "/",
   authenticate,
   requireBranchScope,
-  authorize("finance.manage"),
+  authorize("campaigns.send"),
   async (req, res, next) => {
     try {
       const {
@@ -97,7 +97,7 @@ router.get(
   "/",
   authenticate,
   requireBranchScope,
-  authorize("finance.view"),
+  authorize(["campaigns.view", "finance.view"]),
   async (req, res, next) => {
     try {
       const { status, channel, page, limit } = req.query;
@@ -137,7 +137,7 @@ router.get(
   "/:id",
   authenticate,
   requireBranchScope,
-  authorize("finance.view"),
+  authorize(["campaigns.view", "finance.view"]),
   async (req, res, next) => {
     try {
       const campaign = await Campaign.findOne({
@@ -164,7 +164,7 @@ router.get(
   "/:id/performance",
   authenticate,
   requireBranchScope,
-  authorize("finance.view"),
+  authorize(["campaigns.view", "finance.view"]),
   async (req, res, next) => {
     try {
       const { startDate, endDate } = req.query;

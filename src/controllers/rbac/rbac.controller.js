@@ -3,13 +3,17 @@ import { RoleService, invalidateRoleCache } from "../../services/roles/role.serv
 import { AuditLogService, extractAuditContext } from "../../services/audit/auditLog.service.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import { sendResponse } from "../../utils/response.js";
-import { asyncHandler } from "../../utils/errors.js";
+import { asyncHandler, AppError } from "../../utils/errors.js";
+import { assertCanDelegateRole } from "../../utils/roleDelegation.js";
 
 const permissionService = new PermissionService();
 const roleService = new RoleService();
 const auditLogService = new AuditLogService();
 
 export const createPermission = asyncHandler(async (req, res) => {
+  if (req.user?.role !== "superadmin") {
+    throw new AppError("Global permission creation is restricted to platform administrators.", 403);
+  }
   const permission = await permissionService.createPermission(req.body, req.user.id);
   await auditLogService.createAuditLog(
     {
@@ -31,6 +35,13 @@ export const listPermissions = asyncHandler(async (req, res) => {
     organizationId: req.organizationId,
   });
   return sendResponse(res, 200, "Permissions retrieved successfully", result.data, result.meta);
+});
+
+export const getRelationshipCatalog = asyncHandler(async (req, res) => {
+  const catalog = await permissionService.getRelationshipCatalog({
+    organizationId: req.organizationId,
+  });
+  return sendResponse(res, 200, "Permission relationship catalog retrieved successfully", catalog);
 });
 
 export const listModules = asyncHandler(async (req, res) => {
@@ -69,6 +80,10 @@ export const getRoleById = asyncHandler(async (req, res) => {
 export const assignPermissionsToRole = asyncHandler(async (req, res) => {
   const { roleId } = req.params;
   const { permissions } = req.body;
+
+  if (req.user?.role !== "owner") {
+    assertCanDelegateRole(req.user, { permissions });
+  }
 
   const role = await roleService.assignPermissionsToRole(roleId, permissions, req.organizationId, req.user?.id);
 

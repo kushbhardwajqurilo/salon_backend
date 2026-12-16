@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { authenticate } from "../../middleware/auth.js";
-import { requireOrganizationScope } from "../../middleware/branchScope.js";
+import { requireOrganizationScope, requireBranchScope } from "../../middleware/branchScope.js";
 import { authorize } from "../../middleware/rbac.js";
 import * as notificationController from "../../controllers/notifications/notification.controller.js";
 
@@ -39,26 +39,31 @@ router.post(
 // Automations (safely restricted: no automation permission exists in permissions.js yet)
 router.get(
   "/automations",
+  requireBranchScope,
   authorize("notifications.automations.manage"),
   notificationController.listAutomations,
 );
 router.post(
   "/automations",
+  requireBranchScope,
   authorize("notifications.automations.manage"),
   notificationController.createAutomationHandler,
 );
 router.patch(
   "/automations/:id/toggle",
+  requireBranchScope,
   authorize("notifications.automations.manage"),
   notificationController.toggleAutomationHandler,
 );
 router.patch(
   "/automations/:id/schedule",
+  requireBranchScope,
   authorize("notifications.automations.manage"),
   notificationController.updateAutomationScheduleHandler,
 );
 router.delete(
   "/automations/:id",
+  requireBranchScope,
   authorize("notifications.automations.manage"),
   notificationController.deleteAutomationHandler,
 );

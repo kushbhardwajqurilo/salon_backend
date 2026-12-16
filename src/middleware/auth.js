@@ -50,7 +50,7 @@ export const authenticate = asyncHandler(async (req, res, next) => {
       }));
     }
 
-    let roleName = "owner";
+    let roleName = null;
     if (user.role && typeof user.role === "object" && user.role.name) {
       roleName = user.role.name;
     } else if (user.role && mongoose.Types.ObjectId.isValid(user.role)) {

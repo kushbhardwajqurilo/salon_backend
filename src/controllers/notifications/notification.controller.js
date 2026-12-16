@@ -184,14 +184,25 @@ export const listAutomations = asyncHandler(async (req, res) => {
 
 export const createAutomationHandler = asyncHandler(async (req, res) => {
   const { name, description, triggerType, eventType, scheduleCron, channel, purpose, branchId, templateId } = req.body;
+  const isOrgWide = req.user?.role === "owner" || Boolean(req.user?.hasOrgWideAccess);
+  const resolvedBranchId = req.branchId || (isOrgWide ? branchId || null : null);
+  if (!isOrgWide && !resolvedBranchId) {
+    return res.status(403).json({ success: false, message: "Branch scope is required to create an automation" });
+  }
   const doc = await createAutomation(
-    { name, description, triggerType, eventType, scheduleCron, channel, purpose, branchId: branchId || null, templateId: templateId || null },
+    { name, description, triggerType, eventType, scheduleCron, channel, purpose, branchId: resolvedBranchId, templateId: templateId || null },
     { organizationId: req.organizationId, userId: req.user?.id || null },
   );
   res.status(201).json({ success: true, data: doc });
 });
 
 export const toggleAutomationHandler = asyncHandler(async (req, res) => {
+  if (req.branchId) {
+    const existing = await NotificationAutomation.findOne({ _id: req.params.id, organizationId: req.organizationId, branchId: req.branchId }).lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Automation not found in this branch" });
+    }
+  }
   const doc = await setAutomationEnabled(req.params.id, Boolean(req.body.isEnabled), {
     organizationId: req.organizationId,
     userId: req.user?.id || null,
@@ -200,6 +211,12 @@ export const toggleAutomationHandler = asyncHandler(async (req, res) => {
 });
 
 export const updateAutomationScheduleHandler = asyncHandler(async (req, res) => {
+  if (req.branchId) {
+    const existing = await NotificationAutomation.findOne({ _id: req.params.id, organizationId: req.organizationId, branchId: req.branchId }).lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Automation not found in this branch" });
+    }
+  }
   const doc = await updateAutomationSchedule(
     req.params.id,
     { scheduleCron: req.body.scheduleCron },
@@ -209,6 +226,12 @@ export const updateAutomationScheduleHandler = asyncHandler(async (req, res) => 
 });
 
 export const deleteAutomationHandler = asyncHandler(async (req, res) => {
+  if (req.branchId) {
+    const existing = await NotificationAutomation.findOne({ _id: req.params.id, organizationId: req.organizationId, branchId: req.branchId }).lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Automation not found in this branch" });
+    }
+  }
   const doc = await deleteAutomation(req.params.id, { organizationId: req.organizationId });
   res.json({ success: true, data: doc });
 });

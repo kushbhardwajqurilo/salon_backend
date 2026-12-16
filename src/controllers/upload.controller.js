@@ -5,7 +5,7 @@ import {
 } from "../services/cloudinary.service.js";
 import { env } from "../config/env.js";
 import { AuditLogService } from "../services/audit/auditLog.service.js";
-import { AUDIT_ACTIONS } from "../models/audit/auditLog.model.js";
+import { AUDIT_ACTIONS, AuditLog } from "../models/audit/auditLog.model.js";
 
 const auditLogService = new AuditLogService();
 
@@ -29,10 +29,18 @@ export const generateUploadSignature = async (req, res) => {
       });
     }
 
+    const orgId = req.user?.organizationId;
+    if (!orgId) {
+      return res.status(401).json({
+        success: false,
+        message: "Organization context is required for upload signing.",
+      });
+    }
+
     const folderConfig = ALLOWED_FOLDERS[folder];
     const timestamp = Math.round(new Date().getTime() / 1000);
     const uniqueSuffix = crypto.randomBytes(4).toString("hex");
-    const publicId = `${folder}/${Date.now()}_${uniqueSuffix}`;
+    const publicId = `${folder}/org_${orgId}/${Date.now()}_${uniqueSuffix}`;
 
     // Cloudinary signing contract: parameters must be signed in alphabetical order
     const paramsToSign = {
@@ -98,29 +106,52 @@ export const generateUploadSignature = async (req, res) => {
  */
 export const cleanupUpload = async (req, res) => {
   try {
-    const { publicId, url } = req.body;
-    const target = publicId || url;
+    const orgId = req.user?.organizationId;
+    if (!orgId) {
+      return res.status(401).json({
+        success: false,
+        message: "Organization context is required for asset cleanup.",
+      });
+    }
 
-    if (!target) {
+    const { publicId, url } = req.body;
+    const rawTarget = publicId || url;
+
+    if (!rawTarget || typeof rawTarget !== "string" || !rawTarget.trim()) {
       return res.status(400).json({
         success: false,
         message: "A publicId or url is required for asset cleanup.",
       });
     }
 
-    await deleteFromCloudinary(target);
+    const resolvedPublicId = rawTarget.trim();
+    const ownershipRecord = await AuditLog.findOne({
+      action: AUDIT_ACTIONS.MEDIA_UPLOAD_SIGNED,
+      entityType: "MediaUpload",
+      entityId: resolvedPublicId,
+      organizationId: orgId,
+    });
+
+    if (!ownershipRecord) {
+      return res.status(403).json({
+        success: false,
+        message: "Access denied: asset does not belong to your organization.",
+      });
+    }
+
+    await deleteFromCloudinary(resolvedPublicId);
 
     await auditLogService
       .createAuditLog(
         {
           action: AUDIT_ACTIONS.MEDIA_UPLOAD_CLEANED,
           entityType: "MediaUpload",
-          entityId: target,
+          entityId: resolvedPublicId,
           branchId: req.branchId || req.user?.branchId || null,
-          description: `Cleaned up media asset ${target}`,
+          description: `Cleaned up media asset ${resolvedPublicId}`,
           metadata: { publicId, url },
         },
-        req.user?.organizationId || null,
+        orgId,
         req.user?._id || req.user?.id || null,
       )
       .catch(() => {});

@@ -231,6 +231,46 @@ export const createUser = asyncHandler(async (req, res) => {
   );
 });
 
+const assertCanManageTargetUser = async (actor, targetUser, organizationId) => {
+  if (actor?.role === "owner") return;
+
+  if (!actor?.hasOrgWideAccess) {
+    if (targetUser.hasOrgWideAccess) {
+      throw new AppError(
+        "Access denied. Cannot modify a user with organization-wide access.",
+        403,
+      );
+    }
+
+    const actorBranchIds = new Set(
+      (actor?.branchAccess || []).map((b) =>
+        (b.branchId?._id || b.branchId || b).toString(),
+      ),
+    );
+    const targetBranchIds = (targetUser.branchAccess || []).map((b) =>
+      (b.branchId?._id || b.branchId || b).toString(),
+    );
+
+    if (targetBranchIds.some((id) => !actorBranchIds.has(id))) {
+      throw new AppError(
+        "Access denied. You do not have branch authority over this user.",
+        403,
+      );
+    }
+  }
+
+  const existingRoleId = targetUser.role?._id || targetUser.role;
+  if (existingRoleId) {
+    const existingRole = await roleRepo.findRoleByIdAndOrg(
+      existingRoleId,
+      organizationId,
+    );
+    if (existingRole) {
+      assertCanDelegateRole(actor, existingRole);
+    }
+  }
+};
+
 export const updateUser = asyncHandler(async (req, res) => {
   const organizationId = req.organizationId;
   const {
@@ -248,6 +288,8 @@ export const updateUser = asyncHandler(async (req, res) => {
   if (!existingUser) {
     throw new AppError("User not found", 404);
   }
+
+  await assertCanManageTargetUser(req.user, existingUser, organizationId);
 
   // Validate user update for privilege escalation and branch authorization
   await validateUserUpdate(req.user, existingUser, req.body);
@@ -374,6 +416,12 @@ export const updateUser = asyncHandler(async (req, res) => {
 export const updateUserStatus = asyncHandler(async (req, res) => {
   const organizationId = req.organizationId;
   const { status } = req.body;
+
+  const existingUser = await userRepo.findById(req.params.id, organizationId);
+  if (!existingUser) {
+    throw new AppError("User not found", 404);
+  }
+  await assertCanManageTargetUser(req.user, existingUser, organizationId);
 
   const updatedUser = await userService.updateUserStatus(
     req.params.id,

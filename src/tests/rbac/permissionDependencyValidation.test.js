@@ -2,6 +2,7 @@ import { jest } from "@jest/globals";
 import { validatePermissionSetDependencies } from "../../config/permissions.js";
 import { RoleService } from "../../services/roles/role.service.js";
 import { getAppointmentBookingLookup } from "../../controllers/appointments/appointmentBookingLookup.controller.js";
+import { redis } from "../../utils/redis.js";
 
 describe("Permission Dependency Validation (Phase 2)", () => {
   it("accepts finance.create when either finance.view OR finance.cash_register.view is present", () => {
@@ -40,6 +41,8 @@ describe("Permission Dependency Validation (Phase 2)", () => {
       findManyByNames: jest.fn().mockResolvedValue([{ _id: "p1", name: "finance.create" }]),
     };
 
+    const redisDelSpy = jest.spyOn(redis, "del");
+
     await expect(
       service.assignPermissionsToRole("role-1", ["finance.create"], "org-1", "user-1")
     ).rejects.toMatchObject({
@@ -47,6 +50,27 @@ describe("Permission Dependency Validation (Phase 2)", () => {
       code: "MISSING_REQUIRED_PERMISSIONS",
     });
     expect(saveMock).not.toHaveBeenCalled();
+    expect(redisDelSpy).not.toHaveBeenCalled();
+    redisDelSpy.mockRestore();
+  });
+
+  it("allows advisory relationships, valid conditional pairs, and legacy roles unaffected until saved", async () => {
+    expect(validatePermissionSetDependencies(["roles.update"], { organizationId: "org-1" })).toEqual([]);
+    expect(
+      validatePermissionSetDependencies(["appointments.update_status", "subscriptions.redeem"], {
+        organizationId: "org-1",
+      })
+    ).toEqual([]);
+    const missingConditional = validatePermissionSetDependencies(["appointments.update_status"], {
+      organizationId: "org-1",
+    });
+    expect(missingConditional).toHaveLength(1);
+    expect(missingConditional[0]).toMatchObject({
+      parentKey: "appointments.update_status",
+      anyOf: ["subscriptions.redeem"],
+      type: "conditional",
+      conditionId: "subscription_completion_workflow",
+    });
   });
 
   it("denies appointments.assign_staff from accessing non-staff booking lookups (403)", async () => {

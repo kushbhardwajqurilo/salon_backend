@@ -283,6 +283,7 @@ export class FifoDepletionService {
   static async reverseMovement({
     movementId,
     organizationId,
+    branchId = null,
     actorId,
     reason = "Return / Reversal",
     returnQuantity = null, // If null, full reversal of the original movement
@@ -298,6 +299,7 @@ export class FifoDepletionService {
     const originalMovement = await StockMovement.findOne({
       _id: movementId,
       organizationId,
+      ...(branchId ? { branchId } : {}),
     }).session(session);
 
     if (!originalMovement) {

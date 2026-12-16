@@ -3,6 +3,10 @@ import {
   resolvePermissionDependencies,
   isCanonicalPermission,
 } from "../../config/permissions.js";
+import {
+  resolvePermissionRelationships,
+  getFullRelationshipCatalog,
+} from "../../config/permissionRelationships.js";
 import { AppError } from "../../utils/errors.js";
 import { redis } from "../../utils/redis.js";
 
@@ -34,12 +38,17 @@ export class PermissionService {
         ...plain,
         isCanonical: isCanonicalPermission(permKey),
         dependencies: resolvePermissionDependencies(permKey, context),
+        relationships: resolvePermissionRelationships(permKey, context),
       };
     });
     return {
       ...result,
       data: enrichedData,
     };
+  }
+
+  async getRelationshipCatalog(context = {}) {
+    return getFullRelationshipCatalog(context);
   }
 
   async listModules() {
