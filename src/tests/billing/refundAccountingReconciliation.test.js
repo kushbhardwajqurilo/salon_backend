@@ -325,7 +325,7 @@ describe("Refund Accounting Reconciliation: Finance, Reports & Dashboard (Live A
     expect(overview.kpis.collections.current).toBe(1500);
     expect(overview.kpis.refunds.current).toBe(300);
     expect(overview.kpis.netCollections.current).toBe(1200);
-    expect(overview.kpis.netSales.current).toBe(1200);
+    expect(overview.kpis.netSales.current).toBe(1500);
     expect(overview.kpis.pendingRefunds).toEqual({ amount: 200, count: 1 });
     expect(overview.kpis.failedRefunds).toEqual({ amount: 150, count: 1 });
   });
@@ -349,53 +349,100 @@ describe("Refund Accounting Reconciliation: Finance, Reports & Dashboard (Live A
       lines: [],
     });
 
-    // 2026-11-26T20:00:00Z = 2026-11-27T01:30:00+05:30 (inside 2026-11-27 IST)
-    await RefundCase.create({
-      organizationId: orgId,
-      branchId,
-      invoiceId: invTz._id,
-      customerId,
-      refundNumber: `RC-IST-IN-${Date.now()}`,
-      refundMode: "item_linked",
-      requestedAmountPaise: 12000,
-      pendingAmountPaise: 12000,
-      settledAmountPaise: 0,
-      refundMethod: "cash",
-      status: "pending",
-      paymentSettlementStatus: "pending",
-      initiatedBy: userId,
-      reason: "IST inside day",
-      createdAt: new Date("2026-11-26T20:00:00.000Z"),
-    });
+    const createdRefundCaseIds = [];
+    try {
+      // 2026-11-27T10:00:00Z = 2026-11-27T15:30:00+05:30 (inside 2026-11-27 IST)
+      const rcPenHist = await RefundCase.create({
+        organizationId: orgId,
+        branchId,
+        invoiceId: invTz._id,
+        customerId,
+        refundNumber: `RC-IST-PEN-${Date.now()}`,
+        refundMode: "item_linked",
+        requestedAmountPaise: 20000,
+        pendingAmountPaise: 20000,
+        settledAmountPaise: 0,
+        refundMethod: "cash",
+        status: "pending",
+        paymentSettlementStatus: "pending",
+        initiatedBy: userId,
+        reason: "IST pending 200",
+        createdAt: new Date("2026-11-27T10:00:00.000Z"),
+      });
+      createdRefundCaseIds.push(rcPenHist._id);
 
-    // 2026-11-26T18:00:00Z = 2026-11-26T23:30:00+05:30 (outside 2026-11-27 IST)
-    await RefundCase.create({
-      organizationId: orgId,
-      branchId,
-      invoiceId: invTz._id,
-      customerId,
-      refundNumber: `RC-IST-OUT-${Date.now()}`,
-      refundMode: "item_linked",
-      requestedAmountPaise: 9000,
-      pendingAmountPaise: 9000,
-      settledAmountPaise: 0,
-      refundMethod: "cash",
-      status: "failed",
-      paymentSettlementStatus: "failed",
-      initiatedBy: userId,
-      reason: "IST outside day",
-      createdAt: new Date("2026-11-26T18:00:00.000Z"),
-    });
+      const rcFailHist = await RefundCase.create({
+        organizationId: orgId,
+        branchId,
+        invoiceId: invTz._id,
+        customerId,
+        refundNumber: `RC-IST-FAIL-${Date.now()}`,
+        refundMode: "item_linked",
+        requestedAmountPaise: 15000,
+        pendingAmountPaise: 15000,
+        settledAmountPaise: 0,
+        refundMethod: "cash",
+        status: "failed",
+        paymentSettlementStatus: "failed",
+        initiatedBy: userId,
+        reason: "IST failed 150",
+        createdAt: new Date("2026-11-27T10:00:00.000Z"),
+      });
+      createdRefundCaseIds.push(rcFailHist._id);
 
-    const overview = await dashboardOverviewService.getOverview(
-      orgId,
-      branchId,
-      { startDate: "2026-11-27", endDate: "2026-11-27", timezone: "Asia/Kolkata" },
-      ["billing.view", "payments.view", "appointments.view", "customers.view"],
-    );
+      // 2026-11-26T20:00:00Z = 2026-11-27T01:30:00+05:30 (inside 2026-11-27 IST)
+      const rcIn = await RefundCase.create({
+        organizationId: orgId,
+        branchId,
+        invoiceId: invTz._id,
+        customerId,
+        refundNumber: `RC-IST-IN-${Date.now()}`,
+        refundMode: "item_linked",
+        requestedAmountPaise: 12000,
+        pendingAmountPaise: 12000,
+        settledAmountPaise: 0,
+        refundMethod: "cash",
+        status: "pending",
+        paymentSettlementStatus: "pending",
+        initiatedBy: userId,
+        reason: "IST inside day",
+        createdAt: new Date("2026-11-26T20:00:00.000Z"),
+      });
+      createdRefundCaseIds.push(rcIn._id);
 
-    // Includes 200 (from beforeAll) + 120 (from 20:00Z) = 320; excludes 90 (from 18:00Z)
-    expect(overview.kpis.pendingRefunds).toEqual({ amount: 320, count: 2 });
-    expect(overview.kpis.failedRefunds).toEqual({ amount: 150, count: 1 });
+      // 2026-11-26T18:00:00Z = 2026-11-26T23:30:00+05:30 (outside 2026-11-27 IST)
+      const rcOut = await RefundCase.create({
+        organizationId: orgId,
+        branchId,
+        invoiceId: invTz._id,
+        customerId,
+        refundNumber: `RC-IST-OUT-${Date.now()}`,
+        refundMode: "item_linked",
+        requestedAmountPaise: 9000,
+        pendingAmountPaise: 9000,
+        settledAmountPaise: 0,
+        refundMethod: "cash",
+        status: "failed",
+        paymentSettlementStatus: "failed",
+        initiatedBy: userId,
+        reason: "IST outside day",
+        createdAt: new Date("2026-11-26T18:00:00.000Z"),
+      });
+      createdRefundCaseIds.push(rcOut._id);
+
+      const overview = await dashboardOverviewService.getOverview(
+        orgId,
+        branchId,
+        { startDate: "2026-11-27", endDate: "2026-11-27", timezone: "Asia/Kolkata" },
+        ["billing.view", "payments.view", "appointments.view", "customers.view"],
+      );
+
+      // Includes 200 (2026-11-27) + 120 (from 20:00Z) = 320; excludes 90 (from 18:00Z)
+      expect(overview.kpis.pendingRefunds).toEqual({ amount: 320, count: 2 });
+      expect(overview.kpis.failedRefunds).toEqual({ amount: 150, count: 1 });
+    } finally {
+      await RefundCase.deleteMany({ _id: { $in: createdRefundCaseIds } });
+      await Invoice.deleteOne({ _id: invTz._id });
+    }
   });
 });

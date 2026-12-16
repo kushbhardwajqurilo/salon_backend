@@ -173,6 +173,11 @@ export class DashboardOverviewService {
    * Aggregates executive KPIs, trends, and domain intelligence.
    */
   async getOverview(organizationId, branchId, query, userPermissions = []) {
+    const hasBilling = userPermissions.includes("billing.view");
+    const hasPayments = userPermissions.includes("payments.view");
+    const hasAppts = userPermissions.includes("appointments.view");
+    const hasCustomers = userPermissions.includes("customers.view");
+
     const { startDate, endDate, compareWith = "previous_period" } = query;
     const meta = await this._resolveMeta(
       organizationId,
@@ -242,14 +247,16 @@ export class DashboardOverviewService {
         startAt: { $gte: cmpStartUtc, $lte: cmpEndUtc },
       };
 
-      prevNewCustomersCount = await Customer.countDocuments({
-        organizationId: new mongoose.Types.ObjectId(organizationId),
-        isDeleted: { $ne: true },
-        createdAt: { $gte: cmpStartUtc, $lte: cmpEndUtc },
-        ...(branchId
-          ? { visitedBranchIds: new mongoose.Types.ObjectId(branchId) }
-          : {}),
-      });
+      prevNewCustomersCount = hasCustomers
+        ? await Customer.countDocuments({
+            organizationId: new mongoose.Types.ObjectId(organizationId),
+            isDeleted: { $ne: true },
+            createdAt: { $gte: cmpStartUtc, $lte: cmpEndUtc },
+            ...(branchId
+              ? { visitedBranchIds: new mongoose.Types.ObjectId(branchId) }
+              : {}),
+          })
+        : 0;
     }
 
     // =========================================================================
@@ -267,21 +274,23 @@ export class DashboardOverviewService {
       repeatCustomerStats,
     ] = await Promise.all([
       // Current Invoices Aggregation
-      Invoice.aggregate([
-        { $match: currentInvoiceScope },
-        {
-          $group: {
-            _id: null,
-            grossSales: { $sum: "$subtotal" },
-            discountsTotal: { $sum: "$discountTotal" },
-            netSales: { $sum: "$payableAmount" },
-            invoiceCount: { $sum: 1 },
-          },
-        },
-      ]),
+      hasBilling
+        ? Invoice.aggregate([
+            { $match: currentInvoiceScope },
+            {
+              $group: {
+                _id: null,
+                grossSales: { $sum: "$subtotal" },
+                discountsTotal: { $sum: "$discountTotal" },
+                netSales: { $sum: "$payableAmount" },
+                invoiceCount: { $sum: 1 },
+              },
+            },
+          ])
+        : Promise.resolve([]),
 
       // Previous Invoices Aggregation
-      prevInvoiceScope
+      hasBilling && prevInvoiceScope
         ? Invoice.aggregate([
             { $match: prevInvoiceScope },
             {
@@ -297,19 +306,21 @@ export class DashboardOverviewService {
         : Promise.resolve([]),
 
       // Current Payments Aggregation
-      Payment.aggregate([
-        { $match: currentPaymentScope },
-        {
-          $group: {
-            _id: "$type",
-            totalAmount: { $sum: "$amount" },
-            count: { $sum: 1 },
-          },
-        },
-      ]),
+      hasPayments
+        ? Payment.aggregate([
+            { $match: currentPaymentScope },
+            {
+              $group: {
+                _id: "$type",
+                totalAmount: { $sum: "$amount" },
+                count: { $sum: 1 },
+              },
+            },
+          ])
+        : Promise.resolve([]),
 
       // Previous Payments Aggregation
-      prevPaymentScope
+      hasPayments && prevPaymentScope
         ? Payment.aggregate([
             { $match: prevPaymentScope },
             {
@@ -322,57 +333,61 @@ export class DashboardOverviewService {
         : Promise.resolve([]),
 
       // Outstanding Receivables across currently open finalized invoices
-      Invoice.aggregate([
-        {
-          $match: {
-            ...this._buildScope(organizationId, branchId),
-            status: "finalized",
-            paymentStatus: { $in: ["unpaid", "partially_paid"] },
-          },
-        },
-        {
-          $group: {
-            _id: null,
-            totalOutstanding: { $sum: "$amountDue" },
-            count: { $sum: 1 },
-          },
-        },
-      ]),
+      hasBilling
+        ? Invoice.aggregate([
+            {
+              $match: {
+                ...this._buildScope(organizationId, branchId),
+                status: "finalized",
+                paymentStatus: { $in: ["unpaid", "partially_paid"] },
+              },
+            },
+            {
+              $group: {
+                _id: null,
+                totalOutstanding: { $sum: "$amountDue" },
+                count: { $sum: 1 },
+              },
+            },
+          ])
+        : Promise.resolve([]),
 
       // Current Appointments Aggregation
-      Appointment.aggregate([
-        { $match: currentAppointmentScope },
-        {
-          $group: {
-            _id: null,
-            totalAppointments: { $sum: 1 },
-            completed: {
-              $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] },
+      hasAppts
+        ? Appointment.aggregate([
+            { $match: currentAppointmentScope },
+            {
+              $group: {
+                _id: null,
+                totalAppointments: { $sum: 1 },
+                completed: {
+                  $sum: { $cond: [{ $eq: ["$status", "completed"] }, 1, 0] },
+                },
+                cancelled: {
+                  $sum: { $cond: [{ $eq: ["$status", "cancelled"] }, 1, 0] },
+                },
+                noShow: {
+                  $sum: { $cond: [{ $eq: ["$status", "no_show"] }, 1, 0] },
+                },
+                inProgress: {
+                  $sum: { $cond: [{ $eq: ["$status", "in_progress"] }, 1, 0] },
+                },
+                scheduled: {
+                  $sum: { $cond: [{ $eq: ["$status", "scheduled"] }, 1, 0] },
+                },
+                walkIn: {
+                  $sum: { $cond: [{ $eq: ["$bookingType", "walk_in"] }, 1, 0] },
+                },
+                advance: {
+                  $sum: { $cond: [{ $eq: ["$bookingType", "advance"] }, 1, 0] },
+                },
+              },
             },
-            cancelled: {
-              $sum: { $cond: [{ $eq: ["$status", "cancelled"] }, 1, 0] },
-            },
-            noShow: {
-              $sum: { $cond: [{ $eq: ["$status", "no_show"] }, 1, 0] },
-            },
-            inProgress: {
-              $sum: { $cond: [{ $eq: ["$status", "in_progress"] }, 1, 0] },
-            },
-            scheduled: {
-              $sum: { $cond: [{ $eq: ["$status", "scheduled"] }, 1, 0] },
-            },
-            walkIn: {
-              $sum: { $cond: [{ $eq: ["$bookingType", "walk_in"] }, 1, 0] },
-            },
-            advance: {
-              $sum: { $cond: [{ $eq: ["$bookingType", "advance"] }, 1, 0] },
-            },
-          },
-        },
-      ]),
+          ])
+        : Promise.resolve([]),
 
       // Previous Appointments Aggregation
-      prevAppointmentScope
+      hasAppts && prevAppointmentScope
         ? Appointment.aggregate([
             { $match: prevAppointmentScope },
             {
@@ -385,17 +400,20 @@ export class DashboardOverviewService {
         : Promise.resolve([]),
 
       // New Customers acquired in period
-      Customer.countDocuments({
-        organizationId: new mongoose.Types.ObjectId(organizationId),
-        isDeleted: { $ne: true },
-        createdAt: { $gte: startUtc, $lte: finalEndUtc },
-        ...(branchId
-          ? { visitedBranchIds: new mongoose.Types.ObjectId(branchId) }
-          : {}),
-      }),
+      hasCustomers
+        ? Customer.countDocuments({
+            organizationId: new mongoose.Types.ObjectId(organizationId),
+            isDeleted: { $ne: true },
+            createdAt: { $gte: startUtc, $lte: finalEndUtc },
+            ...(branchId
+              ? { visitedBranchIds: new mongoose.Types.ObjectId(branchId) }
+              : {}),
+          })
+        : Promise.resolve(0),
 
       // Repeat Customer Visit Rate
-      Invoice.aggregate([
+      hasCustomers
+        ? Invoice.aggregate([
         { $match: currentInvoiceScope },
         {
           $group: {
@@ -462,7 +480,8 @@ export class DashboardOverviewService {
             repeatCustomers: { $sum: { $cond: ["$isRepeat", 1, 0] } },
           },
         },
-      ]),
+      ])
+        : Promise.resolve([]),
     ]);
 
     // Parse Financial Aggregations with strict IEEE 754 half-up precision
@@ -515,12 +534,6 @@ export class DashboardOverviewService {
         ? roundCurrency((repeatCustInPeriod / totalUniqueCustInPeriod) * 100)
         : 0;
 
-    // Granular Permissions Check for KPI Assembly
-    const hasBilling = userPermissions.includes("billing.view");
-    const hasPayments = userPermissions.includes("payments.view");
-    const hasAppts = userPermissions.includes("appointments.view");
-    const hasCustomers = userPermissions.includes("customers.view");
-
     // Assemble delta-rich KPI object strictly bounded by permissions
     let kpis = undefined;
     if (hasBilling || hasPayments || hasAppts || hasCustomers) {
@@ -564,14 +577,6 @@ export class DashboardOverviewService {
           curNetCollections,
           meta.comparisonStartDate ? prevNetCollections : null,
         );
-        if (hasBilling && kpis.netSales) {
-          kpis.netSales = calculateMetricDelta(
-            roundCurrency((kpis.netSales.current || 0) - curRefunds),
-            meta.comparisonStartDate
-              ? roundCurrency((kpis.netSales.previous || 0) - prevRefunds)
-              : null,
-          );
-        }
         const refundCaseAgg = await RefundCase.aggregate([
           {
             $match: {
@@ -623,39 +628,43 @@ export class DashboardOverviewService {
     // 2. Revenue Trend & Daily Breakdown
     // =========================================================================
     const [dailyInvoices, dailyPayments] = await Promise.all([
-      Invoice.aggregate([
-        { $match: currentInvoiceScope },
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                date: "$finalizedAt",
-                format: "%Y-%m-%d",
-                timezone: meta.timezone,
-              },
-            },
-            billedRevenue: { $sum: "$payableAmount" },
-          },
-        },
-      ]),
-      Payment.aggregate([
-        { $match: currentPaymentScope },
-        {
-          $group: {
-            _id: {
-              date: {
-                $dateToString: {
-                  date: "$paymentDate",
-                  format: "%Y-%m-%d",
-                  timezone: meta.timezone,
+      hasBilling
+        ? Invoice.aggregate([
+            { $match: currentInvoiceScope },
+            {
+              $group: {
+                _id: {
+                  $dateToString: {
+                    date: "$finalizedAt",
+                    format: "%Y-%m-%d",
+                    timezone: meta.timezone,
+                  },
                 },
+                billedRevenue: { $sum: "$payableAmount" },
               },
-              type: "$type",
             },
-            amount: { $sum: "$amount" },
-          },
-        },
-      ]),
+          ])
+        : Promise.resolve([]),
+      hasPayments
+        ? Payment.aggregate([
+            { $match: currentPaymentScope },
+            {
+              $group: {
+                _id: {
+                  date: {
+                    $dateToString: {
+                      date: "$paymentDate",
+                      format: "%Y-%m-%d",
+                      timezone: meta.timezone,
+                    },
+                  },
+                  type: "$type",
+                },
+                amount: { $sum: "$amount" },
+              },
+            },
+          ])
+        : Promise.resolve([]),
     ]);
 
     // Map daily aggregation into continuous chronological timeline
@@ -744,8 +753,9 @@ export class DashboardOverviewService {
     // =========================================================================
     // 4. Customers & Acquisition Intelligence
     // =========================================================================
-    const [customerSources, totalActiveCustomers] = await Promise.all([
-      Customer.aggregate([
+    const [customerSources, totalActiveCustomers] = hasCustomers
+      ? await Promise.all([
+          Customer.aggregate([
         {
           $match: {
             organizationId: new mongoose.Types.ObjectId(organizationId),
@@ -771,7 +781,8 @@ export class DashboardOverviewService {
           ? { visitedBranchIds: new mongoose.Types.ObjectId(branchId) }
           : {}),
       }),
-    ]);
+        ])
+      : [[], 0];
 
     const customersData = {
       totalActiveCustomers,
@@ -782,16 +793,17 @@ export class DashboardOverviewService {
         count: s.count,
       })),
       newVsReturning: {
-        new: newCustomersCount,
-        returning: Math.max(0, totalUniqueCustInPeriod - newCustomersCount),
+        new: Math.max(0, totalUniqueCustInPeriod - repeatCustInPeriod),
+        returning: repeatCustInPeriod,
       },
     };
 
     // =========================================================================
     // 5. Popular Services & Product Performance
     // =========================================================================
-    const [topServicesAgg, retailSalesAgg] = await Promise.all([
-      Invoice.aggregate([
+    const [topServicesAgg, retailSalesAgg] = hasBilling
+      ? await Promise.all([
+          Invoice.aggregate([
         { $match: currentInvoiceScope },
         { $unwind: "$lines" },
         {
@@ -828,7 +840,8 @@ export class DashboardOverviewService {
           },
         },
       ]),
-    ]);
+        ])
+      : [[], []];
 
     const servicesData = {
       topServices: topServicesAgg.map((s) => ({
