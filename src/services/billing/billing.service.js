@@ -7141,9 +7141,41 @@ export class BillingService {
       .populate("voidedBy", "name")
       .sort({ createdAt: 1 });
 
+    const isFinalized = invoice.status === "finalized";
+    const hasOrgSnapshot = Boolean(
+      invoice.organizationSnapshot?.name ||
+      invoice.organizationSnapshot?.displayName,
+    );
+    const hasBranchSnapshot = Boolean(invoice.branchSnapshot?.name);
+
+    let organization;
+    let branch;
+
+    if (isFinalized && hasOrgSnapshot && hasBranchSnapshot) {
+      organization = invoice.organizationSnapshot;
+      branch = invoice.branchSnapshot;
+    } else {
+      const liveBranding = await this.resolveInvoiceBranding(
+        organizationId,
+        invoice.branchId?._id || invoice.branchId,
+      );
+      organization =
+        isFinalized && hasOrgSnapshot
+          ? invoice.organizationSnapshot
+          : liveBranding.organization;
+      branch =
+        isFinalized && hasBranchSnapshot
+          ? invoice.branchSnapshot
+          : liveBranding.branch;
+    }
+
     return {
       invoice,
       payments,
+      branding: {
+        organization,
+        branch,
+      },
     };
   }
 

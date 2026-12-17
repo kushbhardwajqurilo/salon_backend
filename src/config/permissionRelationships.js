@@ -577,6 +577,12 @@ export const PERMISSION_RELATIONSHIPS = Object.freeze({
       "backend/src/routers/billing/billing.router.js:113",
     ),
     rel(["incentives.fulfillment.confirm"], "cross_module_workflow", "Enables confirming fulfillment items on InvoiceDetailsPage.", "InvoiceDetailsPage.tsx"),
+    rel(
+      ["billing.view"],
+      "supporting_lookup",
+      "GET /billing/invoices/:id and GET /billing/invoices/:id/pdf return sanitized organization and branch branding (preserving finalized snapshots with live-branding fallback for draft/legacy invoices) under billing.view, without requiring settings.view or organizations.view.",
+      "backend/src/services/billing/billing.service.js; frontend/src/features/billing/components/InvoiceDetailsPage.tsx",
+    ),
   ],
 
   "billing.checkout": [
