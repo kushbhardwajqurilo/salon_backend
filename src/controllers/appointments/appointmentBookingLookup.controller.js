@@ -31,10 +31,15 @@ export const getAppointmentBookingLookup = asyncHandler(async (req, res) => {
     });
   } else {
     const rawServiceIds = req.query.serviceIds || [];
+    const normalizedServiceIds = Array.isArray(rawServiceIds)
+      ? rawServiceIds
+      : typeof rawServiceIds === "object" && rawServiceIds !== null
+        ? Object.values(rawServiceIds)
+        : [rawServiceIds];
     data = await lookupService.listStaff({
       organizationId: req.organizationId,
       branchId,
-      serviceIds: Array.isArray(rawServiceIds) ? rawServiceIds : [rawServiceIds],
+      serviceIds: normalizedServiceIds,
     });
   }
 

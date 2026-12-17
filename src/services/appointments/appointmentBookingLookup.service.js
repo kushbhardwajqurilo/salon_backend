@@ -107,12 +107,15 @@ export class AppointmentBookingLookupService {
     if (staff.length === 0) return [];
 
     const staffIds = staff.map((member) => member._id);
-    const assignments = await StaffServiceModel.find({
+    const assignmentQuery = {
       organizationId,
       staffId: { $in: staffIds },
-      serviceId: { $in: serviceIds },
       isActive: true,
-    })
+    };
+    if (Array.isArray(serviceIds) && serviceIds.length > 0) {
+      assignmentQuery.serviceId = { $in: serviceIds };
+    }
+    const assignments = await StaffServiceModel.find(assignmentQuery)
       .select("staffId serviceId")
       .lean();
 
