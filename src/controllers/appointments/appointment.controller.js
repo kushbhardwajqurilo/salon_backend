@@ -217,6 +217,7 @@ export const completeWithSubscription = asyncHandler(async (req, res) => {
     req.body,
     req.organizationId,
     req.user?.id || req.user?._id,
+    req.user,
   );
   return sendResponse(
     res,

@@ -208,11 +208,63 @@ export const refundMembershipLineSchema = z.object({
   }).strict(),
 });
 
+export const MANUAL_OVERRIDE_REASON_ENUM = [
+  "customer_no_phone",
+  "sms_delivery_failed",
+  "sms_delayed",
+  "customer_unable_to_verify",
+  "otp_attempts_exhausted",
+  "operational_exception",
+];
+
+export const requestInvoiceSubscriptionOtpSchema = z.object({
+  body: z
+    .object({
+      branchId: objectIdSchema.optional(),
+    })
+    .optional(),
+});
+
+export const verifyInvoiceSubscriptionOtpSchema = z.object({
+  body: z.object({
+    branchId: objectIdSchema.optional(),
+    challengeId: objectIdSchema.optional().nullable(),
+    otpCode: z
+      .string()
+      .trim()
+      .regex(/^\d{6}$/, "OTP code must be a 6-digit number"),
+  }),
+});
+
+export const manualOverrideInvoiceSubscriptionSchema = z.object({
+  body: z.object({
+    branchId: objectIdSchema.optional(),
+    reasonCode: z.enum(MANUAL_OVERRIDE_REASON_ENUM),
+    reasonText: z.string().trim().max(1000).optional(),
+  }),
+});
+
 export const finalizeInvoiceSchema = z.object({
   body: z
     .object({
       branchId: objectIdSchema.optional(),
       notes: z.string().max(1000).optional(),
+      promoCode: z.string().trim().max(100).optional(),
+      campaignId: objectIdSchema.optional().nullable(),
+      challengeId: objectIdSchema.optional().nullable(),
+      authorizationId: objectIdSchema.optional().nullable(),
+      otpCode: z
+        .string()
+        .trim()
+        .regex(/^\d{6}$/, "OTP code must be a 6-digit number")
+        .optional(),
+      manualOverride: z
+        .object({
+          reasonCode: z.enum(MANUAL_OVERRIDE_REASON_ENUM),
+          reasonText: z.string().trim().max(1000).optional(),
+        })
+        .strict()
+        .optional(),
     })
     .optional(),
 });

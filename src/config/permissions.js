@@ -356,6 +356,12 @@ export const CANONICAL_PERMISSIONS = [
     description: "Send OTP and record subscription entitlement redemptions."
   },
   {
+    name: "subscriptions.otp_manual_override",
+    module: "Subscriptions",
+    action: "OTP Manual Override",
+    description: "Authorize manual override of customer OTP verification during invoice subscription consumption with a mandatory reason and full audit trail."
+  },
+  {
     name: "memberships.view",
     module: "Memberships",
     action: "View",

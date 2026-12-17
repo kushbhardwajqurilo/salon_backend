@@ -48,6 +48,23 @@ import {
 } from "./staffAttribution.service.js";
 import { CampaignAttributionService } from "../marketing/campaignAttribution.service.js";
 import { AuditLogService } from "../audit/auditLog.service.js";
+import { User } from "../../models/users/user.model.js";
+import { InvoiceSubscriptionAuthorization } from "../../models/billing/invoiceSubscriptionAuthorization.model.js";
+import { SubscriptionConsumptionChallenge } from "../../models/subscriptions/subscriptionConsumptionChallenge.model.js";
+import {
+  computeInvoiceCoverageSnapshot,
+  buildDraftCoverageStructureKey,
+  invalidateInvoiceAuthorizations,
+  validateInvoiceCoveredLinesEligibility,
+  requestInvoiceSubscriptionOtp as requestInvoiceSubOtpHelper,
+  verifyInvoiceSubscriptionOtpStandalone,
+  applyManualOverrideStandalone,
+  preValidateFinalizeOtpIfProvided,
+  resolveOrCreateInvoiceAuthorizationInSession,
+  atomicDecrementSubscriptionForInvoiceLine,
+  validateSubscriptionEntitlementForInvoice,
+  getInvoiceVerificationSummary,
+} from "./invoiceSubscriptionAuth.service.js";
 
 function allocatePaiseProportionally(totalPaise, weightedLines) {
   if (!Number.isInteger(totalPaise) || totalPaise < 0) {
@@ -674,8 +691,8 @@ export class BillingService {
   }
 
   /**
-   * Saves a SubscriptionUsage document while translating duplicate appointment-service redemption
-   * index collisions into a domain-specific 409 Conflict error.
+   * Saves a SubscriptionUsage document while translating duplicate appointment-service or invoice-line
+   * redemption index collisions into a domain-specific 409 Conflict error.
    */
   async saveSubscriptionUsageWithConflictGuard(usageDoc, session = null) {
     try {
@@ -687,10 +704,12 @@ export class BillingService {
       if (
         err?.code === 11000 &&
         (err.keyPattern?.appointmentServiceId ||
-          err.keyValue?.appointmentServiceId)
+          err.keyValue?.appointmentServiceId ||
+          err.keyPattern?.invoiceLineId ||
+          err.keyValue?.invoiceLineId)
       ) {
         throw new AppError(
-          "Subscription entitlement has already been redeemed for this appointment service line.",
+          "Subscription entitlement has already been redeemed for this service line.",
           409,
         );
       }
@@ -699,13 +718,16 @@ export class BillingService {
   }
 
   /**
-   * Settles invoice service lines covered by pre-existing subscriptions without double-deducting
-   * lines whose appointment service already has an active SubscriptionUsage record.
+   * Settles invoice service lines covered by pre-existing subscriptions (both active & pending_payment)
+   * atomically inside `session` without double-deducting lines whose appointment service already has
+   * an active OTP-verified SubscriptionUsage record.
+   * Requires a durable `authorizationDoc` whenever any unredeemed covered line must be consumed.
    */
   async settlePreExistingSubscriptionLines({
     invoice,
     organizationId,
     userId,
+    authorizationDoc = null,
     session,
   }) {
     const existingCoveredLines = (invoice.lines || []).filter(
@@ -726,6 +748,8 @@ export class BillingService {
         )
       : new Map();
 
+    const accumulatedBySubService = new Map();
+
     for (const ecLine of existingCoveredLines) {
       const aptServiceKey = ecLine.appointmentServiceId
         ? ecLine.appointmentServiceId.toString()
@@ -742,91 +766,55 @@ export class BillingService {
         continue;
       }
 
-      const targetSub = await Subscription.findOne({
-        _id: ecLine.appliedSubscriptionId,
-        organizationId,
-        isDeleted: false,
-      }).session(session);
-
-      if (!targetSub) {
+      if (!authorizationDoc) {
         throw new AppError(
-          `Subscription ${ecLine.appliedSubscriptionId} referenced on service line '${ecLine.name}' was not found.`,
-          404,
+          "Subscription OTP verification or authorized manual override is required to consume covered services on this invoice.",
+          400,
+          { errorCode: "SUBSCRIPTION_OTP_REQUIRED" },
         );
       }
 
       const qtyToDeduct = ecLine.quantity || 1;
-      let member = null;
-      if (
-        Array.isArray(targetSub.members) &&
-        targetSub.members.length > 0 &&
-        invoice.customerId
-      ) {
-        member = targetSub.members.find(
-          (m) => m.customerId.toString() === invoice.customerId.toString(),
-        );
-      }
+      const subIdStr = ecLine.appliedSubscriptionId.toString();
+      const svcIdStr = ecLine.serviceId.toString();
+      const accKey = `${subIdStr}:${svcIdStr}`;
+      const accumulatedQty = accumulatedBySubService.get(accKey) || 0;
 
-      const entList = member ? member.entitlements : targetSub.entitlements;
-      const targetEnt = (entList || []).find(
-        (e) =>
-          e.serviceId &&
-          e.serviceId.toString() === ecLine.serviceId.toString(),
-      );
+      // Full rule validation: active/pending_payment, customer/member, dates, branch, balance
+      const { sub: targetSub } = await validateSubscriptionEntitlementForInvoice({
+        subscriptionId: ecLine.appliedSubscriptionId,
+        serviceId: ecLine.serviceId,
+        serviceName: ecLine.name,
+        customerId: invoice.customerId,
+        branchId: invoice.branchId,
+        organizationId,
+        qtyToDeduct,
+        accumulatedQty: 0,
+        session,
+      });
 
-      if (!targetEnt || (targetEnt.remainingQuantity || 0) < qtyToDeduct) {
-        throw new AppError(
-          `Insufficient subscription entitlement balance for '${ecLine.name}'. Required: ${qtyToDeduct}, Available: ${targetEnt?.remainingQuantity ?? 0}. Entitlement may have been consumed by a concurrent transaction.`,
-          409,
-        );
-      }
+      const operationId = `inv:${invoice._id.toString()}:${ecLine._id.toString()}:dec`;
+      await atomicDecrementSubscriptionForInvoiceLine({
+        subscriptionId: targetSub._id,
+        organizationId,
+        customerId: invoice.customerId,
+        serviceId: ecLine.serviceId,
+        quantity: qtyToDeduct,
+        operationId,
+        session,
+      });
 
-      if (member) {
-        targetEnt.usedQuantity = (targetEnt.usedQuantity || 0) + qtyToDeduct;
-        targetEnt.remainingQuantity = Math.max(
-          0,
-          targetEnt.remainingQuantity - qtyToDeduct,
-        );
-        if (member.entitlements.every((e) => e.remainingQuantity === 0)) {
-          member.status = "exhausted";
-        }
-        // Also synchronize root entitlements if present
-        const rootEnt = (targetSub.entitlements || []).find(
-          (e) =>
-            e.serviceId &&
-            e.serviceId.toString() === ecLine.serviceId.toString(),
-        );
-        if (rootEnt) {
-          rootEnt.usedQuantity = (rootEnt.usedQuantity || 0) + qtyToDeduct;
-          rootEnt.remainingQuantity = Math.max(
-            0,
-            rootEnt.remainingQuantity - qtyToDeduct,
-          );
-        }
-      } else {
-        targetEnt.usedQuantity = (targetEnt.usedQuantity || 0) + qtyToDeduct;
-        targetEnt.remainingQuantity = Math.max(
-          0,
-          targetEnt.remainingQuantity - qtyToDeduct,
-        );
-      }
+      accumulatedBySubService.set(accKey, accumulatedQty + qtyToDeduct);
 
-      const allMemberEntsExhausted =
-        Array.isArray(targetSub.members) && targetSub.members.length > 0
-          ? targetSub.members.every((m) =>
-              (m.entitlements || []).every((e) => e.remainingQuantity === 0),
-            )
-          : true;
-      const allRootEntsExhausted =
-        Array.isArray(targetSub.entitlements) &&
-        targetSub.entitlements.length > 0
-          ? targetSub.entitlements.every((e) => e.remainingQuantity === 0)
-          : true;
-
-      if (allMemberEntsExhausted && allRootEntsExhausted) {
-        targetSub.status = "exhausted";
-      }
-      await targetSub.save({ session });
+      const isOverride = authorizationDoc.verificationMethod === "manual_override";
+      const overrideMeta = isOverride
+        ? {
+            reasonCode: authorizationDoc.manualOverrideReasonCode || null,
+            reasonText: authorizationDoc.manualOverrideReasonText || null,
+            actorRole: authorizationDoc.authorizedByRole || null,
+            permissionUsed: authorizationDoc.authorizedPermission || null,
+          }
+        : null;
 
       const existingUsage = new SubscriptionUsage({
         organizationId,
@@ -836,12 +824,18 @@ export class BillingService {
         serviceId: ecLine.serviceId,
         serviceName: ecLine.name,
         quantity: qtyToDeduct,
-        verifiedBy: userId,
-        verificationMethod: "manual",
+        verifiedBy: authorizationDoc.authorizedBy || userId,
+        verificationMethod: authorizationDoc.verificationMethod,
+        challengeId: authorizationDoc.challengeId || null,
+        invoiceAuthorizationId: authorizationDoc._id,
+        invoiceLineId: ecLine._id,
+        overrideMeta,
         attribution: {
           performedBy: ecLine.attribution?.performedBy || null,
         },
-        reason: `Service coverage on Invoice #${invoice.invoiceNumber}`,
+        reason: isOverride
+          ? `Service coverage on Invoice #${invoice.invoiceNumber} (Manual override: ${authorizationDoc.manualOverrideReasonCode})`
+          : `Service coverage on Invoice #${invoice.invoiceNumber}`,
         appointmentId: invoice.appointmentId || null,
         appointmentServiceId: ecLine.appointmentServiceId || null,
         appointmentCode: invoice.appointmentCode || null,
@@ -859,7 +853,202 @@ export class BillingService {
   }
 
   /**
-   * Reverses SubscriptionUsage records created during zero-due invoice finalization when that invoice is cancelled.
+   * Instantiates same-cart `subscriptionLines` (`subscriptionPlanId`) and consumes waived service lines
+   * atomically inside `session` during zero-due finalization OR full payment settlement.
+   */
+  async settleSameCartSubscriptionPlanLines({
+    invoice,
+    organizationId,
+    userId,
+    authorizationDoc = null,
+    session,
+  }) {
+    const subPlanLines = (invoice.lines || []).filter(
+      (l) => l.lineType === "subscription" && l.subscriptionPlanId,
+    );
+
+    if (subPlanLines.length === 0) return;
+
+    const existingUsageMap = invoice.appointmentId
+      ? await this.loadActiveAppointmentUsageMap(
+          invoice.appointmentId,
+          organizationId,
+          session,
+        )
+      : new Map();
+
+    // Link any appointment line that already had a pre-existing usage first
+    for (const invLine of invoice.lines || []) {
+      if (
+        invLine.lineType === "service" &&
+        invLine.isCoveredBySubscription &&
+        !invLine.subscriptionUsageId &&
+        invLine.appointmentServiceId
+      ) {
+        const matchedUsage = existingUsageMap.get(
+          invLine.appointmentServiceId.toString(),
+        );
+        if (matchedUsage) {
+          invLine.subscriptionUsageId = matchedUsage._id;
+          if (!invLine.appliedSubscriptionId) {
+            invLine.appliedSubscriptionId = matchedUsage.subscriptionId;
+          }
+        }
+      }
+    }
+
+    for (const sLine of subPlanLines) {
+      // Idempotency guard: if this plan line already instantiated a subscription (e.g., retry), skip!
+      if (sLine.subscriptionId) {
+        continue;
+      }
+
+      const plan = await SubscriptionPlan.findOne({
+        _id: sLine.subscriptionPlanId,
+        organizationId,
+      }).session(session);
+
+      if (!plan) {
+        throw new AppError(
+          `Subscription plan ${sLine.subscriptionPlanId} referenced on invoice was not found.`,
+          404,
+        );
+      }
+
+      const startDate = new Date();
+      const endDate = new Date(startDate);
+      endDate.setMonth(endDate.getMonth() + plan.validityMonths);
+
+      const waivedServiceLines = (invoice.lines || []).filter(
+        (l) =>
+          l.lineType === "service" &&
+          l.isCoveredBySubscription &&
+          !l.appliedSubscriptionId &&
+          !l.subscriptionUsageId,
+      );
+
+      if (waivedServiceLines.length > 0 && !authorizationDoc) {
+        throw new AppError(
+          "Subscription OTP verification or authorized manual override is required before consuming same-cart plan services.",
+          400,
+          { errorCode: "SUBSCRIPTION_OTP_REQUIRED" },
+        );
+      }
+
+      const matchedWaivedLines = [];
+
+      const memberEntitlements = (plan.entitlements || []).map((e) => {
+        let used = 0;
+        const matchingWaived = waivedServiceLines.filter(
+          (wl) =>
+            wl.serviceId &&
+            wl.serviceId.toString() === e.serviceId.toString() &&
+            !matchedWaivedLines.includes(wl),
+        );
+        if (matchingWaived.length > 0 && e.quantity > 0) {
+          for (const wl of matchingWaived) {
+            const q = Number(wl.quantity || 1);
+            if (used + q <= e.quantity) {
+              used += q;
+              matchedWaivedLines.push(wl);
+            }
+          }
+        }
+        return {
+          serviceId: e.serviceId,
+          serviceName: `Service entitlement`,
+          totalQuantity: e.quantity,
+          usedQuantity: used,
+          remainingQuantity: Math.max(0, e.quantity - used),
+        };
+      });
+
+      const subCode = `SUB-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+      const isAllExhausted = memberEntitlements.every(
+        (e) => e.remainingQuantity === 0,
+      );
+
+      const newSub = new Subscription({
+        organizationId,
+        branchId: invoice.branchId,
+        payerCustomerId: invoice.customerId,
+        customerId: invoice.customerId,
+        subscriptionCode: subCode,
+        planId: plan._id,
+        price: sLine.unitPrice,
+        attribution: sLine.attribution || {},
+        members: [
+          {
+            customerId: invoice.customerId,
+            status: isAllExhausted ? "exhausted" : "active",
+            permittedBranchIds: plan.permittedBranchIds || [],
+            entitlements: memberEntitlements,
+            notes: `Activated via Invoice #${invoice.invoiceNumber}`,
+          },
+        ],
+        entitlements: memberEntitlements,
+        permittedBranchIds: plan.permittedBranchIds || [],
+        startDate,
+        endDate,
+        status: isAllExhausted ? "exhausted" : "active",
+        invoiceId: invoice._id,
+        notes: `Purchased via Invoice #${invoice.invoiceNumber}`,
+      });
+
+      await newSub.save({ session });
+      sLine.subscriptionId = newSub._id;
+
+      const isOverride =
+        authorizationDoc?.verificationMethod === "manual_override";
+      const overrideMeta = isOverride
+        ? {
+            reasonCode: authorizationDoc.manualOverrideReasonCode || null,
+            reasonText: authorizationDoc.manualOverrideReasonText || null,
+            actorRole: authorizationDoc.authorizedByRole || null,
+            permissionUsed: authorizationDoc.authorizedPermission || null,
+          }
+        : null;
+
+      for (const wl of matchedWaivedLines) {
+        if (wl.serviceId && !wl.appliedSubscriptionId && !wl.subscriptionUsageId) {
+          const sUsage = new SubscriptionUsage({
+            organizationId,
+            branchId: invoice.branchId,
+            subscriptionId: newSub._id,
+            customerId: invoice.customerId,
+            serviceId: wl.serviceId,
+            serviceName: wl.name,
+            quantity: Number(wl.quantity || 1),
+            verifiedBy: authorizationDoc?.authorizedBy || userId,
+            verificationMethod:
+              authorizationDoc?.verificationMethod || "otp",
+            challengeId: authorizationDoc?.challengeId || null,
+            invoiceAuthorizationId: authorizationDoc?._id || null,
+            invoiceLineId: wl._id,
+            overrideMeta,
+            attribution: {
+              performedBy: wl.attribution?.performedBy || null,
+            },
+            reason: isOverride
+              ? `Same-appointment upsell coverage for Invoice #${invoice.invoiceNumber} (Manual override: ${authorizationDoc.manualOverrideReasonCode})`
+              : `Same-appointment upsell coverage for Invoice #${invoice.invoiceNumber}`,
+            appointmentId: invoice.appointmentId || null,
+            appointmentServiceId: wl.appointmentServiceId || null,
+            appointmentCode: invoice.appointmentCode || null,
+            subscriptionInvoiceId: invoice._id,
+          });
+          await this.saveSubscriptionUsageWithConflictGuard(sUsage, session);
+          wl.subscriptionUsageId = sUsage._id;
+          wl.appliedSubscriptionId = newSub._id;
+        }
+      }
+    }
+  }
+
+  /**
+   * Reverses SubscriptionUsage records created by invoice finalization or payment settlement
+   * when an invoice is cancelled or a payment is voided.
+   * Intentionally preserves pre-completion appointment-completion OTP usages (`appointment_completion`).
    */
   async reverseInvoiceCreatedSubscriptionUsages({
     invoice,
@@ -879,9 +1068,15 @@ export class BillingService {
       _id: { $in: lineUsageIds },
       organizationId,
       subscriptionInvoiceId: invoice._id,
-      reason: {
-        $regex: /^(Service coverage on Invoice #|Same-appointment upsell coverage for Invoice #)/,
-      },
+      $or: [
+        { invoiceLineId: { $type: "objectId" } },
+        { invoiceAuthorizationId: { $type: "objectId" } },
+        {
+          reason: {
+            $regex: /^(Service coverage on Invoice #|Same-appointment upsell coverage for Invoice #)/,
+          },
+        },
+      ],
       isReversed: { $ne: true },
       isDeleted: false,
     }).session(session);
@@ -890,7 +1085,7 @@ export class BillingService {
       usage.isReversed = true;
       usage.reversedAt = new Date();
       usage.reversedBy = userId;
-      usage.reversalReason = reason || `Invoice #${invoice.invoiceNumber} cancelled`;
+      usage.reversalReason = reason || `Invoice #${invoice.invoiceNumber} reversed`;
       await usage.save({ session });
 
       const targetSub = await Subscription.findOne({
@@ -947,6 +1142,15 @@ export class BillingService {
         if (targetSub.status === "exhausted") {
           targetSub.status = "active";
         }
+
+        // Remove this invoice line's operation fence so payment retries can settle cleanly if re-paid
+        if (usage.invoiceLineId && Array.isArray(targetSub.appliedOperations)) {
+          const opId = `inv:${invoice._id.toString()}:${usage.invoiceLineId.toString()}:dec`;
+          targetSub.appliedOperations = targetSub.appliedOperations.filter(
+            (op) => op !== opId,
+          );
+        }
+
         await targetSub.save({ session });
       }
 
@@ -956,6 +1160,13 @@ export class BillingService {
           invLine.subscriptionUsageId.toString() === usage._id.toString()
         ) {
           invLine.subscriptionUsageId = null;
+          // If usage came from a same-cart upsell line that will also be reverted, clear appliedSubscriptionId
+          if (
+            usage.reason &&
+            usage.reason.startsWith("Same-appointment upsell coverage for Invoice #")
+          ) {
+            invLine.appliedSubscriptionId = null;
+          }
         }
       }
     }
@@ -1406,10 +1617,22 @@ export class BillingService {
           typeof subscriptionId === "object"
             ? subscriptionId._id || subscriptionId
             : subscriptionId;
-        const updateQuery = Subscription.updateOne(
+        const setQuery = Subscription.updateOne(
           { _id: subIdToLink, organizationId },
           {
             $set: { invoiceId: invoiceDoc._id },
+          },
+        );
+        if (session) await setQuery.session(session);
+        else await setQuery;
+
+        const pushHistoryQuery = Subscription.updateOne(
+          {
+            _id: subIdToLink,
+            organizationId,
+            "invoiceHistory.invoiceId": { $ne: invoiceDoc._id },
+          },
+          {
             $push: {
               invoiceHistory: {
                 invoiceId: invoiceDoc._id,
@@ -1421,9 +1644,9 @@ export class BillingService {
           },
         );
         if (session) {
-          await updateQuery.session(session);
+          await pushHistoryQuery.session(session);
         } else {
-          await updateQuery;
+          await pushHistoryQuery;
         }
       }
 
@@ -1723,10 +1946,22 @@ export class BillingService {
           typeof subscriptionId === "object"
             ? subscriptionId._id || subscriptionId
             : subscriptionId;
-        const updateQuery = Subscription.updateOne(
+        const setQuery = Subscription.updateOne(
           { _id: subIdToLink, organizationId },
           {
             $set: { invoiceId: invoiceDoc._id },
+          },
+        );
+        if (session) await setQuery.session(session);
+        else await setQuery;
+
+        const pushHistoryQuery = Subscription.updateOne(
+          {
+            _id: subIdToLink,
+            organizationId,
+            "invoiceHistory.invoiceId": { $ne: invoiceDoc._id },
+          },
+          {
             $push: {
               invoiceHistory: {
                 invoiceId: invoiceDoc._id,
@@ -1738,9 +1973,9 @@ export class BillingService {
           },
         );
         if (session) {
-          await updateQuery.session(session);
+          await pushHistoryQuery.session(session);
         } else {
-          await updateQuery;
+          await pushHistoryQuery;
         }
       }
 
@@ -1991,10 +2226,22 @@ export class BillingService {
           typeof subscriptionId === "object"
             ? subscriptionId._id || subscriptionId
             : subscriptionId;
-        const updateQuery = Subscription.updateOne(
+        const setQuery = Subscription.updateOne(
           { _id: subIdToLink, organizationId },
           {
             $set: { invoiceId: invoiceDoc._id },
+          },
+        );
+        if (session) await setQuery.session(session);
+        else await setQuery;
+
+        const pushHistoryQuery = Subscription.updateOne(
+          {
+            _id: subIdToLink,
+            organizationId,
+            "invoiceHistory.invoiceId": { $ne: invoiceDoc._id },
+          },
+          {
             $push: {
               invoiceHistory: {
                 invoiceId: invoiceDoc._id,
@@ -2006,9 +2253,9 @@ export class BillingService {
           },
         );
         if (session) {
-          await updateQuery.session(session);
+          await pushHistoryQuery.session(session);
         } else {
-          await updateQuery;
+          await pushHistoryQuery;
         }
       }
 
@@ -2137,13 +2384,13 @@ export class BillingService {
         session,
       );
 
-      // Check existing active invoice
+      // Check existing active invoice inside the active transaction session
       const existingActiveInvoice = await Invoice.findOne({
         appointmentId: appointment._id,
         organizationId,
         status: { $ne: "cancelled" },
         isDeleted: false,
-      });
+      }).session(session);
 
       if (existingActiveInvoice) {
         // If an invoice is already finalized or paid, reject recreation
@@ -3425,6 +3672,7 @@ export class BillingService {
 
     let invoiceDoc;
     if (reusedDraftInvoice) {
+      const prevCoverageKey = buildDraftCoverageStructureKey(reusedDraftInvoice);
       invoiceDoc = reusedDraftInvoice;
       invoiceDoc.invoiceType = derivedInvoiceType;
       invoiceDoc.appointmentPricingSnapshot = appointmentPricingSnapshot;
@@ -3439,6 +3687,18 @@ export class BillingService {
       invoiceDoc.payableAmount = totals.payableAmount;
       invoiceDoc.amountDue = totals.payableAmount;
       if (notes) invoiceDoc.notes = notes;
+
+      const nextCoverageKey = buildDraftCoverageStructureKey(invoiceDoc);
+      if (prevCoverageKey !== nextCoverageKey) {
+        invoiceDoc.coverageRevision = (invoiceDoc.coverageRevision || 0) + 1;
+        await invalidateInvoiceAuthorizations({
+          invoice: invoiceDoc,
+          organizationId,
+          reason: "Draft invoice lines updated via Unified Sale Workspace",
+          actorId: userId,
+          session,
+        });
+      }
     } else {
       const invoiceNumber = await this.generateInvoiceNumber(organizationId);
 
@@ -3514,10 +3774,22 @@ export class BillingService {
           typeof subscriptionId === "object"
             ? subscriptionId._id || subscriptionId
             : subscriptionId;
-        const updateQuery = Subscription.updateOne(
+        const setQuery = Subscription.updateOne(
           { _id: subIdToLink, organizationId },
           {
             $set: { invoiceId: invoiceDoc._id },
+          },
+        );
+        if (session) await setQuery.session(session);
+        else await setQuery;
+
+        const pushHistoryQuery = Subscription.updateOne(
+          {
+            _id: subIdToLink,
+            organizationId,
+            "invoiceHistory.invoiceId": { $ne: invoiceDoc._id },
+          },
+          {
             $push: {
               invoiceHistory: {
                 invoiceId: invoiceDoc._id,
@@ -3529,9 +3801,9 @@ export class BillingService {
           },
         );
         if (session) {
-          await updateQuery.session(session);
+          await pushHistoryQuery.session(session);
         } else {
-          await updateQuery;
+          await pushHistoryQuery;
         }
       }
 
@@ -3767,6 +4039,8 @@ export class BillingService {
       );
     }
 
+    const prevCoverageKey = buildDraftCoverageStructureKey(invoice);
+
     if (updates.notes !== undefined) {
       invoice.notes = updates.notes;
     }
@@ -3950,6 +4224,17 @@ export class BillingService {
         invoice.amountPaid,
         invoice.amountDue,
       );
+    }
+
+    const nextCoverageKey = buildDraftCoverageStructureKey(invoice);
+    if (prevCoverageKey !== nextCoverageKey) {
+      invoice.coverageRevision = (invoice.coverageRevision || 0) + 1;
+      await invalidateInvoiceAuthorizations({
+        invoice,
+        organizationId,
+        reason: "Draft invoice updated",
+        actorId: userId,
+      });
     }
 
     await invoice.save();
@@ -5472,28 +5757,144 @@ export class BillingService {
     return invoice;
   }
 
-  async finalizeInvoice(id, payload, organizationId, branchId, userId) {
+  async requestInvoiceSubscriptionOtp(
+    id,
+    payload,
+    organizationId,
+    branchId,
+    userId,
+    options = {},
+  ) {
+    return await requestInvoiceSubOtpHelper({
+      invoiceId: id,
+      organizationId,
+      branchId: branchId || payload?.branchId,
+      userId,
+      smsSender: options?.smsSender || null,
+    });
+  }
+
+  async verifyInvoiceSubscriptionOtp(
+    id,
+    payload,
+    organizationId,
+    branchId,
+    callerUser,
+  ) {
+    let resolvedUser = callerUser;
+    if (!resolvedUser || typeof resolvedUser === "string" || resolvedUser instanceof mongoose.Types.ObjectId) {
+      const uid = resolvedUser || callerUser;
+      const u = await User.findById(uid).select("role").lean();
+      resolvedUser = { id: uid, _id: uid, role: u?.role || null };
+    }
+    return await verifyInvoiceSubscriptionOtpStandalone({
+      invoiceId: id,
+      organizationId,
+      branchId: branchId || payload?.branchId,
+      callerUser: resolvedUser,
+      challengeId: payload?.challengeId || null,
+      otpCode: payload?.otpCode,
+      executeTransaction: this.executeTransaction.bind(this),
+    });
+  }
+
+  async applyInvoiceManualOverride(
+    id,
+    payload,
+    organizationId,
+    branchId,
+    callerUser,
+  ) {
+    let resolvedUser = callerUser;
+    if (!resolvedUser || typeof resolvedUser === "string" || resolvedUser instanceof mongoose.Types.ObjectId) {
+      const uid = resolvedUser || callerUser;
+      const u = await User.findById(uid).select("role").lean();
+      resolvedUser = { id: uid, _id: uid, role: u?.role || null };
+    }
+    return await applyManualOverrideStandalone({
+      invoiceId: id,
+      organizationId,
+      branchId: branchId || payload?.branchId,
+      callerUser: resolvedUser,
+      manualOverride: payload?.manualOverride || {
+        reasonCode: payload?.reasonCode,
+        reasonText: payload?.reasonText,
+      },
+      executeTransaction: this.executeTransaction.bind(this),
+    });
+  }
+
+  async finalizeInvoice(
+    id,
+    payload,
+    organizationId,
+    branchId,
+    userId,
+    callerUser = null,
+  ) {
+    // Validate OTP outside any rollback-prone DB transaction so failed attempt counts ALWAYS persist
+    const validatedOtpChallenge = payload?.otpCode
+      ? await preValidateFinalizeOtpIfProvided({
+          invoiceId: id,
+          organizationId,
+          branchId,
+          userId,
+          otpCode: payload.otpCode,
+          challengeId: payload?.challengeId || null,
+        })
+      : null;
+
+    let resolvedCaller = callerUser;
+    if (!resolvedCaller || !resolvedCaller.role) {
+      const u = await User.findById(userId).select("role").lean();
+      resolvedCaller = { id: userId, _id: userId, role: u?.role || null };
+    }
+
     return await this.executeTransaction(async (session) => {
-      const invoice = await Invoice.findOne({
-        _id: id,
-        organizationId,
-        isDeleted: false,
-      }).session(session);
+      // Acquire atomic document write lock by transitioning draft -> finalized inside tx
+      const nowFin = new Date();
+      const lockedCheck = await Invoice.findOneAndUpdate(
+        {
+          _id: id,
+          organizationId,
+          branchId,
+          status: "draft",
+          isDeleted: false,
+        },
+        {
+          $set: {
+            status: "finalized",
+            finalizedAt: nowFin,
+            finalizedBy: userId,
+          },
+        },
+        { session, returnDocument: "after" },
+      );
 
+      let invoice = lockedCheck;
       if (!invoice) {
-        throw new AppError("Invoice not found", 404);
-      }
-
-      if (invoice.branchId.toString() !== branchId.toString()) {
+        const existing = await Invoice.findOne({
+          _id: id,
+          organizationId,
+          isDeleted: false,
+        }).session(session);
+        if (!existing) {
+          throw new AppError("Invoice not found", 404);
+        }
+        if (existing.branchId.toString() !== branchId.toString()) {
+          throw new AppError(
+            "Target branchId does not match invoice branch",
+            400,
+          );
+        }
+        if (existing.status === "finalized") {
+          throw new AppError(
+            `Invoice ${existing.invoiceNumber} is already finalized.`,
+            409,
+          );
+        }
         throw new AppError(
-          "Target branchId does not match invoice branch",
-          400,
-        );
-      }
-
-      if (invoice.status !== "draft") {
-        throw new AppError(
-          `Cannot finalize invoice with status '${invoice.status}'. Must be 'draft'.`,
+          `Cannot finalize invoice with status '${existing.status}'. Must be 'draft'.`,
           400,
         );
       }
@@ -5520,9 +5921,6 @@ export class BillingService {
         }
       }
 
-      invoice.status = "finalized";
-      invoice.finalizedAt = new Date();
-      invoice.finalizedBy = userId;
       invoice.paymentStatus = this.derivePaymentStatus(
         invoice.amountPaid,
         invoice.amountDue,
@@ -5558,14 +5956,78 @@ export class BillingService {
         }
       }
 
-      // Settle any subscription-covered service lines atomically upon invoice finalization
-      // (even if the invoice has unpaid balance from other lines, e.g. combined upsell invoices)
+      // Enforce subscription authorization (OTP or permitted manual override) whenever unverified covered lines exist
+      const coverageSnapshot = await computeInvoiceCoverageSnapshot(
+        invoice,
+        organizationId,
+        session,
+      );
+
+      let authorizationDoc = null;
+      if (coverageSnapshot.requiresVerification) {
+        await validateInvoiceCoveredLinesEligibility({
+          invoice,
+          coverageSnapshot,
+          organizationId,
+          branchId,
+          session,
+        });
+
+        authorizationDoc = await resolveOrCreateInvoiceAuthorizationInSession({
+          invoice,
+          coverageSnapshot,
+          organizationId,
+          callerUser: resolvedCaller,
+          validatedOtpChallenge,
+          manualOverride: payload?.manualOverride || null,
+          authorizationId: payload?.authorizationId || null,
+          session,
+        });
+      }
+
+      // Settle pre-existing covered lines & link pre-verified appointment usages
       await this.settlePreExistingSubscriptionLines({
         invoice,
         organizationId,
         userId,
+        authorizationDoc,
         session,
       });
+
+      // Handle zero-due invoices explicitly: instantiate same-cart subscriptionLines cleanly on finalization when payable === 0
+      const hasUnsettledSameCartPlanLines = (invoice.lines || []).some(
+        (l) =>
+          l.lineType === "subscription" &&
+          l.subscriptionPlanId &&
+          !l.subscriptionId,
+      );
+
+      if (invoice.paymentStatus === "paid" && hasUnsettledSameCartPlanLines) {
+        await this.settleSameCartSubscriptionPlanLines({
+          invoice,
+          organizationId,
+          userId,
+          authorizationDoc,
+          session,
+        });
+      }
+
+      if (authorizationDoc) {
+        const stillWaitingForPlanSettlement =
+          invoice.paymentStatus !== "paid" &&
+          (invoice.lines || []).some(
+            (l) =>
+              l.lineType === "service" &&
+              l.isCoveredBySubscription &&
+              !l.appliedSubscriptionId &&
+              !l.subscriptionUsageId,
+          );
+        if (!stillWaitingForPlanSettlement) {
+          authorizationDoc.status = "consumed";
+          authorizationDoc.consumedAt = new Date();
+          await authorizationDoc.save({ session });
+        }
+      }
 
       // If a coupon was applied to this invoice, atomically commit usage and ledger entry
       if (invoice.coupon && invoice.coupon.couponId) {
@@ -5862,7 +6324,7 @@ export class BillingService {
         session,
       );
 
-      // Reverse any SubscriptionUsage records created by zero-due finalization of this invoice
+      // Reverse any SubscriptionUsage records created by zero-due or invoice finalization
       await this.reverseInvoiceCreatedSubscriptionUsages({
         invoice,
         organizationId,
@@ -5870,6 +6332,34 @@ export class BillingService {
         reason,
         session,
       });
+
+      // Mark any active/consumed durable subscription authorizations as reversed and expire pending OTP challenges
+      await InvoiceSubscriptionAuthorization.updateMany(
+        {
+          invoiceId: invoice._id,
+          organizationId,
+          status: { $in: ["active", "consumed"] },
+        },
+        {
+          $set: {
+            status: "reversed",
+            reversedAt: new Date(),
+            reversedBy: userId,
+          },
+        },
+      ).session(session);
+
+      await SubscriptionConsumptionChallenge.updateMany(
+        {
+          invoiceId: invoice._id,
+          organizationId,
+          scope: "invoice_finalization",
+          status: { $in: ["pending", "in_redemption"] },
+        },
+        { $set: { status: "expired" } },
+      ).session(session);
+
+      invoice.subscriptionAuthorizationId = null;
 
       invoice.status = "cancelled";
       invoice.cancelledAt = new Date();
@@ -6436,134 +6926,61 @@ export class BillingService {
           }
         }
 
-        // If invoice contains newly purchased subscription plan lines, activate or instantiate the subscription atomically
-        const subPlanLines = updatedInvoice.lines.filter(
-          (l) => l.lineType === "subscription" && l.subscriptionPlanId,
+        // Verify durable invoice authorization for any remaining unredeemed covered service lines
+        const postReconcileCoverage = await computeInvoiceCoverageSnapshot(
+          updatedInvoice,
+          organizationId,
+          session,
         );
-        for (const sLine of subPlanLines) {
-          const plan = await SubscriptionPlan.findOne({
-            _id: sLine.subscriptionPlanId,
+        let settlementAuthDoc = null;
+        if (postReconcileCoverage.requiresVerification) {
+          settlementAuthDoc = await InvoiceSubscriptionAuthorization.findOne({
+            invoiceId: updatedInvoice._id,
+            organizationId,
+            coverageHash: postReconcileCoverage.coverageHash,
+            status: { $in: ["active", "consumed"] },
+          })
+            .sort({ createdAt: -1 })
+            .session(session);
+
+          if (!settlementAuthDoc) {
+            throw new AppError(
+              "Missing or invalidated subscription verification authorization for covered services on this invoice.",
+              409,
+              { errorCode: "SUBSCRIPTION_OTP_REQUIRED" },
+            );
+          }
+        } else if (updatedInvoice.subscriptionAuthorizationId) {
+          settlementAuthDoc = await InvoiceSubscriptionAuthorization.findOne({
+            _id: updatedInvoice.subscriptionAuthorizationId,
+            invoiceId: updatedInvoice._id,
             organizationId,
           }).session(session);
-
-          if (plan) {
-            const startDate = new Date();
-            const endDate = new Date(startDate);
-            endDate.setMonth(endDate.getMonth() + plan.validityMonths);
-
-            // Compute same-appointment consumed quantity only for waived lines not already backed by a subscription/usage
-            const waivedServiceLines = updatedInvoice.lines.filter(
-              (l) =>
-                l.lineType === "service" &&
-                l.isCoveredBySubscription &&
-                !l.appliedSubscriptionId &&
-                !l.subscriptionUsageId,
-            );
-            const matchedWaivedLines = [];
-
-            // Entitlement instantiation
-            const memberEntitlements = (plan.entitlements || []).map((e) => {
-              let used = 0;
-              const matchingWaived = waivedServiceLines.filter(
-                (wl) =>
-                  wl.serviceId &&
-                  wl.serviceId.toString() === e.serviceId.toString() &&
-                  !matchedWaivedLines.includes(wl),
-              );
-              if (matchingWaived.length > 0 && e.quantity > 0) {
-                used = Math.min(e.quantity, matchingWaived.length);
-                matchedWaivedLines.push(...matchingWaived.slice(0, used));
-              }
-              return {
-                serviceId: e.serviceId,
-                serviceName: `Service entitlement`,
-                totalQuantity: e.quantity,
-                usedQuantity: used,
-                remainingQuantity: Math.max(0, e.quantity - used),
-              };
-            });
-
-            const subCode = `SUB-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-            const newSub = new Subscription({
-              organizationId,
-              branchId: updatedInvoice.branchId,
-              payerCustomerId: updatedInvoice.customerId,
-              customerId: updatedInvoice.customerId,
-              subscriptionCode: subCode,
-              planId: plan._id,
-              price: sLine.unitPrice,
-              attribution: sLine.attribution || {},
-              members: [
-                {
-                  customerId: updatedInvoice.customerId,
-                  status: memberEntitlements.every(
-                    (e) => e.remainingQuantity === 0,
-                  )
-                    ? "exhausted"
-                    : "active",
-                  permittedBranchIds: plan.permittedBranchIds || [],
-                  entitlements: memberEntitlements,
-                  notes: `Activated upon payment of Invoice #${updatedInvoice.invoiceNumber}`,
-                },
-              ],
-              entitlements: memberEntitlements,
-              permittedBranchIds: plan.permittedBranchIds || [],
-              startDate,
-              endDate,
-              status: memberEntitlements.every((e) => e.remainingQuantity === 0)
-                ? "exhausted"
-                : "active",
-              invoiceId: updatedInvoice._id,
-              notes: `Purchased via Invoice #${updatedInvoice.invoiceNumber}`,
-            });
-
-            await newSub.save({ session });
-            sLine.subscriptionId = newSub._id;
-
-            // If same-appointment service consumed an entitlement session, create an immutable SubscriptionUsage record
-            for (const wl of matchedWaivedLines) {
-              if (
-                wl.serviceId &&
-                !wl.appliedSubscriptionId &&
-                !wl.subscriptionUsageId
-              ) {
-                const sUsage = new SubscriptionUsage({
-                  organizationId,
-                  branchId: updatedInvoice.branchId,
-                  subscriptionId: newSub._id,
-                  customerId: updatedInvoice.customerId,
-                  serviceId: wl.serviceId,
-                  serviceName: wl.name,
-                  quantity: 1,
-                  verifiedBy: userId,
-                  verificationMethod: "manual",
-                  attribution: {
-                    performedBy: wl.attribution?.performedBy || null,
-                  },
-                  reason: `Same-appointment upsell coverage for Invoice #${updatedInvoice.invoiceNumber}`,
-                  appointmentId: updatedInvoice.appointmentId || null,
-                  appointmentServiceId: wl.appointmentServiceId || null,
-                  appointmentCode: updatedInvoice.appointmentCode || null,
-                  subscriptionInvoiceId: updatedInvoice._id,
-                });
-                await this.saveSubscriptionUsageWithConflictGuard(
-                  sUsage,
-                  session,
-                );
-                wl.subscriptionUsageId = sUsage._id;
-                wl.appliedSubscriptionId = newSub._id;
-              }
-            }
-          }
         }
 
-        // If invoice covered services using PRE-EXISTING subscriptions, record usage and decrement entitlement
+        // Instantiate newly purchased same-cart subscription plan lines & consume waived lines atomically
+        await this.settleSameCartSubscriptionPlanLines({
+          invoice: updatedInvoice,
+          organizationId,
+          userId,
+          authorizationDoc: settlementAuthDoc,
+          session,
+        });
+
+        // Settle any remaining un-settled pre-existing subscription lines (e.g., on payment retry after void)
         await this.settlePreExistingSubscriptionLines({
           invoice: updatedInvoice,
           organizationId,
           userId,
+          authorizationDoc: settlementAuthDoc,
           session,
         });
+
+        if (settlementAuthDoc && settlementAuthDoc.status === "active") {
+          settlementAuthDoc.status = "consumed";
+          settlementAuthDoc.consumedAt = new Date();
+          await settlementAuthDoc.save({ session });
+        }
 
         // If invoice contains newly purchased membership lines, instantiate CustomerMembership atomically for all beneficiaries
         const membershipLines = updatedInvoice.lines.filter(
@@ -7066,7 +7483,7 @@ export class BillingService {
         throw incentiveVoidErr;
       }
 
-      // If the invoice was previously paid/settled, reverse any earned loyalty points & invoice-created subscription usages atomically
+      // If the invoice was previously paid/settled, reverse earned loyalty points & invoice-created subscription usages atomically
       if (
         invoice.paymentStatus === "paid" &&
         updatedInvoice.paymentStatus !== "paid"
@@ -7077,9 +7494,50 @@ export class BillingService {
           actorId: userId,
           session,
         });
+
+        await this.reverseInvoiceCreatedSubscriptionUsages({
+          invoice: updatedInvoice,
+          organizationId,
+          userId,
+          reason: reason || `Payment ${payment.paymentNumber} voided`,
+          session,
+        });
+
+        // Revert any same-cart plan line Subscriptions instantiated solely upon this invoice settlement
+        for (const sLine of updatedInvoice.lines || []) {
+          if (
+            sLine.lineType === "subscription" &&
+            sLine.subscriptionPlanId &&
+            sLine.subscriptionId
+          ) {
+            const upsellSub = await Subscription.findOne({
+              _id: sLine.subscriptionId,
+              organizationId,
+              invoiceId: updatedInvoice._id,
+              isDeleted: false,
+            }).session(session);
+            if (upsellSub && upsellSub.status !== "cancelled") {
+              upsellSub.status = "cancelled";
+              upsellSub.notes = `${upsellSub.notes ? upsellSub.notes + "; " : ""}Cancelled due to payment void`;
+              await upsellSub.save({ session });
+            }
+            sLine.subscriptionId = null;
+          }
+        }
+
+        // Transition consumed durable authorization back to active so either payment retry OR cancellation behaves cleanly
+        await InvoiceSubscriptionAuthorization.updateMany(
+          {
+            invoiceId: updatedInvoice._id,
+            organizationId,
+            status: "consumed",
+          },
+          { $set: { status: "active", consumedAt: null } },
+        ).session(session);
+
         await updatedInvoice.save({ session });
 
-        // If this is a subscription invoice, revert subscription status back to pending_payment
+        // If this is a standalone/linked subscription invoice, revert subscription status back to pending_payment
         if (
           updatedInvoice.invoiceType === "subscription" ||
           updatedInvoice.subscriptionId
@@ -7169,6 +7627,11 @@ export class BillingService {
           : liveBranding.branch;
     }
 
+    const subscriptionVerification = await getInvoiceVerificationSummary(
+      invoice,
+      organizationId,
+    );
+
     return {
       invoice,
       payments,
@@ -7176,6 +7639,7 @@ export class BillingService {
         organization,
         branch,
       },
+      subscriptionVerification,
     };
   }
 

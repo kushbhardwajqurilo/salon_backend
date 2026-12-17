@@ -55,13 +55,41 @@ const subscriptionUsageSchema = new mongoose.Schema(
     },
     verificationMethod: {
       type: String,
-      enum: ["otp", "manual"],
+      enum: ["otp", "manual", "manual_override"],
       default: "otp",
     },
     reason: {
       type: String,
       trim: true,
       maxlength: 1000,
+      default: null,
+    },
+    challengeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "SubscriptionConsumptionChallenge",
+      default: null,
+      index: true,
+    },
+    invoiceAuthorizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "InvoiceSubscriptionAuthorization",
+      default: null,
+      index: true,
+    },
+    invoiceLineId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    overrideMeta: {
+      type: new mongoose.Schema(
+        {
+          reasonCode: { type: String, trim: true, default: null },
+          reasonText: { type: String, trim: true, default: null },
+          actorRole: { type: String, trim: true, default: null },
+          permissionUsed: { type: String, trim: true, default: null },
+        },
+        { _id: false }
+      ),
       default: null,
     },
     appointmentId: {
@@ -130,6 +158,19 @@ subscriptionUsageSchema.index(
     unique: true,
     partialFilterExpression: {
       appointmentServiceId: { $type: "objectId" },
+      isReversed: false,
+    },
+  }
+);
+
+// Unique index enforcing that a specific invoice line can only have one active (non-reversed) redemption
+subscriptionUsageSchema.index(
+  { subscriptionInvoiceId: 1, invoiceLineId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      subscriptionInvoiceId: { $type: "objectId" },
+      invoiceLineId: { $type: "objectId" },
       isReversed: false,
     },
   }

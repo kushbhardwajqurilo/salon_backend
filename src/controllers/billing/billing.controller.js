@@ -112,6 +112,56 @@ export const getInvoiceDiscountHistory = asyncHandler(async (req, res) => {
   });
 });
 
+export const requestInvoiceSubscriptionOtp = asyncHandler(async (req, res) => {
+  const branchId = req.branchId || req.body?.branchId;
+  const result = await billingService.requestInvoiceSubscriptionOtp(
+    req.params.id,
+    req.body || {},
+    req.user.organizationId,
+    branchId,
+    req.user.id || req.user._id
+  );
+  res.status(200).json({
+    success: true,
+    message: result?.alreadyAuthorized
+      ? "Invoice subscription coverage is already authorized"
+      : "Verification OTP sent to customer registered mobile number",
+    data: result,
+  });
+});
+
+export const verifyInvoiceSubscriptionOtp = asyncHandler(async (req, res) => {
+  const branchId = req.branchId || req.body?.branchId;
+  const result = await billingService.verifyInvoiceSubscriptionOtp(
+    req.params.id,
+    req.body || {},
+    req.user.organizationId,
+    branchId,
+    req.user
+  );
+  res.status(200).json({
+    success: true,
+    message: "Subscription coverage OTP verified",
+    data: result,
+  });
+});
+
+export const applyInvoiceManualOverride = asyncHandler(async (req, res) => {
+  const branchId = req.branchId || req.body?.branchId;
+  const result = await billingService.applyInvoiceManualOverride(
+    req.params.id,
+    req.body || {},
+    req.user.organizationId,
+    branchId,
+    req.user
+  );
+  res.status(200).json({
+    success: true,
+    message: "Manual OTP override authorized",
+    data: result,
+  });
+});
+
 export const finalizeInvoice = asyncHandler(async (req, res) => {
   const branchId = req.branchId || req.body?.branchId;
   const invoice = await billingService.finalizeInvoice(
@@ -119,7 +169,8 @@ export const finalizeInvoice = asyncHandler(async (req, res) => {
     req.body,
     req.user.organizationId,
     branchId,
-    req.user.id || req.user._id
+    req.user.id || req.user._id,
+    req.user
   );
   res.status(200).json({
     success: true,

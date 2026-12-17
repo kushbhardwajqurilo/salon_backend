@@ -9,6 +9,9 @@ import {
   updateDraftInvoiceSchema,
   correctInvoiceAttributionSchema,
   finalizeInvoiceSchema,
+  requestInvoiceSubscriptionOtpSchema,
+  verifyInvoiceSubscriptionOtpSchema,
+  manualOverrideInvoiceSubscriptionSchema,
   cancelInvoiceSchema,
   applyInvoiceDiscountSchema,
   modifyInvoiceDiscountSchema,
@@ -37,6 +40,9 @@ import {
   applyCoupon,
   removeCoupon,
   finalizeInvoice,
+  requestInvoiceSubscriptionOtp,
+  verifyInvoiceSubscriptionOtp,
+  applyInvoiceManualOverride,
   cancelInvoice,
   returnInvoiceItems,
   refundUnusedMembershipLine,
@@ -208,6 +214,30 @@ router.delete(
   validate(removeCouponSchema),
   requireAllPermissions(["billing.checkout", "coupons.apply"]),
   removeCoupon
+);
+
+router.post(
+  "/invoices/:id/subscription-otp/request",
+  validateMutationBranch,
+  validate(requestInvoiceSubscriptionOtpSchema),
+  requirePermission("billing.checkout"),
+  requestInvoiceSubscriptionOtp
+);
+
+router.post(
+  "/invoices/:id/subscription-otp/verify",
+  validateMutationBranch,
+  validate(verifyInvoiceSubscriptionOtpSchema),
+  requirePermission("billing.checkout"),
+  verifyInvoiceSubscriptionOtp
+);
+
+router.post(
+  "/invoices/:id/subscription-otp/manual-override",
+  validateMutationBranch,
+  validate(manualOverrideInvoiceSubscriptionSchema),
+  requireAllPermissions(["billing.checkout", "subscriptions.otp_manual_override"]),
+  applyInvoiceManualOverride
 );
 
 router.post(

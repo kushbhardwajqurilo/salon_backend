@@ -22,6 +22,7 @@ import { SubscriptionPlan } from "../../models/subscriptions/subscriptionPlan.mo
 import { SubscriptionUsage } from "../../models/subscriptions/subscriptionUsage.model.js";
 import { Invoice } from "../../models/billing/invoice.model.js";
 import { Payment } from "../../models/billing/payment.model.js";
+import { SmsService } from "../../services/notifications/sms.service.js";
 
 describe("Walk-in Service Single Selection & Subscription Deduction/Reversal Lifecycle", () => {
   jest.setTimeout(45000);
@@ -267,12 +268,25 @@ describe("Walk-in Service Single Selection & Subscription Deduction/Reversal Lif
     let subState = await Subscription.findById(sub._id);
     expect(subState.entitlements[0].remainingQuantity).toBe(1);
 
-    // 2. Finalize zero-due invoice: deducts 1 session & marks exhausted
+    // 2. Request OTP & finalize zero-due invoice: deducts 1 session & marks exhausted
+    let capturedOtp = null;
+    const smsSpy = jest.spyOn(SmsService.prototype, "sendOtpSMS").mockImplementation(async (p) => {
+      capturedOtp = p.otp;
+      return { success: true, devMode: true };
+    });
+    const otpReq = await request(app)
+      .post(`/api/v1/billing/invoices/${invoiceId}/subscription-otp/request`)
+      .set("Authorization", `Bearer ${userToken}`)
+      .set("X-Branch-Id", branchId.toString())
+      .send({});
+    expect(otpReq.status).toBe(200);
+    smsSpy.mockRestore();
+
     const finRes = await request(app)
       .post(`/api/v1/billing/invoices/${invoiceId}/finalize`)
       .set("Authorization", `Bearer ${userToken}`)
       .set("X-Branch-Id", branchId.toString())
-      .send({});
+      .send({ challengeId: otpReq.body.data.challengeId, otpCode: capturedOtp });
     expect(finRes.status).toBe(200);
     expect(finRes.body.data.paymentStatus).toBe("paid");
 
@@ -337,11 +351,25 @@ describe("Walk-in Service Single Selection & Subscription Deduction/Reversal Lif
     const payable = draftRes.body.data.payableAmount;
     expect(payable).toBe(300);
 
-    await request(app)
-      .post(`/api/v1/billing/invoices/${invoiceId}/finalize`)
+    let capturedOtp = null;
+    const smsSpy = jest.spyOn(SmsService.prototype, "sendOtpSMS").mockImplementation(async (p) => {
+      capturedOtp = p.otp;
+      return { success: true, devMode: true };
+    });
+    const otpReq = await request(app)
+      .post(`/api/v1/billing/invoices/${invoiceId}/subscription-otp/request`)
       .set("Authorization", `Bearer ${userToken}`)
       .set("X-Branch-Id", branchId.toString())
       .send({});
+    expect(otpReq.status).toBe(200);
+    smsSpy.mockRestore();
+
+    const finMixRes = await request(app)
+      .post(`/api/v1/billing/invoices/${invoiceId}/finalize`)
+      .set("Authorization", `Bearer ${userToken}`)
+      .set("X-Branch-Id", branchId.toString())
+      .send({ challengeId: otpReq.body.data.challengeId, otpCode: capturedOtp });
+    expect(finMixRes.status).toBe(200);
 
     const payRes = await request(app)
       .post(`/api/v1/billing/invoices/${invoiceId}/payments`)

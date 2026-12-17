@@ -606,6 +606,18 @@ export const PERMISSION_RELATIONSHIPS = Object.freeze({
       },
     ),
     rel(
+      ["subscriptions.otp_manual_override"],
+      "endpoint_and",
+      "POST /billing/invoices/:id/subscription-otp/manual-override enforces requireAllPermissions(['billing.checkout', 'subscriptions.otp_manual_override']).",
+      "backend/src/routers/billing/billing.router.js; InvoiceDetailsPage.tsx",
+      {
+        formalClassification: "conditional",
+        conditionId: "invoice_subscription_manual_override_workflow",
+        condition: "Only when authorizing subscription consumption via manual OTP override on an invoice",
+        semantics: "AND",
+      },
+    ),
+    rel(
       ["customers.view"],
       "supporting_lookup",
       "Loads customer selector and search inside POS (/billing/sales/new); skipped cleanly if absent.",
@@ -685,7 +697,36 @@ export const PERMISSION_RELATIONSHIPS = Object.freeze({
       "backend/src/routers/appointments/appointment.router.js:221-222",
       { semantics: "AND", condition: "Appointment-backed redemption only; standalone /subscriptions/:id/redeem needs only subscriptions.redeem" },
     ),
+    rel(
+      ["subscriptions.otp_manual_override"],
+      "endpoint_and",
+      "Completing an appointment via POST /appointments/:id/complete-with-subscription using manualOverride requires subscriptions.otp_manual_override.",
+      "backend/src/services/appointments/appointment.service.js; SubscriptionVerificationModal.tsx",
+      {
+        formalClassification: "conditional",
+        conditionId: "appointment_subscription_manual_override_workflow",
+        semantics: "AND",
+        condition: "Only when completing a subscription appointment using manual OTP override instead of customer OTP",
+      },
+    ),
     rel(["subscriptions.view"], "page_access", "Opening /subscriptions/[id] to trigger standalone redemption uses subscriptions.view.", "subscription.routes.js"),
+  ],
+
+  "subscriptions.otp_manual_override": [
+    rel(
+      ["billing.checkout"],
+      "action_permission",
+      "Used on /billing/[id] alongside billing.checkout when staff with subscriptions.otp_manual_override authorize subscription consumption without customer OTP.",
+      "backend/src/routers/billing/billing.router.js; InvoiceDetailsPage.tsx",
+      { condition: "Required only when invoking manual OTP override on invoice finalization" },
+    ),
+    rel(
+      ["appointments.update_status", "subscriptions.redeem"],
+      "action_permission",
+      "Used on POST /appointments/:id/complete-with-subscription alongside appointments.update_status and subscriptions.redeem when staff authorize appointment subscription consumption via manual OTP override.",
+      "backend/src/routers/appointments/appointment.router.js; SubscriptionVerificationModal.tsx",
+      { condition: "Required only when invoking manual OTP override on appointment completion" },
+    ),
   ],
 
   "memberships.view": [

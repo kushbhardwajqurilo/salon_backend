@@ -26,6 +26,7 @@ import {
   SettlementFulfillmentEventService,
   settlementFulfillmentEventService,
 } from "../incentives/settlementFulfillmentEvent.service.js";
+import { invalidateInvoiceAuthorizations } from "../billing/invoiceSubscriptionAuth.service.js";
 
 export class SubscriptionService {
   constructor(
@@ -705,6 +706,13 @@ export class SubscriptionService {
       draftInvoice.payableAmount = financials.payableAmount;
       draftInvoice.amountDue = financials.amountDue;
       draftInvoice.paymentStatus = financials.paymentStatus;
+      draftInvoice.coverageRevision = (draftInvoice.coverageRevision || 0) + 1;
+      await invalidateInvoiceAuthorizations({
+        invoice: draftInvoice,
+        organizationId: draftInvoice.organizationId,
+        reason: "Subscription reassessment updated draft invoice lines",
+        session,
+      });
       await draftInvoice.save(session ? { session } : undefined);
     }
   }

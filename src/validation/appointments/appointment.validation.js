@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MANUAL_OVERRIDE_REASON_CODES } from "../../models/billing/invoiceSubscriptionAuthorization.model.js";
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 const objectIdSchema = z.string().refine((val) => objectIdRegex.test(val), {
@@ -225,10 +226,45 @@ export const requestConsumptionOtpSchema = z.object({
 });
 
 export const completeAppointmentWithSubscriptionSchema = z.object({
-  body: z.object({
-    branchId: objectIdSchema,
-    otp: z.string().trim().min(4, "OTP is required"),
-  }),
+  body: z
+    .object({
+      branchId: objectIdSchema,
+      otp: z.string().trim().min(4, "OTP is required").optional(),
+      manualOverride: z
+        .object({
+          reasonCode: z.enum(MANUAL_OVERRIDE_REASON_CODES),
+          reasonText: z.string().trim().max(500).optional(),
+        })
+        .optional(),
+    })
+    .superRefine((body, ctx) => {
+      if (!body.otp && !body.manualOverride) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["otp"],
+          message: "Either OTP or manualOverride is required",
+        });
+      }
+      if (body.otp && body.manualOverride) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["manualOverride"],
+          message: "Provide either otp or manualOverride, not both",
+        });
+      }
+      if (
+        body.manualOverride?.reasonCode === "operational_exception" &&
+        (!body.manualOverride.reasonText ||
+          body.manualOverride.reasonText.trim().length < 5)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["manualOverride", "reasonText"],
+          message:
+            "Additional explanation (minimum 5 characters) is required when selecting 'operational_exception'",
+        });
+      }
+    }),
 });
 
 export const previewServiceModificationSchema = z.object({

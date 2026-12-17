@@ -89,6 +89,13 @@ import { SubscriptionUsage } from "../../models/subscriptions/subscriptionUsage.
 import { SubscriptionConsumptionChallenge } from "../../models/subscriptions/subscriptionConsumptionChallenge.model.js";
 import { AuditLog, AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import { AuditLogService } from "../audit/auditLog.service.js";
+import { User } from "../../models/users/user.model.js";
+import { hasUserPermission } from "../../middleware/rbac.js";
+import { MANUAL_OVERRIDE_REASON_CODES } from "../../models/billing/invoiceSubscriptionAuthorization.model.js";
+import {
+  MANUAL_OVERRIDE_PERMISSION,
+  maskPhone,
+} from "../billing/invoiceSubscriptionAuth.service.js";
 
 const auditLogService = new AuditLogService();
 import { AppError } from "../../utils/errors.js";
@@ -2781,6 +2788,7 @@ export class AppointmentService {
     // If an unexpired pending challenge exists whose 60s cooldown has elapsed, atomically rotate its OTP
     // using findOneAndUpdate with CAS filter on status, redemptionState, resendAvailableAt, and attempts (< 5).
     // Preserves the existing verification attempt limit across resends to prevent unlimited brute-force attempts.
+    let activeChallengeDoc = null;
     if (
       activeOrPendingChallenge &&
       activeOrPendingChallenge.status === "pending"
@@ -2823,6 +2831,8 @@ export class AppointmentService {
         );
       }
 
+      activeChallengeDoc = updatedChallenge;
+
       // Dispatch SMS via BullMQ queue with idempotent jobId.
       // In the event of an ambiguous queue failure (e.g., Redis client-side timeout after Redis accepted the job),
       // we NEVER rollback the otpHash or delete the challenge! The OTP hash in MongoDB remains authoritative and valid.
@@ -2852,10 +2862,16 @@ export class AppointmentService {
           `Failed or ambiguous enqueue of consumption OTP SMS on resend [${dispatchJobId}]: ${queueErr.message}`,
         );
 
-        // Mark dispatchStatus: "failed" on the challenge record without invalidating the active otpHash
+        // Mark dispatchStatus: "failed" and reset resendAvailableAt on the challenge record
+        // without invalidating the active otpHash
         await SubscriptionConsumptionChallenge.updateOne(
           { _id: activeOrPendingChallenge._id, dispatchJobId },
-          { $set: { dispatchStatus: "failed" } },
+          {
+            $set: {
+              dispatchStatus: "failed",
+              resendAvailableAt: new Date(),
+            },
+          },
         ).catch(() => {});
 
         throw new AppError(
@@ -2918,6 +2934,8 @@ export class AppointmentService {
         }
         throw createErr;
       }
+
+      activeChallengeDoc = createdChallenge;
 
       // Dispatch SMS via BullMQ queue with idempotent jobId.
       // We NEVER delete createdChallenge on ambiguous queue error!
@@ -2999,6 +3017,11 @@ export class AppointmentService {
       success: true,
       message: "Consumption authorization OTP sent to customer phone",
       data: {
+        challengeId: activeChallengeDoc?._id?.toString() || null,
+        maskedPhone: maskPhone(customer.phone),
+        dispatchStatus: "queued",
+        attemptsRemaining: Math.max(0, 5 - (activeChallengeDoc?.attempts || 0)),
+        maxAttempts: 5,
         expiresIn: 300,
         resendAfter: 60,
       },
@@ -3008,12 +3031,26 @@ export class AppointmentService {
   /**
    * COMPLETE APPOINTMENT AND CONSUME SUBSCRIPTION ENTITLEMENTS ATOMICALLY
    */
-  async completeWithSubscription(id, data, organizationId, userId) {
-    const { branchId, otp } = data;
+  async completeWithSubscription(
+    id,
+    data,
+    organizationId,
+    userId,
+    actorUser = null,
+  ) {
+    const { branchId, otp, manualOverride } = data || {};
+    const isManualOverride = Boolean(manualOverride && !otp);
 
-    if (!otp) {
+    if (!otp && !manualOverride) {
       throw new AppError(
         "OTP is required to complete subscription-associated appointment",
+        400,
+      );
+    }
+
+    if (otp && manualOverride) {
+      throw new AppError(
+        "Provide either OTP or manual override authorization, not both",
         400,
       );
     }
@@ -3050,18 +3087,106 @@ export class AppointmentService {
       );
     }
 
-    // Load active or most recent challenge bound specifically to this appointment
-    const challenge = await SubscriptionConsumptionChallenge.findOne({
-      appointmentId: appointment._id,
+    const customer = await Customer.findOne({
+      _id: appointment.customerId?._id || appointment.customerId,
       organizationId,
-    }).sort({ createdAt: -1 });
-
-    if (!challenge) {
-      throw new AppError(
-        "No OTP challenge found. Please request an OTP first.",
-        400,
-      );
+      isDeleted: false,
+    });
+    if (!customer || customer.status !== "active") {
+      throw new AppError("Customer record is inactive or not found", 400);
     }
+
+    let challenge = null;
+    let overrideContext = null;
+
+    if (isManualOverride) {
+      // Independently validate RBAC permission on the backend — never infer from role name or client flags
+      let actorRole =
+        typeof actorUser?.role === "object"
+          ? actorUser.role?.name || null
+          : actorUser?.role || null;
+      if (!actorRole && userId) {
+        const actorDoc = await User.findOne({
+          _id: userId,
+          organizationId,
+          isDeleted: false,
+        })
+          .select("role")
+          .populate("role", "name")
+          .lean();
+        actorRole =
+          typeof actorDoc?.role === "object"
+            ? actorDoc.role?.name || null
+            : actorDoc?.role || null;
+      }
+
+      const permitted = await hasUserPermission(
+        { role: actorRole, organizationId },
+        MANUAL_OVERRIDE_PERMISSION,
+      );
+      if (!permitted) {
+        throw new AppError(
+          `Access denied. Permission '${MANUAL_OVERRIDE_PERMISSION}' is required for manual OTP override.`,
+          403,
+        );
+      }
+
+      const reasonCode = manualOverride?.reasonCode;
+      const reasonText = manualOverride?.reasonText
+        ? String(manualOverride.reasonText).trim()
+        : "";
+      if (!reasonCode || !MANUAL_OVERRIDE_REASON_CODES.includes(reasonCode)) {
+        throw new AppError(
+          `A valid manual override reason code is required (${MANUAL_OVERRIDE_REASON_CODES.join(", ")}).`,
+          400,
+        );
+      }
+      if (reasonCode === "operational_exception" && reasonText.length < 5) {
+        throw new AppError(
+          "Additional explanation (minimum 5 characters) is required when selecting 'operational_exception'.",
+          400,
+        );
+      }
+
+      const conflictingChallenge =
+        await SubscriptionConsumptionChallenge.findOne({
+          appointmentId: appointment._id,
+          organizationId,
+          $or: [
+            { status: "in_redemption" },
+            {
+              redemptionState: {
+                $in: ["in_redemption", "decremented", "restoring"],
+              },
+            },
+          ],
+        });
+      if (conflictingChallenge) {
+        throw new AppError(
+          "Another completion request is currently being processed for this appointment. Please retry.",
+          409,
+        );
+      }
+
+      overrideContext = {
+        reasonCode,
+        reasonText: reasonText || null,
+        actorRole,
+        permissionUsed: MANUAL_OVERRIDE_PERMISSION,
+      };
+    } else {
+      // Load active or most recent challenge bound specifically to this appointment
+      challenge = await SubscriptionConsumptionChallenge.findOne({
+        appointmentId: appointment._id,
+        organizationId,
+      }).sort({ createdAt: -1 });
+
+      if (!challenge) {
+        throw new AppError(
+          "No OTP challenge found. Please request an OTP first.",
+          400,
+        );
+      }
 
     if (challenge.status === "exhausted" || challenge.attempts >= 5) {
       if (challenge.status !== "exhausted") {
@@ -3327,19 +3452,13 @@ export class AppointmentService {
         { returnDocument: "after" },
       );
 
-    if (!lockedChallenge) {
-      throw new AppError(
-        "Another completion request is currently being processed or this challenge has expired. Please retry.",
-        409,
-      );
+      if (!lockedChallenge) {
+        throw new AppError(
+          "Another completion request is currently being processed or this challenge has expired. Please retry.",
+          409,
+        );
+      }
     }
-
-    // OTP matches! Execute atomic transaction with mandatory ACID guarantee
-    const customer = await Customer.findOne({
-      _id: appointment.customerId?._id || appointment.customerId,
-      organizationId,
-      isDeleted: false,
-    });
 
     const completionResult = await this.executeTransaction(
       async (session) => {
@@ -3355,13 +3474,56 @@ export class AppointmentService {
           );
         }
 
-        // 1. Mark challenge verified (replay protection)
-        challenge.status = "verified";
-        await challenge.save({ session });
+        if (challenge) {
+          // 1. Mark challenge verified (replay protection)
+          challenge.status = "verified";
+          challenge.verifiedAt = new Date();
+          challenge.verifiedBy = userId;
+          await challenge.save({ session });
+        } else {
+          // Manual override path: guard against concurrent active OTP redemptions and cancel pending challenges
+          const txConflict = await SubscriptionConsumptionChallenge.findOne({
+            appointmentId: appointment._id,
+            organizationId,
+            $or: [
+              { status: "in_redemption" },
+              {
+                redemptionState: {
+                  $in: ["in_redemption", "decremented", "restoring"],
+                },
+              },
+            ],
+          }).session(session);
+          if (txConflict) {
+            throw new AppError(
+              "Another completion request is currently being processed for this appointment. Please retry.",
+              409,
+            );
+          }
+
+          await SubscriptionConsumptionChallenge.updateMany(
+            {
+              appointmentId: appointment._id,
+              organizationId,
+              status: "pending",
+              redemptionState: "pending",
+            },
+            {
+              $set: {
+                status: "cancelled",
+                verifiedBy: userId,
+              },
+            },
+            { session },
+          );
+        }
 
         const createdUsageRecords = [];
         const updatedServiceLines = appointment.services.map((s) => {
           const serviceLine = s.toObject ? s.toObject() : { ...s };
+          if (!serviceLine._id) {
+            serviceLine._id = new mongoose.Types.ObjectId();
+          }
           return {
             ...serviceLine,
             serviceId: getReferenceId(serviceLine.serviceId),
@@ -3371,9 +3533,12 @@ export class AppointmentService {
           };
         });
         const latestSubMap = new Map();
+        const unredeemedUpdatedLines = updatedServiceLines.filter(
+          (sl) => sl.appliedSubscriptionId && !sl.isRedeemedViaSubscription,
+        );
 
         // Group consumption by subscription to handle multiple services under same or distinct subscriptions
-        for (const line of subscriptionLines) {
+        for (const line of unredeemedUpdatedLines) {
           const subId = getReferenceId(line.appliedSubscriptionId);
           const sId = getReferenceId(line.serviceId);
 
@@ -3387,53 +3552,70 @@ export class AppointmentService {
             session,
           );
 
-          if (!line._id) {
-            line._id = new mongoose.Types.ObjectId();
-          }
           const lineIdStr = line._id.toString();
-          const decOpId = `${challenge._id.toString()}:${lineIdStr}:dec`;
+          const decOpId = challenge
+            ? `${challenge._id.toString()}:${lineIdStr}:dec`
+            : `apt_override:${appointment._id.toString()}:${lineIdStr}:dec`;
 
-          // 1. Ensure intent is durably saved in challenge ledger with isDecremented: false BEFORE mutating subscription
-          let decEntry = (challenge.decrements || []).find(
-            (d) => d.appointmentServiceId?.toString() === line._id?.toString(),
-          );
-          if (!decEntry) {
-            challenge.decrements = challenge.decrements || [];
-            decEntry = {
-              operationId: decOpId,
-              subscriptionId: subId,
-              memberCustomerId: customer._id,
-              serviceId: sId,
-              quantity: 1,
-              appointmentServiceId: line._id,
-              decrementedAt: null,
-              isDecremented: false,
-              isRestored: false,
-              restorationState: "none",
-            };
-            challenge.decrements.push(decEntry);
-            challenge.redemptionState = "in_redemption";
-            await challenge.save({ session });
-          } else if (!decEntry.operationId) {
-            decEntry.operationId = decOpId;
-            await challenge.save({ session });
+          const existingActiveUsage = await SubscriptionUsage.exists({
+            appointmentId: appointment._id,
+            appointmentServiceId: line._id,
+            isReversed: false,
+          }).session(session);
+          if (existingActiveUsage) {
+            throw new AppError(
+              `Subscription entitlement has already been consumed for service ${line.name}`,
+              409,
+            );
+          }
+
+          let decEntry = null;
+          if (challenge) {
+            // 1. Ensure intent is durably saved in challenge ledger with isDecremented: false BEFORE mutating subscription
+            decEntry = (challenge.decrements || []).find(
+              (d) =>
+                d.appointmentServiceId?.toString() === line._id?.toString(),
+            );
+            if (!decEntry) {
+              challenge.decrements = challenge.decrements || [];
+              decEntry = {
+                operationId: decOpId,
+                subscriptionId: subId,
+                memberCustomerId: customer._id,
+                serviceId: sId,
+                quantity: 1,
+                appointmentServiceId: line._id,
+                decrementedAt: null,
+                isDecremented: false,
+                isRestored: false,
+                restorationState: "none",
+              };
+              challenge.decrements.push(decEntry);
+              challenge.redemptionState = "in_redemption";
+              await challenge.save({ session });
+            } else if (!decEntry.operationId) {
+              decEntry.operationId = decOpId;
+              await challenge.save({ session });
+            }
           }
 
           // If this exact service line was already decremented in a previous attempt, do not double-decrement
           let updatedSub = latestSubMap.get(subId.toString()) || null;
-          if (!decEntry.isDecremented) {
+          if (!decEntry || !decEntry.isDecremented) {
             // Check verifiable state on Subscription: did this operation already commit?
             const alreadyCommitted = await Subscription.exists({
               _id: subId,
               appliedOperations: decOpId,
-            });
+            }).session(session);
 
             if (alreadyCommitted) {
-              // Acknowledgment was lost during previous attempt; decrement committed in MongoDB
-              decEntry.isDecremented = true;
-              decEntry.decrementedAt = decEntry.decrementedAt || new Date();
-              challenge.redemptionState = "decremented";
-              await challenge.save({ session });
+              if (challenge && decEntry) {
+                // Acknowledgment was lost during previous attempt; decrement committed in MongoDB
+                decEntry.isDecremented = true;
+                decEntry.decrementedAt = decEntry.decrementedAt || new Date();
+                challenge.redemptionState = "decremented";
+                await challenge.save({ session });
+              }
               updatedSub = await Subscription.findById(subId).session(session);
               latestSubMap.set(subId.toString(), updatedSub);
             } else {
@@ -3558,7 +3740,7 @@ export class AppointmentService {
                 const wasAppliedConcurrently = await Subscription.exists({
                   _id: subId,
                   appliedOperations: decOpId,
-                });
+                }).session(session);
                 if (wasAppliedConcurrently) {
                   updatedSub =
                     await Subscription.findById(subId).session(session);
@@ -3566,7 +3748,7 @@ export class AppointmentService {
                   const wasFenced = await Subscription.exists({
                     _id: subId,
                     appliedOperations: `fence:${decOpId}`,
-                  });
+                  }).session(session);
                   if (wasFenced) {
                     throw new AppError(
                       `Redemption operation was expired or cancelled by reconciliation recovery`,
@@ -3581,10 +3763,12 @@ export class AppointmentService {
               }
 
               // Mark intent as applied durably
-              decEntry.isDecremented = true;
-              decEntry.decrementedAt = new Date();
-              challenge.redemptionState = "decremented";
-              await challenge.save({ session });
+              if (challenge && decEntry) {
+                decEntry.isDecremented = true;
+                decEntry.decrementedAt = new Date();
+                challenge.redemptionState = "decremented";
+                await challenge.save({ session });
+              }
               latestSubMap.set(subId.toString(), updatedSub);
             }
           }
@@ -3605,7 +3789,12 @@ export class AppointmentService {
             branchId,
             verifiedBy: userId,
             attribution: { performedBy: performerAttribution },
-            verificationMethod: "otp",
+            verificationMethod: isManualOverride ? "manual_override" : "otp",
+            reason: isManualOverride
+              ? overrideContext.reasonText || overrideContext.reasonCode
+              : null,
+            challengeId: challenge?._id || null,
+            overrideMeta: isManualOverride ? overrideContext : null,
             appointmentId: appointment._id,
             appointmentServiceId: line._id,
             appointmentCode: appointment.appointmentCode,
@@ -3635,13 +3824,17 @@ export class AppointmentService {
             action: AUDIT_ACTIONS.SUBSCRIPTION_REDEEMED,
             entityType: "Subscription",
             entityId: subId,
-            description: `Subscription ${updatedSub.subscriptionCode} redeemed for appointment ${appointment.appointmentCode}`,
+            description: isManualOverride
+              ? `Subscription ${updatedSub.subscriptionCode} redeemed for appointment ${appointment.appointmentCode} via manual OTP override (${overrideContext.reasonCode})`
+              : `Subscription ${updatedSub.subscriptionCode} redeemed for appointment ${appointment.appointmentCode}`,
             metadata: {
               subscriptionCode: updatedSub.subscriptionCode,
               appointmentId: appointment._id,
               appointmentServiceId: line._id,
               serviceId: sId,
               verifiedBy: userId,
+              verificationMethod: isManualOverride ? "manual_override" : "otp",
+              ...(isManualOverride ? { overrideMeta: overrideContext } : {}),
             },
           });
           await subAudit.save({ session });
@@ -3745,13 +3938,50 @@ export class AppointmentService {
           metadata: {
             appointmentCode: appointment.appointmentCode,
             redeemedViaSubscription: true,
-            subscriptionCount: subscriptionLines.length,
+            subscriptionCount: unredeemedUpdatedLines.length,
+            verificationMethod: isManualOverride ? "manual_override" : "otp",
           },
         });
-        // Mark challenge redemptionState as completed (Audit saved)
         await aptAudit.save({ session });
-        challenge.redemptionState = "completed";
-        await challenge.save({ session });
+
+        if (isManualOverride) {
+          const overrideAudit = new AuditLog({
+            organizationId,
+            branchId,
+            actorId: userId,
+            action: AUDIT_ACTIONS.SUBSCRIPTION_APPOINTMENT_MANUAL_OVERRIDE,
+            entityType: "Appointment",
+            entityId: appointment._id,
+            description: `Appointment ${appointment.appointmentCode} subscription OTP manually overridden (${overrideContext.reasonCode})`,
+            metadata: {
+              staffUserId: userId,
+              staffRole: overrideContext.actorRole,
+              permissionUsed: overrideContext.permissionUsed,
+              appointmentId: appointment._id,
+              appointmentCode: appointment.appointmentCode,
+              customerId: customer._id,
+              subscriptionIds: Array.from(latestSubMap.keys()),
+              coveredServices: createdUsageRecords.map((u) => ({
+                serviceId: u.serviceId,
+                serviceName: u.serviceName,
+                subscriptionId: u.subscriptionId,
+                quantity: u.quantity,
+                appointmentServiceId: u.appointmentServiceId,
+              })),
+              reasonCode: overrideContext.reasonCode,
+              reasonText: overrideContext.reasonText,
+              verificationMethod: "manual_override",
+              overriddenAt: new Date(),
+            },
+          });
+          await overrideAudit.save({ session });
+        }
+
+        // Mark challenge redemptionState as completed (Audit saved)
+        if (challenge) {
+          challenge.redemptionState = "completed";
+          await challenge.save({ session });
+        }
 
         return {
           appointment: finalAppointment,

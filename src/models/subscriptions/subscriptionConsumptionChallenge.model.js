@@ -14,16 +14,44 @@ const subscriptionConsumptionChallengeSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    scope: {
+      type: String,
+      enum: ["appointment_completion", "invoice_finalization"],
+      default: "appointment_completion",
+      index: true,
+    },
     appointmentId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Appointment",
-      required: true,
+      required: false,
+      default: null,
+    },
+    invoiceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Invoice",
+      required: false,
+      default: null,
+      index: true,
+    },
+    coverageHash: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    coverageRevision: {
+      type: Number,
+      default: 0,
     },
     subscriptionIds: [
       {
         type: mongoose.Schema.Types.ObjectId,
         ref: "Subscription",
-        required: true,
+      },
+    ],
+    subscriptionPlanIds: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "SubscriptionPlan",
       },
     ],
     customerId: {
@@ -43,17 +71,35 @@ const subscriptionConsumptionChallengeSchema = new mongoose.Schema(
       {
         appointmentServiceId: {
           type: mongoose.Schema.Types.ObjectId,
-          required: true,
+          required: false,
+          default: null,
+        },
+        invoiceLineId: {
+          type: mongoose.Schema.Types.ObjectId,
+          required: false,
+          default: null,
         },
         serviceId: {
           type: mongoose.Schema.Types.ObjectId,
           ref: "Service",
           required: true,
         },
+        quantity: {
+          type: Number,
+          default: 1,
+          min: 1,
+        },
         appliedSubscriptionId: {
           type: mongoose.Schema.Types.ObjectId,
           ref: "Subscription",
-          required: true,
+          required: false,
+          default: null,
+        },
+        subscriptionPlanId: {
+          type: mongoose.Schema.Types.ObjectId,
+          ref: "SubscriptionPlan",
+          required: false,
+          default: null,
         },
         customerId: {
           type: mongoose.Schema.Types.ObjectId,
@@ -76,11 +122,26 @@ const subscriptionConsumptionChallengeSchema = new mongoose.Schema(
       default: 1,
       min: 1,
     },
+    resendCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     dispatchStatus: {
       type: String,
-      enum: ["pending", "queued", "failed"],
+      enum: ["pending", "queued", "sent", "delivered", "failed"],
       default: "pending",
       index: true,
+    },
+    deliveryError: {
+      type: String,
+      trim: true,
+      maxlength: 500,
+      default: null,
+    },
+    lastDispatchedAt: {
+      type: Date,
+      default: null,
     },
     attempts: {
       type: Number,
@@ -93,7 +154,17 @@ const subscriptionConsumptionChallengeSchema = new mongoose.Schema(
     },
     expiresAt: {
       type: Date,
-      required: true,
+      required: false,
+      default: null,
+    },
+    verifiedAt: {
+      type: Date,
+      default: null,
+    },
+    verifiedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
     },
     status: {
       type: String,
@@ -152,9 +223,6 @@ subscriptionConsumptionChallengeSchema.index({
 });
 
 // Partial unique index guaranteeing at most ONE active consumption challenge per appointment
-// Strictly enforces database-level uniqueness across clustered backend instances for any non-terminal state:
-// - status in ('pending', 'in_redemption')
-// - redemptionState in ('in_redemption', 'decremented', 'restoring')
 subscriptionConsumptionChallengeSchema.index(
   { appointmentId: 1 },
   {
@@ -162,9 +230,22 @@ subscriptionConsumptionChallengeSchema.index(
     unique: true,
     partialFilterExpression: {
       $or: [
-        { status: { $in: ["pending", "in_redemption"] } },
-        { redemptionState: { $in: ["in_redemption", "decremented", "restoring"] } },
+        { scope: "appointment_completion", status: { $in: ["pending", "in_redemption"] } },
+        { scope: "appointment_completion", redemptionState: { $in: ["in_redemption", "decremented", "restoring"] } },
       ],
+    },
+  }
+);
+
+// Partial unique index guaranteeing at most ONE active OTP challenge per invoice
+subscriptionConsumptionChallengeSchema.index(
+  { invoiceId: 1 },
+  {
+    name: "unique_active_invoice_challenge",
+    unique: true,
+    partialFilterExpression: {
+      invoiceId: { $type: "objectId" },
+      status: { $in: ["pending", "in_redemption"] },
     },
   }
 );

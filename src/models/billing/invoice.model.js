@@ -381,6 +381,12 @@ const invoiceSchema = new mongoose.Schema(
     loyaltyTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: "LoyaltyTransaction", default: null },
     grossPayable: { type: Number, required: true, min: 0 },
     subscriptionCoveredAmount: { type: Number, required: true, min: 0, default: 0 },
+    coverageRevision: { type: Number, default: 0, min: 0 },
+    subscriptionAuthorizationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "InvoiceSubscriptionAuthorization",
+      default: null,
+    },
     payableAmount: { type: Number, required: true, min: 0 },
     amountPaid: { type: Number, required: true, min: 0, default: 0 },
     amountDue: { type: Number, required: true, min: 0 },
