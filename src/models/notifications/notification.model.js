@@ -25,6 +25,7 @@ export const RECIPIENT_TYPES = Object.freeze([
   "payer",
   "beneficiary",
   "admin",
+  "staff",
 ]);
 
 const notificationSchema = new Schema(
