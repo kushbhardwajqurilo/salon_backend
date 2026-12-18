@@ -137,6 +137,15 @@ router.post(
   financeController.resolveCarryForwardDrift
 );
 
+router.post(
+  "/day-closure/:id/correct-opening",
+  requireActiveBranch,
+  requireRegisterView,
+  authorize("finance.edit"),
+  validate(financeValidation.correctOpeningCashSchema),
+  financeController.correctOpeningCash
+);
+
 router.get(
   "/day-closure/:id",
   requireBranchScope,

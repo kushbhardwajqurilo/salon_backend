@@ -941,6 +941,25 @@ describe("Main Cash Register P0 Integration, Security & Workflow Suite", () => {
       await isolatedClosure.save();
     });
 
+    it("rejects future business dates for cash-register close", async () => {
+      const futureDate = await request(app)
+        .post("/api/v1/finance/cash-register/close")
+        .set("Authorization", `Bearer ${registerOperatorToken}`)
+        .set("X-Branch-Id", branchA._id.toString())
+        .send({
+          businessDate: "2099-12-31",
+          physicalCountsPaise: {
+            cashPaise: 0,
+            cardPaise: 0,
+            upiPaise: 0,
+            otherPaise: 0,
+          },
+        });
+
+      expect(futureDate.status).toBe(400);
+      expect(futureDate.body.message).toMatch(/future business date/i);
+    });
+
     it("computes drawer math excluding UPI/Expenses/PettyCash, enforces integer-paise /close, and blocks mixed payloads", async () => {
       // Day 1 math:
       // Opening: ₹5,000 (500000 paise)
@@ -1405,6 +1424,359 @@ describe("Main Cash Register P0 Integration, Security & Workflow Suite", () => {
       expect(legacyOk.status).toBe(201);
       expect(legacyOk.body.data.status).toBe("submitted");
       expect(legacyOk.body.data.reconciliationResult).toBe("balanced");
+    });
+  });
+
+  describe("6. Audited Opening Cash Correction", () => {
+    const createOpeningCorrectionFixture = async ({
+      organizationId = org._id,
+      branchId = branchA._id,
+      branchTimezone = "Asia/Kolkata",
+      sourceBusinessDate = "2026-12-16",
+      currentBusinessDate = "2026-12-17",
+      currentStatus = "open",
+      staleBusinessDate = "",
+    } = {}) => {
+      const stalePreviousClosure = await DayClosure.create({
+        organizationId,
+        branchId,
+        businessDate:
+          staleBusinessDate ||
+          new Date(
+            new Date(`${currentBusinessDate}T00:00:00.000Z`).getTime() -
+              4 * 24 * 60 * 60 * 1000
+          )
+            .toISOString()
+            .slice(0, 10),
+        branchTimezone,
+        status: "approved",
+        reconciliationResult: "balanced",
+        submittedBy: managerOneUser._id,
+        submittedAt: new Date("2026-12-14T18:00:00.000Z"),
+        approvedBy: managerOneUser._id,
+        approvedAt: new Date("2026-12-14T18:30:00.000Z"),
+        opening: {
+          isInitialSetup: false,
+          expectedOpeningCashPaise: 0,
+          physicalOpeningCashPaise: 0,
+          openingDeltaPaise: 0,
+          openedBy: managerOneUser._id,
+          openedAt: new Date("2026-12-14T03:00:00.000Z"),
+        },
+        cashRegisterSummary: {
+          openingCashPaise: 0,
+          cashSalesPaise: 717600,
+          cashRefundsPaise: 0,
+          cashMovementsOutPaise: 0,
+          expectedClosingCashPaise: 717600,
+          physicalClosingCashPaise: 717600,
+          closingCashDeltaPaise: 0,
+          remainingRegisterCashPaise: 717600,
+        },
+      });
+
+      const sourceClosure = await DayClosure.create({
+        organizationId,
+        branchId,
+        businessDate: sourceBusinessDate,
+        branchTimezone,
+        status: "approved",
+        reconciliationResult: "balanced",
+        submittedBy: managerOneUser._id,
+        submittedAt: new Date("2026-12-16T18:00:00.000Z"),
+        approvedBy: managerOneUser._id,
+        approvedAt: new Date("2026-12-16T18:30:00.000Z"),
+        opening: {
+          isInitialSetup: false,
+          previousClosureId: stalePreviousClosure._id,
+          expectedOpeningCashPaise: 0,
+          physicalOpeningCashPaise: 0,
+          openingDeltaPaise: 0,
+          openedBy: managerOneUser._id,
+          openedAt: new Date("2026-12-16T03:00:00.000Z"),
+        },
+        cashRegisterSummary: {
+          openingCashPaise: 0,
+          cashSalesPaise: 700000,
+          cashRefundsPaise: 0,
+          cashMovementsOutPaise: 0,
+          expectedClosingCashPaise: 700000,
+          physicalClosingCashPaise: 700000,
+          closingCashDeltaPaise: 0,
+          remainingRegisterCashPaise: 700000,
+        },
+      });
+
+      const currentClosureData = {
+        organizationId,
+        branchId,
+        businessDate: currentBusinessDate,
+        branchTimezone,
+        status: currentStatus,
+        reconciliationResult:
+          currentStatus === "open" ? undefined : "balanced",
+        opening: {
+          isInitialSetup: false,
+          previousClosureId: stalePreviousClosure._id,
+          expectedOpeningCashPaise: 717600,
+          physicalOpeningCashPaise: 717600,
+          openingDeltaPaise: 0,
+          openedBy: registerOperatorUser._id,
+          openedAt: new Date("2026-12-17T03:00:00.000Z"),
+        },
+        carryForwardDrift: {
+          hasUnresolvedDrift: true,
+          sourceClosureId: sourceClosure._id,
+          sourceBusinessDate: sourceBusinessDate,
+          originalExpectedOpeningPaise: 717600,
+          revisedPreviousRemainingPaise: 700000,
+          driftDeltaPaise: -17600,
+          detectedAt: new Date("2026-12-17T03:00:00.000Z"),
+          resolved: false,
+        },
+      };
+
+      if (currentStatus !== "open") {
+        currentClosureData.submittedBy = registerOperatorUser._id;
+        currentClosureData.submittedAt = new Date(
+          "2026-12-17T18:00:00.000Z"
+        );
+      }
+      if (currentStatus === "approved") {
+        currentClosureData.approvedBy = managerOneUser._id;
+        currentClosureData.approvedAt = new Date(
+          "2026-12-17T18:30:00.000Z"
+        );
+      }
+
+      const currentClosure = await DayClosure.create(currentClosureData);
+      return { sourceClosure, currentClosure };
+    };
+
+    it("manager can correct an open register, preserve original values, and resolve matching drift", async () => {
+      const { sourceClosure, currentClosure } =
+        await createOpeningCorrectionFixture({
+          staleBusinessDate: "2026-11-27",
+        });
+
+      const correction = await request(app)
+        .post(
+          `/api/v1/finance/day-closure/${currentClosure._id}/correct-opening`
+        )
+        .set("Authorization", `Bearer ${managerOneToken}`)
+        .set("X-Branch-Id", branchA._id.toString())
+        .send({
+          correctedOpeningCashPaise: 700000,
+          correctionReason:
+            "Corrected to the Dec 16 approved remaining cash.",
+        });
+
+      expect(correction.status).toBe(200);
+      expect(correction.body.data.opening).toMatchObject({
+        previousClosureId: sourceClosure._id.toString(),
+        expectedOpeningCashPaise: 700000,
+        physicalOpeningCashPaise: 700000,
+        openingDeltaPaise: 0,
+      });
+
+      const history =
+        correction.body.data.opening.correctionHistory;
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({
+        originalExpectedOpeningCashPaise: 717600,
+        originalPhysicalOpeningCashPaise: 717600,
+        originalOpeningDeltaPaise: 0,
+        correctedExpectedOpeningCashPaise: 700000,
+        correctedPhysicalOpeningCashPaise: 700000,
+        correctedOpeningDeltaPaise: 0,
+        sourceClosureId: sourceClosure._id.toString(),
+        reason: "Corrected to the Dec 16 approved remaining cash.",
+      });
+      expect(history[0].correctedBy).toBe(managerOneUser._id.toString());
+      expect(history[0].correctedAt).toBeTruthy();
+
+      expect(correction.body.data.carryForwardDrift).toMatchObject({
+        hasUnresolvedDrift: false,
+        resolved: true,
+        resolutionNote:
+          "Opening corrected to approved previous closure 2026-12-16 remaining cash: Corrected to the Dec 16 approved remaining cash.",
+      });
+
+      const sourceFresh = await DayClosure.findById(sourceClosure._id).lean();
+      expect(sourceFresh.cashRegisterSummary.remainingRegisterCashPaise).toBe(
+        700000
+      );
+
+      const audit = await AuditLog.findOne({
+        organizationId: org._id,
+        entityId: currentClosure._id.toString(),
+        action: AUDIT_ACTIONS.CASH_REGISTER_OPENING_CORRECTED,
+      }).lean();
+      expect(audit).toBeTruthy();
+
+      const retry = await request(app)
+        .post(
+          `/api/v1/finance/day-closure/${currentClosure._id}/correct-opening`
+        )
+        .set("Authorization", `Bearer ${managerOneToken}`)
+        .set("X-Branch-Id", branchA._id.toString())
+        .send({
+          correctedOpeningCashPaise: 700000,
+          correctionReason:
+            "Corrected to the Dec 16 approved remaining cash.",
+        });
+      expect(retry.status).toBe(200);
+      expect(retry.body.data.opening.correctionHistory).toHaveLength(1);
+
+      const auditCount = await AuditLog.countDocuments({
+        organizationId: org._id,
+        entityId: currentClosure._id.toString(),
+        action: AUDIT_ACTIONS.CASH_REGISTER_OPENING_CORRECTED,
+      });
+      expect(auditCount).toBe(1);
+    });
+
+    it("rejects a blank correction reason", async () => {
+      const { currentClosure } = await createOpeningCorrectionFixture({
+        sourceBusinessDate: "2031-01-01",
+        currentBusinessDate: "2031-01-02",
+      });
+
+      const rejected = await request(app)
+        .post(
+          `/api/v1/finance/day-closure/${currentClosure._id}/correct-opening`
+        )
+        .set("Authorization", `Bearer ${managerOneToken}`)
+        .set("X-Branch-Id", branchA._id.toString())
+        .send({
+          correctedOpeningCashPaise: 700000,
+          correctionReason: "   ",
+        });
+
+      expect(rejected.status).toBe(400);
+      expect(rejected.body.message).toMatch(/correction reason/i);
+    });
+
+    it("does not partially update opening or drift when correction fails", async () => {
+      const { currentClosure } = await createOpeningCorrectionFixture({
+        sourceBusinessDate: "2032-01-01",
+        currentBusinessDate: "2032-01-02",
+      });
+
+      const rejected = await request(app)
+        .post(
+          `/api/v1/finance/day-closure/${currentClosure._id}/correct-opening`
+        )
+        .set("Authorization", `Bearer ${managerOneToken}`)
+        .set("X-Branch-Id", branchA._id.toString())
+        .send({
+          correctedOpeningCashPaise: 699999,
+          correctionReason: "Attempted incorrect opening correction.",
+        });
+
+      expect(rejected.status).toBe(400);
+
+      const unchanged = await DayClosure.findById(currentClosure._id).lean();
+      expect(unchanged.opening).toMatchObject({
+        expectedOpeningCashPaise: 717600,
+        physicalOpeningCashPaise: 717600,
+        openingDeltaPaise: 0,
+      });
+      expect(unchanged.opening.correctionHistory).toHaveLength(0);
+      expect(unchanged.carryForwardDrift).toMatchObject({
+        hasUnresolvedDrift: true,
+        resolved: false,
+        resolutionNote: "",
+      });
+    });
+
+    it("rejects a user without finance.edit", async () => {
+      const { currentClosure } = await createOpeningCorrectionFixture({
+        sourceBusinessDate: "2030-01-01",
+        currentBusinessDate: "2030-01-02",
+      });
+
+      const rejected = await request(app)
+        .post(
+          `/api/v1/finance/day-closure/${currentClosure._id}/correct-opening`
+        )
+        .set("Authorization", `Bearer ${registerOperatorToken}`)
+        .set("X-Branch-Id", branchA._id.toString())
+        .send({
+          correctedOpeningCashPaise: 700000,
+          correctionReason: "Corrected to approved remaining cash.",
+        });
+
+      expect(rejected.status).toBe(403);
+    });
+
+    it("rejects submitted and approved closures", async () => {
+      const submitted = await createOpeningCorrectionFixture({
+        sourceBusinessDate: "2026-12-20",
+        currentBusinessDate: "2026-12-21",
+        currentStatus: "submitted",
+        staleBusinessDate: "2026-11-28",
+      });
+      const approved = await createOpeningCorrectionFixture({
+        sourceBusinessDate: "2026-12-22",
+        currentBusinessDate: "2026-12-23",
+        currentStatus: "approved",
+        staleBusinessDate: "2026-11-29",
+      });
+
+      for (const fixture of [submitted, approved]) {
+        const rejected = await request(app)
+          .post(
+            `/api/v1/finance/day-closure/${fixture.currentClosure._id}/correct-opening`
+          )
+          .set("Authorization", `Bearer ${managerOneToken}`)
+          .set("X-Branch-Id", branchA._id.toString())
+          .send({
+            correctedOpeningCashPaise: 700000,
+            correctionReason: "Corrected to approved remaining cash.",
+          });
+
+        expect(rejected.status).toBe(409);
+      }
+    });
+
+    it("rejects cross-branch and cross-organization closures", async () => {
+      const branchFixture = await createOpeningCorrectionFixture({
+        branchId: branchB._id,
+        branchTimezone: "America/New_York",
+        sourceBusinessDate: "2026-12-24",
+        currentBusinessDate: "2026-12-25",
+      });
+
+      const otherOrg = await Organization.create({
+        name: "Opening Correction Other Org",
+      });
+      const otherBranch = await Branch.create({
+        name: "Opening Correction Other Branch",
+        organizationId: otherOrg._id,
+        timezone: "Asia/Kolkata",
+      });
+      const orgFixture = await createOpeningCorrectionFixture({
+        organizationId: otherOrg._id,
+        branchId: otherBranch._id,
+        sourceBusinessDate: "2026-12-26",
+        currentBusinessDate: "2026-12-27",
+      });
+
+      for (const fixture of [branchFixture, orgFixture]) {
+        const rejected = await request(app)
+          .post(
+            `/api/v1/finance/day-closure/${fixture.currentClosure._id}/correct-opening`
+          )
+          .set("Authorization", `Bearer ${managerOneToken}`)
+          .set("X-Branch-Id", branchA._id.toString())
+          .send({
+            correctedOpeningCashPaise: 700000,
+            correctionReason: "Corrected to approved remaining cash.",
+          });
+
+        expect(rejected.status).toBe(404);
+      }
     });
   });
 });

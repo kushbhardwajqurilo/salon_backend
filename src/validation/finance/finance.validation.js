@@ -196,6 +196,20 @@ export const resolveCarryForwardDriftSchema = z.object({
   }),
 });
 
+export const correctOpeningCashSchema = z.object({
+  params: z.object({
+    id: z.string().regex(objectIdRegex, "Valid DayClosure ID required"),
+  }),
+  body: z.object({
+    correctedOpeningCashPaise: paiseIntSchema(0, "Corrected opening cash"),
+    correctionReason: z
+      .string()
+      .trim()
+      .min(10, "Correction reason must be at least 10 characters")
+      .max(500),
+  }),
+});
+
 export const listDayClosuresQuerySchema = z.object({
   query: z.object({
     page: z.string().regex(/^\d+$/).transform(Number).optional().default("1"),

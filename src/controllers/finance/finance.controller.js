@@ -261,6 +261,43 @@ export const resolveCarryForwardDrift = asyncHandler(async (req, res) => {
   res.status(200).json({ success: true, data: closure });
 });
 
+export const correctOpeningCash = asyncHandler(async (req, res) => {
+  const { closure, isIdempotentReplay } =
+    await FinanceService.correctOpeningCash(
+      req.organizationId,
+      req.params.id,
+      req.branchId,
+      req.user._id,
+      req.body.correctedOpeningCashPaise,
+      req.body.correctionReason
+    );
+  if (!isIdempotentReplay) {
+    await auditLogService.createAuditLog(
+      {
+        action: AUDIT_ACTIONS.CASH_REGISTER_OPENING_CORRECTED,
+        entityType: "DayClosure",
+        entityId: req.params.id,
+        branchId: closure.branchId || req.branchId,
+        description: `Main Cash Register opening corrected for ${closure.businessDate}`,
+        ...extractAuditContext(req),
+        metadata: {
+          businessDate: closure.businessDate,
+          correctedOpeningCashPaise: req.body.correctedOpeningCashPaise,
+          correctionReason: req.body.correctionReason,
+          openingCorrectionHistory:
+            closure.opening?.correctionHistory?.[
+              closure.opening.correctionHistory.length - 1
+            ] || null,
+          carryForwardDrift: closure.carryForwardDrift,
+        },
+      },
+      req.organizationId,
+      req.user._id
+    );
+  }
+  res.status(200).json({ success: true, data: closure });
+});
+
 export const getSystemTotals = asyncHandler(async (req, res) => {
   const organizationId = req.organizationId;
   const branchId = req.branchId;

@@ -53,6 +53,54 @@ const dayClosureRevisionSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const openingCorrectionSchema = new mongoose.Schema(
+  {
+    originalExpectedOpeningCashPaise: {
+      type: Number,
+      required: true,
+      validate: nonNegativePaiseValidator,
+    },
+    originalPhysicalOpeningCashPaise: {
+      type: Number,
+      required: true,
+      validate: nonNegativePaiseValidator,
+    },
+    originalOpeningDeltaPaise: {
+      type: Number,
+      required: true,
+      validate: signedPaiseValidator,
+    },
+    correctedExpectedOpeningCashPaise: {
+      type: Number,
+      required: true,
+      validate: nonNegativePaiseValidator,
+    },
+    correctedPhysicalOpeningCashPaise: {
+      type: Number,
+      required: true,
+      validate: nonNegativePaiseValidator,
+    },
+    correctedOpeningDeltaPaise: {
+      type: Number,
+      required: true,
+      validate: signedPaiseValidator,
+    },
+    sourceClosureId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "DayClosure",
+      required: true,
+    },
+    reason: { type: String, required: true, trim: true },
+    correctedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    correctedAt: { type: Date, required: true, default: Date.now },
+  },
+  { _id: false }
+);
+
 const dayClosureSchema = new mongoose.Schema(
   {
     organizationId: {
@@ -187,6 +235,10 @@ const dayClosureSchema = new mongoose.Schema(
             type: mongoose.Schema.Types.ObjectId,
             ref: "User",
             default: null,
+          },
+          correctionHistory: {
+            type: [openingCorrectionSchema],
+            default: [],
           },
           notes: { type: String, trim: true, default: "" },
           idempotencyKey: { type: String, trim: true, default: null },

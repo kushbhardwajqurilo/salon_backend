@@ -511,6 +511,7 @@ export class FinanceService {
       .populate("approvedBy", "name email")
       .populate("opening.openedBy", "name email")
       .populate("opening.managerOverrideBy", "name email")
+      .populate("opening.correctionHistory.correctedBy", "name email")
       .populate("carryForwardDrift.resolvedBy", "name email")
       .lean();
 
@@ -1238,6 +1239,17 @@ export class FinanceService {
     const branch = await Branch.findById(branchId).lean();
     if (!branch) throw new AppError("Branch not found", 404);
     const timezone = FinanceService._normalizeTimezone(branch.timezone || "Asia/Kolkata");
+    const branchTodayDate = FinanceService.formatDateInTimezone(
+      new Date(),
+      timezone
+    );
+
+    if (businessDate > branchTodayDate) {
+      throw new AppError(
+        `Cannot submit register closure for future business date ${businessDate}.`,
+        400
+      );
+    }
 
     const { cashPaise, cardPaise, upiPaise, otherPaise } = physicalCountsPaise;
     const requestPayloadHash = FinanceService._sha256({
@@ -1633,6 +1645,193 @@ export class FinanceService {
   }
 
   /**
+   * Correct an open register's opening from its referenced approved previous closure.
+   */
+  static async correctOpeningCash(
+    organizationId,
+    closureId,
+    branchId,
+    managerUserId,
+    correctedOpeningCashPaise,
+    correctionReason
+  ) {
+    return await runInTransaction(
+      async (session) => {
+        const filter = { _id: closureId, organizationId };
+        if (branchId && branchId !== "all") filter.branchId = branchId;
+
+        const closure = await DayClosure.findOne(filter).session(session);
+        if (!closure) throw new AppError("Day closure not found", 404);
+
+        if (closure.status !== "open") {
+          throw new AppError(
+            "Opening cash can only be corrected while the register is open.",
+            409
+          );
+        }
+
+        if (!closure.opening || closure.opening.isInitialSetup) {
+          throw new AppError(
+            "Opening cash correction is not available for an initial setup record.",
+            409
+          );
+        }
+
+        const drift = closure.carryForwardDrift;
+        const sourceClosureId = drift?.sourceClosureId;
+        if (!sourceClosureId) {
+          throw new AppError(
+            "A matching previous approved closure is required for opening correction.",
+            409
+          );
+        }
+
+        const sourceClosure = await DayClosure.findOne({
+          _id: sourceClosureId,
+          organizationId,
+          branchId: closure.branchId,
+          status: "approved",
+        }).session(session);
+
+        if (!sourceClosure) {
+          throw new AppError(
+            "Referenced previous approved closure was not found.",
+            404
+          );
+        }
+
+        if (sourceClosure.businessDate >= closure.businessDate) {
+          throw new AppError(
+            "Referenced previous approved closure must precede the register business date.",
+            409
+          );
+        }
+
+        const sourceRemainingCashPaise =
+          sourceClosure.cashRegisterSummary?.remainingRegisterCashPaise;
+        if (
+          !Number.isSafeInteger(sourceRemainingCashPaise) ||
+          sourceRemainingCashPaise < 0
+        ) {
+          throw new AppError(
+            "Referenced previous approved closure has no valid remaining register cash.",
+            409
+          );
+        }
+
+        if (correctedOpeningCashPaise !== sourceRemainingCashPaise) {
+          throw new AppError(
+            "Corrected opening cash must match the referenced previous approved closure's remaining register cash.",
+            400
+          );
+        }
+
+        const normalizedCorrectionReason = (correctionReason || "").trim();
+        if (normalizedCorrectionReason.length < 10) {
+          throw new AppError(
+            "Correction reason must be at least 10 characters.",
+            400
+          );
+        }
+
+        const sourceClosureIdString = sourceClosureId.toString();
+        const originalExpectedOpeningCashPaise =
+          closure.opening.expectedOpeningCashPaise;
+        const originalPhysicalOpeningCashPaise =
+          closure.opening.physicalOpeningCashPaise;
+        const originalOpeningDeltaPaise =
+          closure.opening.openingDeltaPaise;
+        const originalPreviousClosureId =
+          closure.opening.previousClosureId;
+        const correctedAt = new Date();
+        const correctionHistory = closure.opening.correctionHistory || [];
+        const latestCorrection =
+          correctionHistory.length > 0
+            ? correctionHistory[correctionHistory.length - 1]
+            : null;
+        const currentOpeningMatchesSource =
+          originalPreviousClosureId?.toString() === sourceClosureIdString &&
+          originalExpectedOpeningCashPaise === sourceRemainingCashPaise &&
+          originalPhysicalOpeningCashPaise === sourceRemainingCashPaise &&
+          originalOpeningDeltaPaise === 0;
+        const latestCorrectionMatchesRequest =
+          latestCorrection &&
+          latestCorrection.sourceClosureId?.toString() ===
+            sourceClosureIdString &&
+          latestCorrection.correctedExpectedOpeningCashPaise ===
+            sourceRemainingCashPaise &&
+          latestCorrection.correctedPhysicalOpeningCashPaise ===
+            sourceRemainingCashPaise &&
+          latestCorrection.correctedOpeningDeltaPaise === 0 &&
+          latestCorrection.reason === normalizedCorrectionReason;
+
+        if (latestCorrectionMatchesRequest) {
+          if (!currentOpeningMatchesSource) {
+            throw new AppError(
+              "Opening correction history exists but current opening values do not match.",
+              409
+            );
+          }
+          const obj = closure.toObject ? closure.toObject() : closure;
+          obj.id = obj._id.toString();
+          return { closure: obj, isIdempotentReplay: true };
+        }
+
+        if (currentOpeningMatchesSource) {
+          throw new AppError(
+            "Opening has already been corrected without a matching correction history entry.",
+            409
+          );
+        }
+
+        if (
+          !drift?.hasUnresolvedDrift ||
+          drift.sourceClosureId?.toString() !== sourceClosureIdString ||
+          drift.revisedPreviousRemainingPaise !== sourceRemainingCashPaise
+        ) {
+          throw new AppError(
+            "No matching unresolved carry-forward drift exists for this opening correction.",
+            409
+          );
+        }
+
+        closure.opening.expectedOpeningCashPaise =
+          sourceRemainingCashPaise;
+        closure.opening.physicalOpeningCashPaise =
+          sourceRemainingCashPaise;
+        closure.opening.openingDeltaPaise = 0;
+        closure.opening.previousClosureId = sourceClosureId;
+
+        closure.opening.correctionHistory.push({
+          originalExpectedOpeningCashPaise,
+          originalPhysicalOpeningCashPaise,
+          originalOpeningDeltaPaise,
+          correctedExpectedOpeningCashPaise: sourceRemainingCashPaise,
+          correctedPhysicalOpeningCashPaise: sourceRemainingCashPaise,
+          correctedOpeningDeltaPaise: 0,
+          sourceClosureId,
+          reason: normalizedCorrectionReason,
+          correctedBy: managerUserId,
+          correctedAt,
+        });
+
+        drift.hasUnresolvedDrift = false;
+        drift.resolved = true;
+        drift.resolvedBy = managerUserId;
+        drift.resolvedAt = correctedAt;
+        drift.resolutionNote =
+          `Opening corrected to approved previous closure ${sourceClosure.businessDate} remaining cash: ${normalizedCorrectionReason}`;
+
+        await closure.save({ session });
+        const obj = closure.toObject ? closure.toObject() : closure;
+        obj.id = obj._id.toString();
+        return { closure: obj, isIdempotentReplay: false };
+      },
+      { requireTransaction: true }
+    );
+  }
+
+  /**
    * Resolve a carry-forward drift alert without altering original or revised values.
    */
   static async resolveCarryForwardDrift(
@@ -1809,6 +2008,7 @@ export class FinanceService {
         .populate("approvedBy", "name email")
         .populate("opening.openedBy", "name email")
         .populate("opening.managerOverrideBy", "name email")
+        .populate("opening.correctionHistory.correctedBy", "name email")
         .populate("carryForwardDrift.resolvedBy", "name email")
         .populate("branchId", "name timezone")
         .lean(),
@@ -1841,6 +2041,7 @@ export class FinanceService {
       .populate("approvedBy", "name email")
       .populate("opening.openedBy", "name email")
       .populate("opening.managerOverrideBy", "name email")
+      .populate("opening.correctionHistory.correctedBy", "name email")
       .populate("carryForwardDrift.resolvedBy", "name email")
       .populate("revisionHistory.actorId", "name email")
       .populate("revisionHistory.resubmittedBy", "name email")
