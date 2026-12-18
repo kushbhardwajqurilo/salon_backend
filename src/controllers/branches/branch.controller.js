@@ -21,6 +21,9 @@ const mapBranchObj = (b) => ({
 export const getBranches = asyncHandler(async (req, res) => {
   const { organizationId, branchAccess, hasOrgWideAccess } = req.user;
 
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 10));
+
   const org = await Organization.findOne({
     _id: organizationId,
     isActive: true,
@@ -29,33 +32,50 @@ export const getBranches = asyncHandler(async (req, res) => {
     throw new AppError("Organization not found", 404);
   }
 
+  const baseFilter = { organizationId, isActive: true };
+
   let branches = [];
+  let total = 0;
+
   if (hasOrgWideAccess === true) {
-    // Return all active branches belonging to organization
-    branches = await Branch.find({ organizationId, isActive: true });
+    // Return all active branches belonging to organization (paginated)
+    total = await Branch.countDocuments(baseFilter);
+    branches = await Branch.find(baseFilter)
+      .sort({ name: 1 })
+      .skip((page - 1) * limit)
+      .limit(limit);
   } else {
-    // Return only active branches explicitly present in user's branchAccess
+    // Return only active branches explicitly present in user's branchAccess (paginated)
     const assignedIds = (branchAccess || [])
       .filter((b) => b.isActive)
       .map((b) => b.branchId.toString());
 
     if (assignedIds.length > 0) {
-      branches = await Branch.find({
-        _id: { $in: assignedIds },
-        organizationId,
-        isActive: true,
-      });
+      const accessFilter = { ...baseFilter, _id: { $in: assignedIds } };
+      total = await Branch.countDocuments(accessFilter);
+      branches = await Branch.find(accessFilter)
+        .sort({ name: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit);
     }
   }
 
-  return sendResponse(res, 200, "Branches retrieved successfully", {
-    organization: {
-      id: org._id,
-      name: org.name,
-      logo: org.logo,
+  return sendResponse(res, 200, "Branches retrieved successfully",
+    {
+      organization: {
+        id: org._id,
+        name: org.name,
+        logo: org.logo,
+      },
+      branches: branches.map(mapBranchObj),
     },
-    branches: branches.map(mapBranchObj),
-  });
+    {
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+    }
+  );
 });
 
 export const getBranchById = asyncHandler(async (req, res) => {
