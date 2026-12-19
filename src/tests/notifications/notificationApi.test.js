@@ -38,7 +38,16 @@ describe("Stage 3A — Notifications & Automation API Controller", () => {
     expect(chain.limit).toHaveBeenCalledWith(50);
     expect(res.json).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: [{ _id: "n1", purpose: "payroll", metadata: { portalLinkOnly: true } }],
+        data: [
+          {
+            _id: "n1",
+            purpose: "payroll",
+            metadata: { portalLinkOnly: true },
+            recipientName: null,
+          },
+        ],
+        pagination: { page: 1, limit: 50, total: 1 },
+        success: true,
       }),
     );
   });

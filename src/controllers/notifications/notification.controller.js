@@ -19,24 +19,33 @@ import {
 } from "../../services/notifications/notificationAutomation.service.js";
 
 async function resolveRecipientNames(items) {
-  const customerIds = [];
-  const staffIds = [];
-  const userIds = [];
+  const customerIds = []; // customer, payer, beneficiary
+  const userIds = [];     // staff, employee, user, admin (all point to User docs)
 
   for (const n of items) {
     const id = n.recipientId ? String(n.recipientId) : "";
     if (!mongoose.Types.ObjectId.isValid(id)) continue;
-    if (n.recipientType === "customer") customerIds.push(id);
-    else if (n.recipientType === "staff") staffIds.push(id);
-    else if (n.recipientType === "user") userIds.push(id);
+    if (
+      n.recipientType === "customer" ||
+      n.recipientType === "payer" ||
+      n.recipientType === "beneficiary"
+    ) {
+      customerIds.push(id);
+    } else if (
+      n.recipientType === "staff" ||
+      n.recipientType === "employee" ||
+      n.recipientType === "user" ||
+      n.recipientType === "admin"
+    ) {
+      // recipientResolver.service.js sets recipientId to the User document's _id
+      // for staff/employee/user/admin types, not a Staff document's _id.
+      userIds.push(id);
+    }
   }
 
-  const [customers, staffs, users] = await Promise.all([
+  const [customers, users] = await Promise.all([
     customerIds.length
       ? Customer.find({ _id: { $in: customerIds } }).select("name").lean()
-      : [],
-    staffIds.length
-      ? Staff.find({ _id: { $in: staffIds } }).select("name").lean()
       : [],
     userIds.length
       ? User.find({ _id: { $in: userIds } }).select("name").lean()
@@ -44,9 +53,17 @@ async function resolveRecipientNames(items) {
   ]);
 
   const nameMap = new Map();
-  for (const c of customers) nameMap.set(`customer:${c._id}`, c.name);
-  for (const s of staffs) nameMap.set(`staff:${s._id}`, s.name);
-  for (const u of users) nameMap.set(`user:${u._id}`, u.name);
+  for (const c of customers) {
+    nameMap.set(`customer:${c._id}`, c.name);
+    nameMap.set(`payer:${c._id}`, c.name);
+    nameMap.set(`beneficiary:${c._id}`, c.name);
+  }
+  for (const u of users) {
+    nameMap.set(`user:${u._id}`, u.name);
+    nameMap.set(`staff:${u._id}`, u.name);
+    nameMap.set(`employee:${u._id}`, u.name);
+    nameMap.set(`admin:${u._id}`, u.name);
+  }
 
   return items.map((n) => ({
     ...n,
