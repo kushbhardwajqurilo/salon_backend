@@ -4,7 +4,11 @@ import { EmailService } from "../services/notifications/email.service.js";
 import { SmsService } from "../services/notifications/sms.service.js";
 import { redisOptions } from "../config/redis.js";
 import { orchestrateOutboxEvent } from "../services/notifications/notificationOrchestrator.service.js";
-import { resolveAndRenderNotificationTemplate } from "../services/notifications/notificationTemplate.service.js";
+import {
+  resolveAndRenderNotificationTemplate,
+  wrapEmailHtml,
+  escapeHtml,
+} from "../services/notifications/notificationTemplate.service.js";
 import { redactSensitiveText } from "../services/notifications/notificationEventContract.js";
 import { Notification } from "../models/notifications/notification.model.js";
 
@@ -277,10 +281,49 @@ export const processSmsJob = async (job) => {
       const tz = branch?.timezone || "Asia/Kolkata";
       const formatted = formatUTCToLocal(apt.startAt, tz);
 
+      let staffName = "";
+      if (apt.staffId) {
+        const { Staff } = await import("../models/staff/staff.model.js");
+        const staffDoc = await Staff.findOne({
+          _id: apt.staffId,
+          organizationId,
+          isDeleted: false,
+        })
+          .select("name")
+          .lean();
+        staffName = staffDoc?.name || "";
+      }
+
+      const serviceNames = Array.isArray(apt.services)
+        ? apt.services.map((s) => s.name || s.serviceName).filter(Boolean).join(", ")
+        : "";
+      const rendered = await resolveAndRenderNotificationTemplate({
+        organizationId,
+        eventType: "appointment.reminder_due",
+        channel: "sms",
+        variables: {
+          customerName: customer.name || "Customer",
+          appointmentCode: apt.appointmentCode || "",
+          startAt: `${formatted.dateStr} at ${formatted.timeStr}`,
+          branchName: branch?.name || "",
+          appointmentServices: serviceNames,
+          staffName,
+          appointmentDuration: apt.totalDuration ? `${apt.totalDuration} mins` : "",
+        },
+      });
+
+      const cleanedSmsBody = (rendered.body || "")
+        .replace(/\s+at\s*\./g, ".")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+      const smsMessage =
+        cleanedSmsBody ||
+        `Reminder: Your appointment ${apt.appointmentCode} is scheduled for ${formatted.dateStr} at ${formatted.timeStr}.`;
+
       try {
         await smsService.sendSms({
           phone: customer.phone,
-          message: `Reminder: Your appointment ${apt.appointmentCode} is scheduled for ${formatted.dateStr} at ${formatted.timeStr}.`,
+          message: smsMessage,
         });
       } catch (err) {
         const updatedApt = await Appointment.findById(appointmentId);
@@ -484,12 +527,64 @@ export const startNotificationWorkers = () => {
             const tz = branch?.timezone || "Asia/Kolkata";
             const formatted = formatUTCToLocal(apt.startAt, tz);
 
+            let staffName = "";
+            if (apt.staffId) {
+              const { Staff } = await import("../models/staff/staff.model.js");
+              const staffDoc = await Staff.findOne({
+                _id: apt.staffId,
+                organizationId,
+                isDeleted: false,
+              })
+                .select("name")
+                .lean();
+              staffName = staffDoc?.name || "";
+            }
+
+            const serviceNames = Array.isArray(apt.services)
+              ? apt.services.map((s) => s.name || s.serviceName).filter(Boolean).join(", ")
+              : "";
+            const rendered = await resolveAndRenderNotificationTemplate({
+              organizationId,
+              eventType: "appointment.reminder_due",
+              channel: "email",
+              variables: {
+                customerName: customer.name || "Customer",
+                appointmentCode: apt.appointmentCode || "",
+                startAt: `${formatted.dateStr} at ${formatted.timeStr}`,
+                branchName: branch?.name || "",
+                appointmentServices: serviceNames,
+                staffName,
+                appointmentDuration: apt.totalDuration ? `${apt.totalDuration} mins` : "",
+              },
+            });
+
+            const finalHtml =
+              rendered.html ||
+              rendered.body ||
+              wrapEmailHtml({
+                brandName: branch?.name || "Saloon ERP",
+                title: `Appointment Reminder — ${apt.appointmentCode || ""}`,
+                bodyHtml: `<h2 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#18181b;">Your Appointment Reminder</h2>
+<p style="margin:0 0 14px;">Hello ${escapeHtml(customer.name || "Customer")},</p>
+<p style="margin:0 0 18px;">This is a friendly reminder for your upcoming appointment.</p>
+<div style="margin:0 0 20px;padding:16px 18px;background-color:#fafafa;border:1px solid #e4e4e7;border-radius:10px;font-size:14px;line-height:1.7;color:#27272a;">
+  <div><strong>Appointment Code:</strong> ${escapeHtml(apt.appointmentCode || "")}</div>
+  <div><strong>Date &amp; Time:</strong> ${escapeHtml(formatted.dateStr)} at ${escapeHtml(formatted.timeStr)}</div>
+  ${branch?.name ? `<div><strong>Branch:</strong> ${escapeHtml(branch.name)}</div>` : ""}
+  ${serviceNames ? `<div><strong>Services:</strong> ${escapeHtml(serviceNames)}</div>` : ""}
+  ${staffName ? `<div><strong>Stylist:</strong> ${escapeHtml(staffName)}</div>` : ""}
+  ${apt.totalDuration ? `<div><strong>Duration:</strong> ${escapeHtml(apt.totalDuration)} mins</div>` : ""}
+</div>`,
+              });
+
             try {
               await emailService.sendMail({
                 to: customer.email,
-                subject: `Appointment Reminder — ${apt.appointmentCode}`,
-                text: `Hello ${customer.name}, this is a reminder for your upcoming salon appointment on ${formatted.dateStr} at ${formatted.timeStr}.`,
-                html: `<p>Hello <strong>${customer.name}</strong>,</p><p>This is a reminder for your upcoming salon appointment (Code: <code>${apt.appointmentCode}</code>) scheduled on <strong>${formatted.dateStr}</strong> at <strong>${formatted.timeStr}</strong>.</p>`,
+                subject:
+                  rendered.subject ||
+                  `Appointment Reminder — ${apt.appointmentCode}`,
+                text: `Hello ${customer.name}, this is a reminder for your upcoming appointment ${apt.appointmentCode} on ${formatted.dateStr} at ${formatted.timeStr}${branch?.name ? ` at ${branch.name}` : ""}.`,
+                html: finalHtml,
               });
             } catch (err) {
               const updatedApt = await Appointment.findById(appointmentId);

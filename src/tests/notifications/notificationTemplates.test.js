@@ -153,4 +153,71 @@ describe("Stage 2H — Notification Templates & Branding Foundation", () => {
     );
     expect(paymentReceipt?.recipient).toBe("Customer");
   });
+
+  it("renders appointment.reminder_due email with dynamic staff/branch and wraps HTML exactly once", async () => {
+    jest.spyOn(OrganizationSettings, "findOne").mockReturnValue({
+      lean: jest.fn().mockResolvedValue({
+        profile: { displayName: "Velvet Touch Studio", email: "hi@velvet.test" },
+      }),
+    });
+    jest
+      .spyOn(NotificationTemplate, "findOne")
+      .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue(null) })
+      .mockReturnValueOnce({ lean: jest.fn().mockResolvedValue(null) });
+
+    const res = await resolveAndRenderNotificationTemplate({
+      organizationId: orgId,
+      eventType: "appointment.reminder_due",
+      channel: "email",
+      variables: {
+        customerName: "Aarav <script>",
+        appointmentCode: "APT-777",
+        startAt: "22 Dec 2026 at 11:00 AM",
+        branchName: "Indiranagar",
+        staffName: "Priya Verma",
+        appointmentServices: "Haircut, Beard Trim",
+        appointmentDuration: "60 mins",
+      },
+    });
+
+    expect(res.source).toBe("builtin_default");
+    expect(res.subject).toBe("Velvet Touch Studio — Appointment Reminder (APT-777)");
+    expect(res.body).toContain("Aarav &lt;script&gt;");
+    expect(res.body).not.toContain("<script>");
+    expect(res.body).toContain("Priya Verma");
+    expect(res.body).toContain("Indiranagar");
+    expect(res.body).toContain("Haircut, Beard Trim");
+    expect(res.body).toContain("60 mins");
+    expect(res.body.match(/<!DOCTYPE html>/g)?.length).toBe(1);
+  });
+
+  it("respects custom org SMS override for appointment.reminder_due and handles missing optional variables", async () => {
+    jest.spyOn(OrganizationSettings, "findOne").mockReturnValue({
+      lean: jest.fn().mockResolvedValue({ businessName: "Velvet Touch Studio" }),
+    });
+    jest.spyOn(NotificationTemplate, "findOne").mockReturnValueOnce({
+      lean: jest.fn().mockResolvedValue({
+        subject: "",
+        body: "{{brandName}}: Reminder for {{customerName}} ({{appointmentCode}}) on {{startAt}}.",
+        allowedVariables: ["brandName", "customerName", "appointmentCode", "startAt", "branchName"],
+      }),
+    });
+
+    const res = await resolveAndRenderNotificationTemplate({
+      organizationId: orgId,
+      eventType: "appointment.reminder_due",
+      channel: "sms",
+      variables: {
+        customerName: "Meera",
+        appointmentCode: "APT-888",
+        startAt: "23 Dec 2026 at 3:00 PM",
+      },
+    });
+
+    expect(res.source).toBe("org_override");
+    expect(res.body).toBe(
+      "Velvet Touch Studio: Reminder for Meera (APT-888) on 23 Dec 2026 at 3:00 PM.",
+    );
+    expect(res.body).not.toContain("undefined");
+  });
 });

@@ -11,6 +11,7 @@ describe("AuthService", () => {
   let mockSessionRepo;
 
   let mockStaffRepo;
+  let mockAuditLogService;
 
   beforeEach(() => {
     mockUserRepo = {
@@ -36,7 +37,17 @@ describe("AuthService", () => {
       findOne: jest.fn().mockResolvedValue({ status: "active" }),
     };
 
-    authService = new AuthService(mockUserRepo, mockRoleRepo, mockSessionRepo, null, mockStaffRepo);
+    mockAuditLogService = {
+      createAuditLog: jest.fn().mockResolvedValue(undefined),
+    };
+
+    authService = new AuthService(
+      mockUserRepo,
+      mockRoleRepo,
+      mockSessionRepo,
+      mockAuditLogService,
+      mockStaffRepo
+    );
   });
 
   describe("register", () => {

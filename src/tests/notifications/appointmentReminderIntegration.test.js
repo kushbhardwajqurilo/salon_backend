@@ -34,6 +34,7 @@ describe("Stage 2E — Appointment Reminder Outbox Activation", () => {
 
   it("uses OutboxEvent and skips legacy queues when USE_OUTBOX_APPOINTMENT_REMINDERS=true", async () => {
     process.env.USE_OUTBOX_APPOINTMENT_REMINDERS = "true";
+    jest.spyOn(OutboxEvent, "findOne").mockResolvedValue(null);
     const outboxSpy = jest
       .spyOn(OutboxEvent, "create")
       .mockImplementation(async (doc) => ({ ...doc, _id: new mongoose.Types.ObjectId() }));

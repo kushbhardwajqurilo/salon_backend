@@ -106,13 +106,42 @@ const BUILTIN_DEFAULTS = {
   "appointment.reminder_due": {
     email: {
       subject: "{{brandName}} — Appointment Reminder ({{appointmentCode}})",
-      body: "<p>Hello {{customerName}},</p><p>This is a friendly reminder for your upcoming appointment <strong>{{appointmentCode}}</strong> scheduled for <strong>{{startAt}}</strong>.</p><p>We look forward to seeing you!</p>",
-      allowedVariables: ["brandName", "customerName", "appointmentCode", "startAt"],
+      body: `<h2 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#18181b;">Appointment Reminder</h2>
+<p style="margin:0 0 14px;">Hello {{customerName}},</p>
+<p style="margin:0 0 18px;">This is a friendly reminder for your upcoming appointment with <strong>{{brandName}}</strong>. We look forward to welcoming you!</p>
+<div style="margin:0 0 20px;padding:16px 18px;background-color:#fafafa;border:1px solid #e4e4e7;border-radius:10px;font-size:14px;line-height:1.7;color:#27272a;">
+  <div><strong>Appointment Code:</strong> {{appointmentCode}}</div>
+  <div><strong>Date &amp; Time:</strong> {{startAt}}</div>
+  <div><strong>Branch:</strong> {{branchName}}</div>
+  <div><strong>Services:</strong> {{appointmentServices}}</div>
+  <div><strong>Stylist:</strong> {{staffName}}</div>
+  <div><strong>Duration:</strong> {{appointmentDuration}}</div>
+</div>
+<p style="margin:0;font-size:14px;color:#3f3f46;">If you need to reschedule or have any questions, please contact us before your appointment time.</p>`,
+      allowedVariables: [
+        "brandName",
+        "customerName",
+        "appointmentCode",
+        "startAt",
+        "branchName",
+        "appointmentServices",
+        "staffName",
+        "appointmentDuration",
+      ],
     },
     sms: {
       subject: "",
-      body: "{{brandName}}: Reminder for appointment {{appointmentCode}} on {{startAt}}.",
-      allowedVariables: ["brandName", "appointmentCode", "startAt"],
+      body: "{{brandName}}: Hi {{customerName}}, reminder for appointment {{appointmentCode}} on {{startAt}} at {{branchName}}.",
+      allowedVariables: [
+        "brandName",
+        "customerName",
+        "appointmentCode",
+        "startAt",
+        "branchName",
+        "appointmentServices",
+        "staffName",
+        "appointmentDuration",
+      ],
     },
   },
   "appointment.rescheduled": {
@@ -778,6 +807,8 @@ const VARIABLE_DISPLAY_META = {
   employeeName: { label: "Employee Name", sampleValue: "Priya Verma" },
   appointmentCode: { label: "Appointment Code", sampleValue: "APT-1042" },
   startAt: { label: "Date & Time", sampleValue: "Tomorrow at 11:30 AM" },
+  appointmentServices: { label: "Services", sampleValue: "Haircut & Styling, Beard Trim" },
+  appointmentDuration: { label: "Duration", sampleValue: "60 mins" },
   invoiceNumber: { label: "Invoice Number", sampleValue: "INV-2026-089" },
   amount: { label: "Amount", sampleValue: "₹1,450" },
   planName: { label: "Plan / Membership", sampleValue: "Gold Wellness Plan" },

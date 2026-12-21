@@ -16,6 +16,7 @@ import {
 import { logger } from "../../utils/logger.js";
 import { AuditLogService } from "../audit/auditLog.service.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
+import { isTransactionSupported, runInTransaction } from "../../utils/transaction.js";
 
 export class AuthService {
   constructor(
@@ -370,7 +371,7 @@ export class AuthService {
 
   async logoutAllDevices(userId) {
     await this.sessionRepo.invalidateAllUserSessions(userId);
-    const user = await this.userRepo.findById?.(userId).catch(() => null);
+    const user = await Promise.resolve(this.userRepo.findById?.(userId)).catch(() => null);
     await this.auditLogService?.createAuditLog?.(
       {
         action: AUDIT_ACTIONS.AUTH_LOGOUT_ALL,
@@ -411,24 +412,35 @@ export class AuthService {
   }
 
   async forgotPassword(email) {
+    const genericMessage = "If registered, a password reset link has been sent.";
     const user = await this.userRepo.findByEmail(email);
     if (!user) {
-      throw new AppError(
-        "If that email is registered, a reset link will be sent.",
-        200,
-      );
+      return { message: genericMessage };
     }
 
     const resetToken = crypto.randomBytes(32).toString("hex");
-    user.passwordResetToken = resetToken;
+    const hashedResetToken = crypto
+      .createHash("sha256")
+      .update(resetToken)
+      .digest("hex");
+    user.passwordResetToken = hashedResetToken;
     user.passwordResetExpires = new Date(Date.now() + 10 * 60 * 1000);
     await user.save();
 
-    await emailQueue.add("sendPasswordResetEmail", {
-      email: user.email,
-      token: resetToken,
-      name: user.name,
-    });
+    try {
+      await emailQueue.add("sendPasswordResetEmail", {
+        email: user.email,
+        token: resetToken,
+        name: user.name,
+        organizationId: user.organizationId,
+      });
+    } catch (queueErr) {
+      logger.error(`[SECURITY] Failed to enqueue password reset email for user ${user._id}: ${queueErr.message}`);
+      user.passwordResetToken = null;
+      user.passwordResetExpires = null;
+      await user.save().catch(() => {});
+      return { message: genericMessage };
+    }
 
     await this.auditLogService?.createAuditLog?.(
       {
@@ -442,23 +454,66 @@ export class AuthService {
       user._id
     ).catch(() => {});
 
-    return { message: "Reset token sent to email" };
+    return { message: genericMessage };
   }
 
   async resetPassword(token, newPassword) {
-    const user = await this.userRepo.findByResetToken(token);
-    if (!user) {
+    if (!token || typeof token !== "string") {
       throw new AppError("Invalid or expired password reset token", 400);
     }
 
-    user.password = newPassword;
-    user.passwordResetToken = null;
-    user.passwordResetExpires = null;
-    user.failedLoginAttempts = 0;
-    user.status = "active";
-    await user.save();
+    const tokenHash = crypto
+      .createHash("sha256")
+      .update(token)
+      .digest("hex");
 
-    await this.sessionRepo.invalidateAllUserSessions(user._id);
+    const salt = await bcrypt.genSalt(10);
+    const hashedPassword = await bcrypt.hash(newPassword, salt);
+
+    const executeReset = async (session = null) => {
+      let consumedUser = null;
+      if (typeof this.userRepo.consumeResetToken === "function") {
+        consumedUser = await this.userRepo.consumeResetToken(
+          tokenHash,
+          hashedPassword,
+          session,
+        );
+      } else {
+        consumedUser = await this.userRepo.findByResetToken(tokenHash);
+        if (consumedUser) {
+          consumedUser.password = newPassword;
+          consumedUser.passwordResetToken = null;
+          consumedUser.passwordResetExpires = null;
+          consumedUser.failedLoginAttempts = 0;
+          consumedUser.lockUntil = null;
+          consumedUser.status = "active";
+          await consumedUser.save(session ? { session } : undefined);
+        }
+      }
+
+      if (!consumedUser) {
+        throw new AppError("Invalid or expired password reset token", 400);
+      }
+
+      try {
+        await this.sessionRepo.invalidateAllUserSessions(consumedUser._id, session);
+      } catch (sessionErr) {
+        logger.error(
+          `[SECURITY] Password reset succeeded for user ${consumedUser._id}, but session invalidation failed: ${sessionErr.message}`
+        );
+        throw new AppError(
+          "Password was updated, but active sessions could not be invalidated. Please contact support if needed.",
+          500
+        );
+      }
+
+      return consumedUser;
+    };
+
+    const user =
+      env.NODE_ENV === "production" || isTransactionSupported()
+        ? await runInTransaction(executeReset, { requireTransaction: true })
+        : await executeReset(null);
 
     await this.auditLogService?.createAuditLog?.(
       {

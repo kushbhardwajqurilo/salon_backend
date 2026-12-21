@@ -1,6 +1,11 @@
 import nodemailer from "nodemailer";
 import { env } from "../../config/env.js";
 import { logger } from "../../utils/logger.js";
+import {
+  wrapEmailHtml,
+  escapeHtml,
+} from "./notificationTemplate.service.js";
+import { OrganizationSettings } from "../../models/settings/organizationSettings.model.js";
 
 export class EmailService {
   constructor() {
@@ -77,11 +82,12 @@ export class EmailService {
       }
     }
 
-    // Fallback in development when SMTP is not configured
+    // Fallback in development when SMTP is not configured (redact any reset/verification tokens)
+    const redactedText = (text || "").replace(/token=[^&\s]+/gi, "token=[REDACTED]");
     logger.info(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
     logger.info(`📧 [DEV_EMAIL_DISPATCH] To: ${to}`);
     logger.info(`Subject: ${subject}`);
-    logger.info(`Text Content:\n${text}`);
+    logger.info(`Text Content:\n${redactedText}`);
     logger.info(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
     return { devMode: true, to, subject };
   }
@@ -173,34 +179,77 @@ export class EmailService {
     return this.sendMail({ to: email, subject, html, text });
   }
 
-  async sendPasswordResetEmail({ email, name, token }) {
-    const subject = "Password Reset Request — Saloon ERP";
-    const resetUrl = `${process.env.APP_URL || "http://localhost:5000"}/reset-password?token=${token}`;
+  async sendPasswordResetEmail({ email, name, token, organizationId }) {
+    const settings = organizationId
+      ? await OrganizationSettings.findOne({ organizationId }).lean()
+      : null;
+    const brandName =
+      settings?.profile?.displayName || settings?.businessName || "Saloon ERP";
+    const subject = `Reset Your ${brandName} Password`;
 
-    const html = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <meta charset="utf-8">
-        <style>
-          body { font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9; color: #333; margin: 0; padding: 20px; }
-          .container { max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 8px; padding: 32px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); }
-          .btn { display: inline-block; background-color: #dc2626; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: 600; margin: 20px 0; }
-        </style>
-      </head>
-      <body>
-        <div class="container">
-          <h2>Password Reset Request</h2>
-          <p>Hello ${name},</p>
-          <p>We received a request to reset your password. Click the button below to reset it (link expires in 10 minutes):</p>
-          <a href="${resetUrl}" class="btn" style="color: #ffffff;">Reset Password</a>
-          <p>If you did not request a password reset, please ignore this email.</p>
-        </div>
-      </body>
-      </html>
+    const configuredUrl = process.env.FRONTEND_URL || process.env.APP_URL;
+    if (env.NODE_ENV === "production") {
+      if (!configuredUrl || !configuredUrl.startsWith("https://")) {
+        throw new Error(
+          "FRONTEND_URL must be configured as a valid HTTPS URL in production",
+        );
+      }
+    }
+    const baseUrl = (configuredUrl || "http://localhost:3000").replace(
+      /\/+$/,
+      "",
+    );
+    const resetUrl = `${baseUrl}/reset-password?token=${encodeURIComponent(token)}`;
+    const safeName = escapeHtml(name || "there");
+    const safeBrand = escapeHtml(brandName);
+    const safeResetUrl = escapeHtml(resetUrl);
+
+    const bodyHtml = `
+      <h2 style="margin:0 0 16px;font-size:20px;font-weight:700;color:#18181b;">Reset Your Password</h2>
+      <p style="margin:0 0 14px;">Hello ${safeName},</p>
+      <p style="margin:0 0 14px;">We received a request to reset the password associated with your ${safeBrand} account.</p>
+      <p style="margin:0 0 22px;">Click the button below to choose a new password.</p>
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 24px;">
+        <tr>
+          <td align="center" bgcolor="#18181b" style="border-radius:8px;border-bottom:2px solid #d4af37;">
+            <a href="${safeResetUrl}" target="_blank" style="display:inline-block;padding:12px 28px;font-size:15px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:8px;">Reset Password</a>
+          </td>
+        </tr>
+      </table>
+      <div style="margin:0 0 18px;padding:14px 16px;background-color:#fafafa;border:1px solid #e4e4e7;border-radius:8px;font-size:13px;line-height:1.6;color:#3f3f46;">
+        <div style="margin-bottom:4px;">&bull; This link expires in <strong>10 minutes</strong>.</div>
+        <div style="margin-bottom:4px;">&bull; The link can only be used once.</div>
+        <div style="margin-bottom:4px;">&bull; If you did not request this change, you can safely ignore this email.</div>
+        <div>&bull; Your password will not change unless you complete the reset process.</div>
+      </div>
+      <p style="margin:0;font-size:12px;line-height:1.5;color:#71717a;word-break:break-all;">
+        If the button does not work, copy and paste this link into your browser:<br />
+        <a href="${safeResetUrl}" style="color:#18181b;text-decoration:underline;">${safeResetUrl}</a>
+      </p>
     `;
 
-    const text = `Hello ${name},\n\nReset your password using this link (expires in 10 min): ${resetUrl}`;
+    const html = wrapEmailHtml({
+      brandName,
+      title: subject,
+      bodyHtml,
+      contactEmail: settings?.profile?.email,
+      contactPhone: settings?.profile?.phone,
+    });
+
+    const text = [
+      `Hello ${name || "there"},`,
+      "",
+      `We received a request to reset the password associated with your ${brandName} account.`,
+      "",
+      `Reset your password using the link below (expires in 10 minutes, single-use):`,
+      resetUrl,
+      "",
+      "If you did not request this change, you can safely ignore this email.",
+      "Your password will not change unless you complete the reset process.",
+      "",
+      `Warm regards,`,
+      `The ${brandName} Team`,
+    ].join("\n");
 
     return this.sendMail({ to: email, subject, html, text });
   }

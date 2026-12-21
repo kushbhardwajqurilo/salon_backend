@@ -157,10 +157,34 @@ export class UserRepository extends BaseRepository {
     });
   }
 
-  async findByResetToken(token) {
+  async findByResetToken(tokenHash) {
     return this.model.findOne({
-      passwordResetToken: token,
+      passwordResetToken: tokenHash,
       passwordResetExpires: { $gt: new Date() },
     });
+  }
+
+  async consumeResetToken(tokenHash, hashedPassword, session = null) {
+    const options = { new: true };
+    if (session) {
+      options.session = session;
+    }
+    return this.model.findOneAndUpdate(
+      {
+        passwordResetToken: tokenHash,
+        passwordResetExpires: { $gt: new Date() },
+      },
+      {
+        $set: {
+          password: hashedPassword,
+          passwordResetToken: null,
+          passwordResetExpires: null,
+          failedLoginAttempts: 0,
+          lockUntil: null,
+          status: "active",
+        },
+      },
+      options,
+    );
   }
 }

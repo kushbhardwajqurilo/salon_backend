@@ -407,6 +407,44 @@ export class AppointmentService {
     const tz = branch?.timezone || "Asia/Kolkata";
     const formattedStart = formatUTCToLocal(appointment.startAt, tz);
 
+    const {
+      resolveAndRenderNotificationTemplate,
+      wrapEmailHtml,
+      escapeHtml,
+    } = await import("../notifications/notificationTemplate.service.js");
+
+    let staffName = "";
+    if (appointment.staffId) {
+      const { Staff } = await import("../../models/staff/staff.model.js");
+      const staffDoc = await Staff.findOne({
+        _id: appointment.staffId,
+        organizationId,
+        isDeleted: false,
+      })
+        .select("name")
+        .lean();
+      staffName = staffDoc?.name || "";
+    }
+
+    const serviceNames = Array.isArray(appointment.services)
+      ? appointment.services
+          .map((s) => s.name || s.serviceName)
+          .filter(Boolean)
+          .join(", ")
+      : "";
+
+    const templateVariables = {
+      customerName: customer.name || "Customer",
+      appointmentCode: appointment.appointmentCode || "",
+      startAt: `${formattedStart.dateStr} at ${formattedStart.timeStr}`,
+      branchName: branch?.name || "",
+      appointmentServices: serviceNames,
+      staffName,
+      appointmentDuration: appointment.totalDuration
+        ? `${appointment.totalDuration} mins`
+        : "",
+    };
+
     const now = new Date();
     const channelResults = {};
 
@@ -419,11 +457,37 @@ export class AppointmentService {
         };
       } else {
         try {
+          const renderedEmail = await resolveAndRenderNotificationTemplate({
+            organizationId,
+            eventType: "appointment.reminder_due",
+            channel: "email",
+            variables: templateVariables,
+          });
+          const finalHtml =
+            renderedEmail.html ||
+            renderedEmail.body ||
+            wrapEmailHtml({
+              brandName: branch?.name || "Saloon ERP",
+              title: `Appointment Reminder — ${appointment.appointmentCode || ""}`,
+              bodyHtml: `<h2 style="margin:0 0 12px;font-size:20px;font-weight:700;color:#18181b;">Your Appointment Reminder</h2>
+<p style="margin:0 0 14px;">Hello ${escapeHtml(customer.name || "Customer")},</p>
+<p style="margin:0 0 18px;">This is a friendly reminder for your upcoming appointment.</p>
+<div style="margin:0 0 20px;padding:16px 18px;background-color:#fafafa;border:1px solid #e4e4e7;border-radius:10px;font-size:14px;line-height:1.7;color:#27272a;">
+  <div><strong>Appointment Code:</strong> ${escapeHtml(appointment.appointmentCode || "")}</div>
+  <div><strong>Date &amp; Time:</strong> ${escapeHtml(formattedStart.dateStr)} at ${escapeHtml(formattedStart.timeStr)}</div>
+  ${branch?.name ? `<div><strong>Branch:</strong> ${escapeHtml(branch.name)}</div>` : ""}
+  ${serviceNames ? `<div><strong>Services:</strong> ${escapeHtml(serviceNames)}</div>` : ""}
+  ${staffName ? `<div><strong>Stylist:</strong> ${escapeHtml(staffName)}</div>` : ""}
+  ${appointment.totalDuration ? `<div><strong>Duration:</strong> ${escapeHtml(appointment.totalDuration)} mins</div>` : ""}
+</div>`,
+            });
           await emailService.sendMail({
             to: customer.email,
-            subject: `Appointment Reminder — ${appointment.appointmentCode}`,
-            text: `Hello ${customer.name}, this is a reminder for your upcoming salon appointment on ${formattedStart.dateStr} at ${formattedStart.timeStr}.`,
-            html: `<p>Hello <strong>${customer.name}</strong>,</p><p>This is a reminder for your upcoming salon appointment (Code: <code>${appointment.appointmentCode}</code>) scheduled on <strong>${formattedStart.dateStr}</strong> at <strong>${formattedStart.timeStr}</strong>.</p>`,
+            subject:
+              renderedEmail.subject ||
+              `Appointment Reminder — ${appointment.appointmentCode}`,
+            text: `Hello ${customer.name}, this is a reminder for your upcoming appointment ${appointment.appointmentCode} on ${formattedStart.dateStr} at ${formattedStart.timeStr}${branch?.name ? ` at ${branch.name}` : ""}.`,
+            html: finalHtml,
           });
           channelResults.email = {
             status: "sent",
@@ -449,9 +513,21 @@ export class AppointmentService {
         };
       } else {
         try {
+          const renderedSms = await resolveAndRenderNotificationTemplate({
+            organizationId,
+            eventType: "appointment.reminder_due",
+            channel: "sms",
+            variables: templateVariables,
+          });
+          const cleanedSmsBody = (renderedSms.body || "")
+            .replace(/\s+at\s*\./g, ".")
+            .replace(/\s{2,}/g, " ")
+            .trim();
           await smsService.sendSms({
             phone: customer.phone,
-            message: `Reminder: Your appointment ${appointment.appointmentCode} is scheduled for ${formattedStart.dateStr} at ${formattedStart.timeStr}.`,
+            message:
+              cleanedSmsBody ||
+              `Reminder: Your appointment ${appointment.appointmentCode} is scheduled for ${formattedStart.dateStr} at ${formattedStart.timeStr}.`,
           });
           channelResults.sms = {
             status: "sent",

@@ -15,8 +15,9 @@ export class SessionRepository extends BaseRepository {
     });
   }
 
-  async invalidateAllUserSessions(userId) {
-    return this.model.updateMany({ user: userId, isValid: true }, { isValid: false });
+  async invalidateAllUserSessions(userId, session = null) {
+    const options = session ? { session } : undefined;
+    return this.model.updateMany({ user: userId, isValid: true }, { isValid: false }, options);
   }
 
   async invalidateSession(token) {
