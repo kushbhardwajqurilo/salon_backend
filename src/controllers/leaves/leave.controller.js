@@ -89,12 +89,6 @@ export const approveLeave = asyncHandler(async (req, res) => {
     req.user.id,
     { confirmSplit: Boolean(req.body.confirmSplit) }
   );
-  void logLeaveAudit(req, {
-    action: AUDIT_ACTIONS.LEAVE_APPROVED,
-    entityId: req.params.id,
-    description: `Approved leave request ${req.params.id}`,
-    metadata: { reviewNote: req.body.reviewNote, confirmSplit: Boolean(req.body.confirmSplit) },
-  });
   return sendResponse(res, 200, "Leave approved successfully", leave);
 });
 
@@ -106,12 +100,6 @@ export const rejectLeave = asyncHandler(async (req, res) => {
     req.user.id,
     { confirmSplit: Boolean(req.body.confirmSplit) }
   );
-  void logLeaveAudit(req, {
-    action: AUDIT_ACTIONS.LEAVE_REJECTED,
-    entityId: req.params.id,
-    description: `Rejected leave request ${req.params.id}`,
-    metadata: { reviewNote: req.body.reviewNote, confirmSplit: Boolean(req.body.confirmSplit) },
-  });
   return sendResponse(res, 200, "Leave rejected successfully", leave);
 });
 
@@ -122,11 +110,5 @@ export const cancelLeave = asyncHandler(async (req, res) => {
     req.organizationId,
     req.user.id
   );
-  void logLeaveAudit(req, {
-    action: AUDIT_ACTIONS.LEAVE_CANCELLED,
-    entityId: req.params.id,
-    description: `Cancelled leave request ${req.params.id}`,
-    metadata: { cancelReason: req.body.cancelReason },
-  });
   return sendResponse(res, 200, "Leave cancelled successfully", leave);
 });

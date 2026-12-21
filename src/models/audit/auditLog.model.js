@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { sanitizeAuditMetadata } from "../../utils/auditSanitizer.js";
+import { getAuditContext, markRequestAudited } from "../../utils/auditContext.js";
 
 export const AUDIT_ACTIONS = {
   CUSTOMER_CREATED: "CUSTOMER_CREATED",
@@ -317,8 +318,28 @@ auditLogSchema.index(
   },
 );
 
-// Sanitize metadata on every save (protects both AuditLogService and direct new AuditLog/create paths)
+// Enrich request context & sanitize metadata on every save
+// (protects both AuditLogService and direct new AuditLog/create paths across all modules)
 auditLogSchema.pre("save", function () {
+  const ctx = getAuditContext();
+  if (ctx) {
+    markRequestAudited();
+    if (!this.branchId && ctx.branchId) {
+      this.branchId = ctx.branchId;
+    }
+    if (!this.ipAddress && ctx.ipAddress) {
+      this.ipAddress = ctx.ipAddress;
+    }
+    if (!this.userAgent && ctx.userAgent) {
+      this.userAgent = ctx.userAgent;
+    }
+    if ((!this.source || this.source === "api") && ctx.source) {
+      this.source = ctx.source;
+    }
+    if ((!this.actorType || this.actorType === "user") && ctx.actorType) {
+      this.actorType = ctx.actorType;
+    }
+  }
   if (this.metadata && typeof this.metadata === "object") {
     this.metadata = sanitizeAuditMetadata(this.metadata);
   }
