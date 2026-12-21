@@ -181,7 +181,12 @@ export class BillingService {
    * Subscription-covered lines are waived in full and never carry membership discounts.
    */
   getLineMembershipDiscount(line) {
-    if (!line || line.isCoveredBySubscription) {
+    if (
+      !line ||
+      line.isCoveredBySubscription ||
+      line.lineType === "membership" ||
+      line.lineType === "subscription"
+    ) {
       return 0;
     }
     const lineTotal = Math.max(
@@ -226,7 +231,8 @@ export class BillingService {
 
   /**
    * Option B: Allocates additional (manual/loyalty) discount only to uncovered,
-   * customer-payable lines while preserving per-line membershipDiscountAmount.
+   * customer-payable lines (including subscription and membership purchase lines)
+   * while preserving per-line membershipDiscountAmount on eligible service/product lines.
    * Enforces exact reconciliation between invoice header and line items.
    */
   calculateInvoiceTotals(lines, desiredAdditionalDiscount) {
@@ -234,9 +240,6 @@ export class BillingService {
     let totalSubscriptionCoverage = 0;
     let totalMembershipDiscount = 0;
     let uncoveredNetTotal = 0;
-
-    const isNonDiscountablePlanLine = (line) =>
-      line.lineType === "membership" || line.lineType === "subscription";
 
     for (const line of lines) {
       subtotal = Number((subtotal + line.lineTotal).toFixed(2));
@@ -246,7 +249,7 @@ export class BillingService {
             2,
           ),
         );
-      } else if (!isNonDiscountablePlanLine(line)) {
+      } else {
         const membershipDisc = this.getLineMembershipDiscount(line);
         totalMembershipDiscount = Number(
           (totalMembershipDiscount + membershipDisc).toFixed(2),
@@ -273,7 +276,7 @@ export class BillingService {
 
     let remainingDiscountToDistribute = effectiveAdditionalDiscount;
     const discountablePoolLines = lines.filter((l) => {
-      if (l.isCoveredBySubscription || isNonDiscountablePlanLine(l)) {
+      if (l.isCoveredBySubscription) {
         return false;
       }
       return l.lineTotal - this.getLineMembershipDiscount(l) > 0;
@@ -288,9 +291,6 @@ export class BillingService {
       if (line.isCoveredBySubscription) {
         line.discountAmount = 0;
         line.customerPayable = 0;
-      } else if (isNonDiscountablePlanLine(line)) {
-        line.discountAmount = 0;
-        line.customerPayable = line.lineTotal;
       } else {
         const membershipDisc = this.getLineMembershipDiscount(line);
         const netAfterMembership = Math.max(
@@ -1569,15 +1569,17 @@ export class BillingService {
       );
       const eligibleAmount = preTotals.payableAmount;
 
-      const preview = await loyaltyService.previewRedemption(
-        customer._id,
-        eligibleAmount,
-        redeemLoyaltyPoints,
-        organizationId,
-      );
+      if (eligibleAmount > 0) {
+        const preview = await loyaltyService.previewRedemption(
+          customer._id,
+          eligibleAmount,
+          redeemLoyaltyPoints,
+          organizationId,
+        );
 
-      loyaltyRedeemedPoints = preview.appliedPoints;
-      loyaltyDiscountAmount = preview.appliedDiscount;
+        loyaltyRedeemedPoints = preview.appliedPoints;
+        loyaltyDiscountAmount = preview.appliedDiscount;
+      }
     }
 
     const totalDiscountToAllocate = Number(
@@ -1898,15 +1900,17 @@ export class BillingService {
       );
       const eligibleAmount = preTotals.payableAmount;
 
-      const preview = await loyaltyService.previewRedemption(
-        customer._id,
-        eligibleAmount,
-        redeemLoyaltyPoints,
-        organizationId,
-      );
+      if (eligibleAmount > 0) {
+        const preview = await loyaltyService.previewRedemption(
+          customer._id,
+          eligibleAmount,
+          redeemLoyaltyPoints,
+          organizationId,
+        );
 
-      loyaltyRedeemedPoints = preview.appliedPoints;
-      loyaltyDiscountAmount = preview.appliedDiscount;
+        loyaltyRedeemedPoints = preview.appliedPoints;
+        loyaltyDiscountAmount = preview.appliedDiscount;
+      }
     }
 
     const totalDiscountToAllocate = Number(
@@ -2179,15 +2183,17 @@ export class BillingService {
       );
       const eligibleAmount = preTotals.payableAmount;
 
-      const preview = await loyaltyService.previewRedemption(
-        customer._id,
-        eligibleAmount,
-        redeemLoyaltyPoints,
-        organizationId,
-      );
+      if (eligibleAmount > 0) {
+        const preview = await loyaltyService.previewRedemption(
+          customer._id,
+          eligibleAmount,
+          redeemLoyaltyPoints,
+          organizationId,
+        );
 
-      loyaltyRedeemedPoints = preview.appliedPoints;
-      loyaltyDiscountAmount = preview.appliedDiscount;
+        loyaltyRedeemedPoints = preview.appliedPoints;
+        loyaltyDiscountAmount = preview.appliedDiscount;
+      }
     }
 
     const totalDiscountToAllocate = Number(
@@ -3630,38 +3636,25 @@ export class BillingService {
     let loyaltyDiscountAmount = 0;
 
     if (redeemLoyaltyPoints && Number(redeemLoyaltyPoints) > 0) {
-      // Preliminary calculation to find eligible uncovered amount before loyalty
-      let preSubtotal = 0;
-      let preSubCovered = 0;
-      for (const line of invoiceLines) {
-        preSubtotal = Number((preSubtotal + line.lineTotal).toFixed(2));
-        preSubCovered = Number(
-          (preSubCovered + (line.subscriptionCoveredAmount || 0)).toFixed(2),
+      // Unified eligibility: uncovered balance after subscription coverage, membership benefits, and manual discounts
+      const preTotals = this.calculateInvoiceTotals(
+        invoiceLines,
+        manualDiscount,
+      );
+      const eligibleAmount = preTotals.payableAmount;
+
+      if (eligibleAmount > 0) {
+        const preview = await loyaltyService.previewRedemption(
+          targetCustomerId,
+          eligibleAmount,
+          redeemLoyaltyPoints,
+          organizationId,
+          session,
         );
+
+        loyaltyRedeemedPoints = preview.appliedPoints;
+        loyaltyDiscountAmount = preview.appliedDiscount;
       }
-      const preMembershipDiscount = this.sumLineMembershipDiscounts(invoiceLines);
-      const eligibleAmount = Math.max(
-        0,
-        Number(
-          (
-            preSubtotal -
-            preSubCovered -
-            preMembershipDiscount -
-            manualDiscount
-          ).toFixed(2),
-        ),
-      );
-
-      const preview = await loyaltyService.previewRedemption(
-        targetCustomerId,
-        eligibleAmount,
-        redeemLoyaltyPoints,
-        organizationId,
-        session,
-      );
-
-      loyaltyRedeemedPoints = preview.appliedPoints;
-      loyaltyDiscountAmount = preview.appliedDiscount;
     }
 
     // Preserve per-line membership discounts and allocate any manual/loyalty discount
@@ -4065,7 +4058,8 @@ export class BillingService {
     }
 
     // Support updating product lines on draft invoice
-    if (Array.isArray(updates.productLines)) {
+    const hasLineUpdates = Array.isArray(updates.productLines);
+    if (hasLineUpdates) {
       const nonProductLines = invoice.lines.filter(
         (l) => l.lineType !== "product",
       );
@@ -4135,41 +4129,14 @@ export class BillingService {
         organizationId,
         items: productItemsToReserve,
       });
-
-      // Recalculate totals while preserving per-line membership discounts
-      const lines = invoice.lines.map((l) =>
-        l.toObject ? l.toObject() : { ...l },
-      );
-      const membershipDiscountTotal = this.sumLineMembershipDiscounts(lines);
-      const existingAdditionalDiscount = Math.max(
-        0,
-        Number(
-          ((invoice.discountTotal || 0) - membershipDiscountTotal).toFixed(2),
-        ),
-      );
-      const totals = this.calculateInvoiceTotals(
-        lines,
-        existingAdditionalDiscount,
-      );
-      invoice.lines = lines;
-      invoice.subtotal = totals.subtotal;
-      invoice.discountTotal = totals.discountTotal;
-      invoice.grossPayable = totals.grossPayable;
-      invoice.payableAmount = totals.payableAmount;
-      invoice.amountDue = Math.max(
-        0,
-        Number((invoice.payableAmount - invoice.amountPaid).toFixed(2)),
-      );
-      invoice.paymentStatus = this.derivePaymentStatus(
-        invoice.amountPaid,
-        invoice.amountDue,
-      );
     }
 
-    if (
+    const shouldRecalculateTotals =
+      hasLineUpdates ||
       updates.discountTotal !== undefined ||
-      updates.redeemLoyaltyPoints !== undefined
-    ) {
+      updates.redeemLoyaltyPoints !== undefined;
+
+    if (shouldRecalculateTotals) {
       const lines = invoice.lines.map((l) =>
         l.toObject ? l.toObject() : { ...l },
       );
@@ -4212,15 +4179,17 @@ export class BillingService {
         const preTotals = this.calculateInvoiceTotals(lines, standardDiscount);
         const eligibleAmount = preTotals.payableAmount;
 
-        const preview = await loyaltyService.previewRedemption(
-          invoice.customerId,
-          eligibleAmount,
-          pointsToRedeem,
-          organizationId,
-        );
+        if (eligibleAmount > 0) {
+          const preview = await loyaltyService.previewRedemption(
+            invoice.customerId,
+            eligibleAmount,
+            pointsToRedeem,
+            organizationId,
+          );
 
-        loyaltyRedeemedPoints = preview.appliedPoints;
-        loyaltyDiscountAmount = preview.appliedDiscount;
+          loyaltyRedeemedPoints = preview.appliedPoints;
+          loyaltyDiscountAmount = preview.appliedDiscount;
+        }
       }
 
       const totalDiscount = Number(
@@ -4229,9 +4198,13 @@ export class BillingService {
       const totals = this.calculateInvoiceTotals(lines, totalDiscount);
 
       invoice.lines = lines;
+      invoice.subtotal = totals.subtotal;
       invoice.discountTotal = totals.discountTotal;
       invoice.loyaltyRedeemedPoints = loyaltyRedeemedPoints;
       invoice.loyaltyDiscountAmount = loyaltyDiscountAmount;
+      if (loyaltyRedeemedPoints === 0) {
+        invoice.loyaltyTransactionId = null;
+      }
       invoice.grossPayable = totals.grossPayable;
       invoice.subscriptionCoveredAmount = totals.subscriptionCoveredAmount;
       invoice.payableAmount = totals.payableAmount;
