@@ -383,6 +383,7 @@ async function _computeMembershipBenefitAccounting({
         { "lines.membershipId": membership._id },
         { "lines.customerMembershipId": membership._id },
         { "lines.customerMembershipIds": membership._id },
+        { "lines.appliedCustomerMembershipId": membership._id },
         { "lines.appliedDiscounts.membershipId": membership._id },
         { "appliedDiscounts.membershipId": membership._id },
       ],
@@ -410,16 +411,87 @@ async function _computeMembershipBenefitAccounting({
           continue;
         }
 
+        const lineMembershipIds = [
+          hLine.appliedCustomerMembershipId,
+          hLine.customerMembershipId,
+          hLine.membershipId,
+          ...(Array.isArray(hLine.customerMembershipIds)
+            ? hLine.customerMembershipIds
+            : []),
+        ].filter(Boolean);
+        const lineMatchesMembership = lineMembershipIds.some(
+          (membershipId) =>
+            String(membershipId) === String(membership._id),
+        );
         const lineDiscounts = Array.isArray(hLine.appliedDiscounts)
           ? hLine.appliedDiscounts
           : [];
+        const lineMembershipDiscountRaw =
+          lineMatchesMembership ? hLine.membershipDiscountAmount : null;
+        const hasLineMembershipDiscount =
+          lineMembershipDiscountRaw !== null &&
+          lineMembershipDiscountRaw !== undefined &&
+          Number.isFinite(Number(lineMembershipDiscountRaw));
+
+        if (lineMatchesMembership) {
+          foundLineLevelMembershipDiscount = true;
+          const dedupeKey = `invLineMembership:${String(histInv._id)}:${String(hLine._id)}`;
+          if (!seenUsageKeys.has(dedupeKey)) {
+            seenUsageKeys.add(dedupeKey);
+            if (!hasLineMembershipDiscount) {
+              const hasValidDiscountAllocation = lineDiscounts.some(
+                (d) =>
+                  (d.membershipId &&
+                    String(d.membershipId) === String(membership._id)) ||
+                  ((d.source === "membership" ||
+                    d.discountSource === "membership") &&
+                    (d.calculatedAmount !== null &&
+                      d.calculatedAmount !== undefined &&
+                      Number.isFinite(Number(d.calculatedAmount)))),
+              );
+              if (hasValidDiscountAllocation) {
+                continue;
+              }
+              reconciliationReasons.push(
+                `Missing membership discount snapshot on invoice ${histInv.invoiceNumber} for '${hLine.name}'.`,
+              );
+            } else {
+              const consumedPaise = Math.max(
+                0,
+                toPaise(lineMembershipDiscountRaw),
+              );
+              if (isPending) {
+                pendingReservedUsagePaise += consumedPaise;
+              } else {
+                lifetimeConsumedPaise += consumedPaise;
+              }
+              usageHistory.push({
+                usageId: dedupeKey,
+                invoiceId: String(histInv._id),
+                invoiceNumber: histInv.invoiceNumber,
+                branchName,
+                date: histInv.createdAt,
+                itemName: `${hLine.name} (Membership Discount)`,
+                quantity: Number(hLine.quantity || 1),
+                consumedPaise,
+                status: isPending ? "pending" : "consumed",
+                sourceType: "membership_discount",
+              });
+            }
+          }
+        }
+
         for (const d of lineDiscounts) {
           const isMembershipDiscount =
-            (d.membershipId && String(d.membershipId) === String(membership._id)) ||
-            d.source === "membership" ||
-            d.discountSource === "membership";
+            (d.membershipId &&
+              String(d.membershipId) === String(membership._id)) ||
+            ((d.source === "membership" ||
+              d.discountSource === "membership") &&
+              (lineMatchesMembership ||
+                !d.membershipId));
 
           if (!isMembershipDiscount) continue;
+          if (hasLineMembershipDiscount && lineMatchesMembership) continue;
           foundLineLevelMembershipDiscount = true;
 
           const dedupeKey = `invLineDisc:${String(histInv._id)}:${String(hLine._id)}:${String(d._id || d.name || "membership")}`;

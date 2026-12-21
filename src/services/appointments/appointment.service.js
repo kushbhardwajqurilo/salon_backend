@@ -86,6 +86,7 @@ import { getOperatingHoursForDay } from "../../utils/operatingHours.js";
 import { SettingsResolverService } from "../settings/settingsResolver.service.js";
 import { Subscription } from "../../models/subscriptions/subscription.model.js";
 import { SubscriptionUsage } from "../../models/subscriptions/subscriptionUsage.model.js";
+import { buildSubscriptionUsageValuation } from "../../utils/subscriptionUsageValuation.js";
 import { SubscriptionConsumptionChallenge } from "../../models/subscriptions/subscriptionConsumptionChallenge.model.js";
 import { AuditLog, AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import { AuditLogService } from "../audit/auditLog.service.js";
@@ -3799,6 +3800,12 @@ export class AppointmentService {
             appointmentServiceId: line._id,
             appointmentCode: appointment.appointmentCode,
             subscriptionInvoiceId: updatedSub.invoiceId || null,
+            ...buildSubscriptionUsageValuation({
+              unitPrice: line.price,
+              quantity: 1,
+              source: "appointment_service",
+              capturedAt: new Date(),
+            }),
           };
 
           const usageRecord = new SubscriptionUsage(usageData);

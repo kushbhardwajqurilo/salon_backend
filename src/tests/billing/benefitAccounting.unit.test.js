@@ -313,4 +313,80 @@ describe("Benefit Accounting (Historical Membership & Subscription)", () => {
     );
     expect(result.benefitAccounting[0].remainingRefundablePaise).toBe(349900);
   });
+
+  test("5. Counts normal appliedCustomerMembershipId usage and flags missing discount snapshots", async () => {
+    const orgId = new mongoose.Types.ObjectId();
+    const customerId = new mongoose.Types.ObjectId();
+    const memId = new mongoose.Types.ObjectId();
+    const lineId = new mongoose.Types.ObjectId();
+
+    jest.spyOn(CustomerMembership, "findOne").mockReturnValue(
+      mockFindOneChain({ _id: memId, organizationId: orgId, customerId }),
+    );
+    jest.spyOn(Branch, "findOne").mockReturnValue(
+      mockFindOneChain({ name: "Main" }),
+    );
+    jest.spyOn(Invoice, "find").mockReturnValue(
+      mockFindChain([
+        {
+          _id: new mongoose.Types.ObjectId(),
+          invoiceNumber: "INV-301",
+          branchId: new mongoose.Types.ObjectId(),
+          createdAt: new Date(),
+          status: "finalized",
+          lines: [
+            {
+              _id: new mongoose.Types.ObjectId(),
+              lineType: "service",
+              name: "Valid membership use",
+              quantity: 1,
+              appliedCustomerMembershipId: memId,
+              membershipDiscountAmount: 125,
+            },
+          ],
+        },
+        {
+          _id: new mongoose.Types.ObjectId(),
+          invoiceNumber: "INV-302",
+          branchId: new mongoose.Types.ObjectId(),
+          createdAt: new Date(),
+          status: "finalized",
+          lines: [
+            {
+              _id: new mongoose.Types.ObjectId(),
+              lineType: "service",
+              name: "Missing membership snapshot",
+              quantity: 1,
+              appliedCustomerMembershipId: memId,
+            },
+          ],
+        },
+      ]),
+    );
+
+    const result = await computeBenefitAccountingForInvoice({
+      invoice: {
+        _id: new mongoose.Types.ObjectId(),
+        lines: [
+          {
+            _id: lineId,
+            lineType: "membership",
+            name: "Gold Membership",
+            customerMembershipId: memId,
+            customerPayable: 1000,
+          },
+        ],
+      },
+      organizationId: orgId,
+      refundCases: [],
+      netLinePaidByLineId: new Map([[String(lineId), 100000]]),
+    });
+
+    expect(result.reconciliationRequired).toBe(true);
+    expect(result.reconciliationReasons).toContain(
+      "Missing membership discount snapshot on invoice INV-302 for 'Missing membership snapshot'.",
+    );
+    expect(result.benefitAccounting[0].lifetimeConsumedPaise).toBe(12500);
+    expect(result.benefitAccounting[0].remainingRefundablePaise).toBe(87500);
+  });
 });

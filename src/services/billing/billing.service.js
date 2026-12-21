@@ -31,6 +31,7 @@ import { MembershipPlan } from "../../models/memberships/membershipPlan.model.js
 import { CustomerMembership } from "../../models/memberships/customerMembership.model.js";
 import { SubscriptionPlan } from "../../models/subscriptions/subscriptionPlan.model.js";
 import { SubscriptionUsage } from "../../models/subscriptions/subscriptionUsage.model.js";
+import { buildSubscriptionUsageValuation } from "../../utils/subscriptionUsageValuation.js";
 import { Service } from "../../models/services/service.model.js";
 import { Coupon } from "../../models/coupons/coupon.model.js";
 import { CouponUsage } from "../../models/coupons/couponUsage.model.js";
@@ -840,6 +841,15 @@ export class BillingService {
         appointmentServiceId: ecLine.appointmentServiceId || null,
         appointmentCode: invoice.appointmentCode || null,
         subscriptionInvoiceId: invoice._id,
+        ...buildSubscriptionUsageValuation({
+          value:
+            ecLine.subscriptionCoveredAmount ??
+            ecLine.lineTotal ??
+            null,
+          quantity: qtyToDeduct,
+          source: "invoice_line",
+          capturedAt: new Date(),
+        }),
       });
       await this.saveSubscriptionUsageWithConflictGuard(existingUsage, session);
       ecLine.subscriptionUsageId = existingUsage._id;
@@ -1036,6 +1046,15 @@ export class BillingService {
             appointmentServiceId: wl.appointmentServiceId || null,
             appointmentCode: invoice.appointmentCode || null,
             subscriptionInvoiceId: invoice._id,
+            ...buildSubscriptionUsageValuation({
+              value:
+                wl.subscriptionCoveredAmount ??
+                wl.lineTotal ??
+                null,
+              quantity: Number(wl.quantity || 1),
+              source: "invoice_line",
+              capturedAt: new Date(),
+            }),
           });
           await this.saveSubscriptionUsageWithConflictGuard(sUsage, session);
           wl.subscriptionUsageId = sUsage._id;

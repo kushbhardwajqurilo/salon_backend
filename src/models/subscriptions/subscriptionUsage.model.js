@@ -38,6 +38,30 @@ const subscriptionUsageSchema = new mongoose.Schema(
       min: 1,
       default: 1,
     },
+    valuePaise: {
+      type: Number,
+      min: 0,
+      default: null,
+    },
+    unitPriceSnapshot: {
+      type: Number,
+      min: 0,
+      default: null,
+    },
+    valuationSource: {
+      type: String,
+      enum: [
+        "invoice_line",
+        "appointment_service",
+        "invoice_line_backfill",
+        "appointment_service_backfill",
+      ],
+      default: null,
+    },
+    valuationCapturedAt: {
+      type: Date,
+      default: null,
+    },
     branchId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Branch",

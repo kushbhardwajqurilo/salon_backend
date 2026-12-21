@@ -21,6 +21,7 @@ import "../../models/billing/invoice.model.js";
 import "../../models/billing/payment.model.js";
 import "../../models/appointments/appointment.model.js";
 import "../../models/subscriptions/subscriptionUsage.model.js";
+import { buildSubscriptionUsageValuation } from "../../utils/subscriptionUsageValuation.js";
 import { SubscriptionCancellationOperation } from "../../models/subscriptions/subscriptionCancellationOperation.model.js";
 import {
   SettlementFulfillmentEventService,
@@ -4332,6 +4333,12 @@ export class SubscriptionService {
             appointmentServiceId: matchingAptService?._id || null,
             appointmentCode: appointment ? appointment.appointmentCode : null,
             subscriptionInvoiceId: subscription.invoiceId || null,
+            ...buildSubscriptionUsageValuation({
+              unitPrice: matchingAptService?.price,
+              quantity: qty,
+              source: "appointment_service",
+              capturedAt: new Date(),
+            }),
           },
           userId,
           session,
