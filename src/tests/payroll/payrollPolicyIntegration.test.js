@@ -153,4 +153,45 @@ describe("Phase 5 Payroll Policy, Calendar & Snapshot Integration", () => {
     expect(results).toEqual([]);
     expect(upsertSpy).not.toHaveBeenCalled();
   });
+
+  it("adds eligible paid holidays to payableDays without double-counting worked or pre-joining holidays", async () => {
+    jest.spyOn(Staff, "find").mockResolvedValue([
+      { _id: staffId, name: "Asha", joiningDate: new Date("2026-11-05T00:00:00Z") },
+    ]);
+    jest.spyOn(PayrollRecord, "findOne").mockResolvedValue(null);
+    jest.spyOn(Attendance, "find").mockResolvedValue([
+      // Worked on Nov 12 (paid holiday) -> must NOT double count
+      { _id: new mongoose.Types.ObjectId(), attendanceDate: new Date("2026-11-12T00:00:00Z"), status: "present" },
+    ]);
+    jest
+      .spyOn(Leave, "find")
+      .mockReturnValueOnce({ sort: jest.fn().mockResolvedValue([]) })
+      .mockReturnValueOnce({ sort: jest.fn().mockResolvedValue([]) });
+
+    const days = [];
+    for (let d = 1; d <= 30; d++) {
+      const dateStr = `2026-11-${String(d).padStart(2, "0")}`;
+      if (d === 2) days.push({ date: dateStr, status: "holiday", isWorkingDay: false, isPaid: true }); // pre-joining
+      else if (d === 10) days.push({ date: dateStr, status: "holiday", isWorkingDay: false, isPaid: true }); // eligible paid holiday
+      else if (d === 12) days.push({ date: dateStr, status: "holiday", isWorkingDay: false, isPaid: true }); // worked paid holiday
+      else if (d === 15) days.push({ date: dateStr, status: "holiday", isWorkingDay: false, isPaid: false }); // unpaid holiday
+      else days.push({ date: dateStr, status: "working_day", isWorkingDay: true });
+    }
+    jest.spyOn(CalendarResolverService.prototype, "resolveCalendarRange").mockResolvedValue({ days });
+    jest.spyOn(PayrollRecord, "findOneAndUpdate").mockImplementation(async (_f, u) => u.$set);
+
+    const results = await PayrollService.calculatePayroll({
+      organizationId: orgId,
+      payrollPeriodId: periodId,
+      userId,
+    });
+
+    const snap = results[0].attendanceSummarySnapshot;
+    expect(snap.presentDays).toBe(1);
+    expect(snap.holidayDays).toBe(4);
+    expect(snap.paidHolidayDays).toBe(1); // Only Nov 10
+    expect(snap.unpaidHolidayDays).toBe(1); // Nov 15
+    expect(snap.payableDays).toBe(2); // 1 present (Nov 12) + 1 paid holiday (Nov 10)
+    expect(results[0].calculations.proratedBaseSalary).toBe(2000); // 30000 / 30 * 2
+  });
 });

@@ -105,7 +105,15 @@ router.delete(
 
 router.get(
   "/calendar/resolve",
-  authorize("settings.view"),
+  authorize([
+    "settings.view",
+    "appointments.view",
+    "appointments.create",
+    "appointments.update",
+    "employees.leaves.view",
+    "employees.leaves.create",
+    "employees.attendance.view",
+  ]),
   requireBranchScope,
   validate(resolveCalendarQuerySchema),
   holidayController.resolveCalendar

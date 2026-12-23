@@ -163,6 +163,8 @@ const payrollRecordSchema = new Schema(
       paidLeaveDays: { type: Number, default: 0 },
       unpaidLeaveDays: { type: Number, default: 0 },
       holidayDays: { type: Number, default: 0 },
+      paidHolidayDays: { type: Number, default: 0 },
+      unpaidHolidayDays: { type: Number, default: 0 },
       weeklyOffDays: { type: Number, default: 0 },
       branchClosureDays: { type: Number, default: 0 },
       absentDays: { type: Number, default: 0 },

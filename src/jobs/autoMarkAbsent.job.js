@@ -63,14 +63,50 @@ function cutoffDateTime(cutoffDateStr, cutoffMinutes) {
   return new Date(Date.UTC(year, month - 1, day, hh, mm, 0, 0));
 }
 
-async function isWorkingDay(resolver, organizationId, branch, orgSettings, branchSettings, dateStr) {
-  const resolved = resolver.resolveDateFromData({
+async function resolveBranchCalendarDay(
+  resolver,
+  organizationId,
+  branch,
+  orgSettings,
+  branchSettings,
+  dateStr,
+  holidayRepo = null,
+) {
+  const repo = holidayRepo || resolver.holidayRepo;
+  const entries = repo?.findOverlappingForRange
+    ? await repo.findOverlappingForRange(organizationId, branch?._id || null, dateStr, dateStr)
+    : [];
+
+  return resolver.resolveDateFromData({
     dateStr,
     branch,
     orgSettings: orgSettings?.toObject ? orgSettings.toObject() : orgSettings,
     branchSettings: branchSettings?.toObject ? branchSettings.toObject() : branchSettings,
-    entries: [],
+    entries,
   });
+}
+
+async function isWorkingDay(
+  resolver,
+  organizationId,
+  branch,
+  orgSettings,
+  branchSettings,
+  dateStr,
+  holidayRepo = null,
+  resolvedDay = null,
+) {
+  const resolved =
+    resolvedDay ||
+    (await resolveBranchCalendarDay(
+      resolver,
+      organizationId,
+      branch,
+      orgSettings,
+      branchSettings,
+      dateStr,
+      holidayRepo,
+    ));
   return resolved.isWorkingDay === true;
 }
 async function resolveCutoffMinutes({
@@ -80,6 +116,7 @@ async function resolveCutoffMinutes({
   orgSettings,
   dateStr,
   dayIndex,
+  resolvedDay = null,
 }) {
   const resolver = new SettingsResolverService();
   const effective = resolver.resolveFromDocuments({
@@ -98,9 +135,22 @@ async function resolveCutoffMinutes({
       : 15;
 
   const canonicalDay = weekdayIndexToCanonical(dayIndex);
-  const dayHours = branch?.operatingHours
-    ? getOperatingHoursForDay(branch.operatingHours, canonicalDay)
-    : null;
+  const overrideHours =
+    resolvedDay?.status === "special_working_day" &&
+    resolvedDay?.operatingHoursOverride?.isOpen === true
+      ? resolvedDay.operatingHoursOverride
+      : null;
+
+  const dayHours = overrideHours
+    ? {
+        isConfigured: true,
+        isOpen: true,
+        openTime: overrideHours.openTime,
+        closeTime: overrideHours.closeTime,
+      }
+    : branch?.operatingHours
+      ? getOperatingHoursForDay(branch.operatingHours, canonicalDay)
+      : null;
 
   if (!dayHours || !dayHours.isConfigured || dayHours.isOpen !== true) {
     return { enabled: true, cutoffMinutes: null };
@@ -319,18 +369,14 @@ async function runAutoMarkAbsentSweep() {
         branchSettingsRepo.findByBranch(organizationId, branchId),
       ]);
 
-      const cutoff = await resolveCutoffMinutes({
+      const resolvedDay = await resolveBranchCalendarDay(
+        calendarResolver,
         organizationId,
         branch,
-        branchSettings: branchSettingsDoc,
-        orgSettings: orgSettingsDoc,
-        dateStr: attendanceDate,
-        dayIndex,
-      });
-
-      if (!cutoff.enabled || cutoff.cutoffMinutes === null) {
-        continue;
-      }
+        orgSettingsDoc,
+        branchSettingsDoc,
+        attendanceDate,
+      );
 
       const working = await isWorkingDay(
         calendarResolver,
@@ -339,11 +385,27 @@ async function runAutoMarkAbsentSweep() {
         orgSettingsDoc,
         branchSettingsDoc,
         attendanceDate,
+        null,
+        resolvedDay,
       );
       if (!working) {
         logger.debug(
-          `[AutoMarkAbsent] ${attendanceDate} is not a working day for branch ${branchId}; skipping.`,
+          `[AutoMarkAbsent] ${attendanceDate} is not a working day (${resolvedDay.status}) for branch ${branchId}; skipping.`,
         );
+        continue;
+      }
+
+      const cutoff = await resolveCutoffMinutes({
+        organizationId,
+        branch,
+        branchSettings: branchSettingsDoc,
+        orgSettings: orgSettingsDoc,
+        dateStr: attendanceDate,
+        dayIndex,
+        resolvedDay,
+      });
+
+      if (!cutoff.enabled || cutoff.cutoffMinutes === null) {
         continue;
       }
 
@@ -385,4 +447,10 @@ async function runAutoMarkAbsentSweep() {
   return { processed: totalProcessed, marked: totalMarked, skipped: totalSkipped };
 }
 
-export { runAutoMarkAbsentSweep, DEFAULT_INTERVAL_MS };
+export {
+  runAutoMarkAbsentSweep,
+  resolveBranchCalendarDay,
+  isWorkingDay,
+  resolveCutoffMinutes,
+  DEFAULT_INTERVAL_MS,
+};

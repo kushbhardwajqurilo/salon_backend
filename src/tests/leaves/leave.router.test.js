@@ -70,6 +70,9 @@ describe("Leave router registration and middleware ordering", () => {
       expect.arrayContaining([
         { path: "/", methods: ["post"] },
         { path: "/", methods: ["get"] },
+        { path: "/balances", methods: ["get"] },
+        { path: "/balances/ledger", methods: ["get"] },
+        { path: "/balances/adjust", methods: ["post"] },
         { path: "/:id/conflicts", methods: ["get"] },
         { path: "/:id", methods: ["get"] },
         { path: "/:id", methods: ["put"] },
@@ -161,6 +164,9 @@ describe("Leave router registration and middleware ordering", () => {
     expect(authorize.mock.calls.map(([permission]) => permission)).toEqual([
       "employees.leaves.view",
       "employees.leaves.view",
+      "employees.leaves.view",
+      "employees.leaves.view",
+      "employees.leaves.manage",
       "employees.leaves.view",
       "employees.leaves.view",
       "employees.leaves.view",

@@ -302,13 +302,14 @@ export class StaffAvailabilityService {
       reasons.push(REASON_CODES.BRANCH_CLOSED);
       status = AVAILABILITY_STATUS.UNAVAILABLE;
     } else if (calDay?.status === "special_working_day" && calDay.operatingHoursOverride?.isOpen) {
-      const slotStartMin = timeToMinutes(localStartStr);
-      const slotEndMin = timeToMinutes(localEndStr);
-      const openMin = timeToMinutes(calDay.operatingHoursOverride.openTime);
-      const closeMin = timeToMinutes(calDay.operatingHoursOverride.closeTime);
-      if (!options?.allowAfterHours && (slotStartMin < openMin || slotStartMin >= closeMin)) {
-        reasons.push(REASON_CODES.BRANCH_CLOSED);
-        status = AVAILABILITY_STATUS.UNAVAILABLE;
+      if (calDay.operatingHoursOverride.openTime && calDay.operatingHoursOverride.closeTime) {
+        const slotStartMin = timeToMinutes(localStartStr);
+        const openMin = timeToMinutes(calDay.operatingHoursOverride.openTime);
+        const closeMin = timeToMinutes(calDay.operatingHoursOverride.closeTime);
+        if (!options?.allowAfterHours && (slotStartMin < openMin || slotStartMin >= closeMin)) {
+          reasons.push(REASON_CODES.BRANCH_CLOSED);
+          status = AVAILABILITY_STATUS.UNAVAILABLE;
+        }
       }
     } else if (branch.operatingHours) {
       const dayHours = getOperatingHoursForDay(branch.operatingHours, dayOfWeek);

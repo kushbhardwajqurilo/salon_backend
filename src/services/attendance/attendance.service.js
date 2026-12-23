@@ -3006,12 +3006,15 @@ async function getMonthlyMusterRoll({
             status: "branch_closure",
             date: dateStr,
             isWorkingDay: false,
+            isPaid: Boolean(calDay.isPaid),
+            eventName: calDay.event?.name || null,
           };
         } else if (calDay?.status === "holiday") {
           dailyBreakdown[dateStr] = {
             status: "holiday",
             date: dateStr,
             isWorkingDay: false,
+            isPaid: Boolean(calDay.isPaid),
             eventName: calDay.event?.name || null,
           };
         } else if (calDay?.status === "weekly_off" || rosterOff) {

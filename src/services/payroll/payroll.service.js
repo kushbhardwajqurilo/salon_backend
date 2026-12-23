@@ -703,8 +703,13 @@ export class PayrollService {
       // Resolve branch calendar for this payroll period (holidays, weekly offs, closures)
       let calendarDayMap = new Map();
       let holidayDays = 0;
+      let paidHolidayDays = 0;
+      let unpaidHolidayDays = 0;
       let weeklyOffDays = 0;
       let branchClosureDays = 0;
+      const joiningDateStr = staff.joiningDate
+        ? new Date(staff.joiningDate).toISOString().slice(0, 10)
+        : "1970-01-01";
       try {
         const calendarResolver = new CalendarResolverService();
         const cal = await calendarResolver.resolveCalendarRange({
@@ -715,9 +720,45 @@ export class PayrollService {
         });
         calendarDayMap = new Map(cal.days.map((d) => [d.date, d]));
         for (const d of cal.days) {
-          if (d.status === "holiday") holidayDays++;
-          else if (d.status === "weekly_off") weeklyOffDays++;
-          else if (d.status === "branch_closure") branchClosureDays++;
+          if (d.status === "holiday") {
+            holidayDays++;
+            // Respect mid-month joiners and prevent double-counting worked holidays
+            if (d.date >= joiningDateStr) {
+              const attOnHoliday = attendanceMap.get(d.date);
+              const workedOnHoliday =
+                attOnHoliday &&
+                ["present", "late", "early_departure"].includes(
+                  attOnHoliday.status,
+                );
+              if (d.isPaid === true) {
+                if (!workedOnHoliday) {
+                  paidHolidayDays++;
+                }
+              } else {
+                unpaidHolidayDays++;
+              }
+            }
+          } else if (d.status === "weekly_off") {
+            weeklyOffDays++;
+          } else if (d.status === "branch_closure") {
+            branchClosureDays++;
+            // Honor isPaid on branch closures, respecting mid-month joiners and avoiding double-counting
+            if (d.date >= joiningDateStr) {
+              const attOnClosure = attendanceMap.get(d.date);
+              const workedOnClosure =
+                attOnClosure &&
+                ["present", "late", "early_departure"].includes(
+                  attOnClosure.status,
+                );
+              if (d.isPaid === true) {
+                if (!workedOnClosure) {
+                  paidHolidayDays++;
+                }
+              } else {
+                unpaidHolidayDays++;
+              }
+            }
+          }
         }
       } catch {
         // Safe fallback if calendar resolution is unavailable
@@ -821,8 +862,10 @@ export class PayrollService {
       // Daily Rate = Monthly Base Salary / Authoritative Payroll Period Denominator (period.totalDays)
       const dailyBaseRate = salaryStructure.baseSalary / period.totalDays;
 
-      // Payable Days = Verified Present Days + Eligible Approved Paid Leave Days
-      const payableDays = Number((presentDays + paidLeaveDays).toFixed(2));
+      // Payable Days = Verified Present Days + Eligible Approved Paid Leave Days + Eligible Paid Holiday Days
+      const payableDays = Number(
+        (presentDays + paidLeaveDays + paidHolidayDays).toFixed(2),
+      );
       const proratedBaseSalary = Number((dailyBaseRate * payableDays).toFixed(2));
 
       // For backward compatibility and historical snapshots, grossBaseSalary represents payable base
@@ -913,6 +956,8 @@ export class PayrollService {
           paidLeaveDays,
           unpaidLeaveDays,
           holidayDays,
+          paidHolidayDays,
+          unpaidHolidayDays,
           weeklyOffDays,
           branchClosureDays,
           absentDays: Math.max(

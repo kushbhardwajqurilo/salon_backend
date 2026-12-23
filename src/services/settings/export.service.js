@@ -86,8 +86,23 @@ export class ExportService {
         return Staff.find({ organizationId, isDeleted: { $ne: true } })
           .select("staffCode name email phone designation status joiningDate")
           .lean();
-      case "customers":
-        return Customer.find(scope).select("customerCode name phone email gender createdAt").lean();
+      case "customers": {
+        const customerScope = {
+          organizationId,
+          isDeleted: { $ne: true },
+          ...(branchId
+            ? {
+                $or: [
+                  { homeBranchId: branchId },
+                  { visitedBranchIds: branchId },
+                ],
+              }
+            : {}),
+        };
+        return Customer.find(customerScope)
+          .select("name phone email gender status createdAt")
+          .lean();
+      }
       case "appointments":
         return Appointment.find(scope)
           .select("appointmentCode appointmentDate startTime endTime status totalDuration")

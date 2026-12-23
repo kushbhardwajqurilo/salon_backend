@@ -6,6 +6,7 @@ import { authorize } from "../../middleware/rbac.js";
 import { validate } from "../../middleware/validate.js";
 import { requireOnBehalfManage } from "../../middleware/leaveScope.js";
 import * as leaveController from "../../controllers/leaves/leave.controller.js";
+import * as leaveBalanceController from "../../controllers/leaves/leaveBalance.controller.js";
 import {
   approveLeaveSchema,
   cancelLeaveSchema,
@@ -13,6 +14,9 @@ import {
   queryLeaveSchema,
   rejectLeaveSchema,
   updateLeaveSchema,
+  queryLeaveBalancesSchema,
+  queryLeaveBalanceLedgerSchema,
+  adjustLeaveBalanceSchema,
 } from "../../validation/leaves/leave.validation.js";
 
 const router = Router();
@@ -50,6 +54,34 @@ router.get(
   authorize("employees.leaves.view"),
   validate(queryLeaveSchema),
   leaveController.listLeaves
+);
+
+// Leave balance summary & immutable ledger routes MUST stay above "/:id"
+router.get(
+  "/balances",
+  authenticate,
+  requireBranchScope,
+  authorize("employees.leaves.view"),
+  validate(queryLeaveBalancesSchema),
+  leaveBalanceController.getStaffBalances
+);
+
+router.get(
+  "/balances/ledger",
+  authenticate,
+  requireBranchScope,
+  authorize("employees.leaves.view"),
+  validate(queryLeaveBalanceLedgerSchema),
+  leaveBalanceController.getStaffBalanceLedger
+);
+
+router.post(
+  "/balances/adjust",
+  authenticate,
+  requireBranchScope,
+  authorize("employees.leaves.manage"),
+  validate(adjustLeaveBalanceSchema),
+  leaveBalanceController.adjustStaffBalance
 );
 
 router.get(

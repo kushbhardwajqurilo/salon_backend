@@ -178,3 +178,40 @@ export const cancelLeaveSchema = z.object({
         })
         .strict(),
 });
+
+export const queryLeaveBalancesSchema = z.object({
+    query: z.object({
+        staffId: objectIdSchema,
+        year: z.coerce.number().int().min(2000).max(2100).optional(),
+    }),
+});
+
+export const queryLeaveBalanceLedgerSchema = z.object({
+    query: z.object({
+        staffId: objectIdSchema,
+        year: z.coerce.number().int().min(2000).max(2100).optional(),
+        leavePolicyId: objectIdSchema.optional(),
+        limit: z.coerce.number().int().min(1).max(200).optional(),
+    }),
+});
+
+export const adjustLeaveBalanceSchema = z.object({
+    body: z
+        .object({
+            staffId: objectIdSchema,
+            leavePolicyId: objectIdSchema,
+            periodYear: z.coerce.number().int().min(2000).max(2100),
+            deltaDays: z
+                .number()
+                .finite()
+                .refine((v) => v !== 0, "deltaDays cannot be 0")
+                .refine((v) => Math.abs(v) <= 365, "deltaDays magnitude cannot exceed 365"),
+            reason: z
+                .string()
+                .trim()
+                .min(3, "Reason must be at least 3 characters")
+                .max(500, "Reason cannot exceed 500 characters"),
+            idempotencyKey: z.string().trim().min(1).max(120).optional(),
+        })
+        .strict(),
+});
