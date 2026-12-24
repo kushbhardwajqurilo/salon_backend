@@ -27,6 +27,10 @@ const refundAllocationSchema = new mongoose.Schema(
         message: "loyaltyAllocatedPaise must be an integer",
       },
     },
+    acceptPhysicalRestock: {
+      type: Boolean,
+      default: false,
+    },
     domainReversalStatus: {
       type: String,
       enum: ["not_applicable", "pending", "completed", "failed"],

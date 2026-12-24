@@ -361,6 +361,9 @@ class RefundService {
           quantity: qty,
           allocatedAmountPaise: lineAllocatedPaise,
           loyaltyAllocatedPaise: itemInfo.loyaltyAllocatedPaise,
+          acceptPhysicalRestock:
+            itemInfo.lineType === "product" &&
+            reqItem.acceptPhysicalRestock === true,
         });
 
         if (itemInfo.lineType === "product") {
@@ -553,6 +556,8 @@ class RefundService {
                 quantity: a.quantity,
                 allocatedAmountPaise: a.allocatedAmountPaise,
                 loyaltyAllocatedPaise: a.loyaltyAllocatedPaise,
+                acceptPhysicalRestock:
+                  a.lineType === "product" && a.acceptPhysicalRestock === true,
                 domainReversalStatus: "pending",
               })),
               reason: String(payload.reason).trim(),

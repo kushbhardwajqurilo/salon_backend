@@ -357,7 +357,7 @@ export function generateInvoiceHtml({
   if (invoice.paymentStatus === "paid") {
     paymentStatusColor = "#15803d";
     paymentStatusBg = "#dcfce7";
-  } else if (invoice.paymentStatus === "unpaid") {
+  } else if (invoice.paymentStatus === "unpaid" || invoice.paymentStatus === "refunded") {
     paymentStatusColor = "#b91c1c";
     paymentStatusBg = "#fee2e2";
   }
@@ -367,7 +367,11 @@ export function generateInvoiceHtml({
       ? "PAID"
       : invoice.paymentStatus === "partially_paid"
         ? "PARTIALLY PAID"
-        : "UNPAID";
+        : invoice.paymentStatus === "refunded"
+          ? "REFUNDED"
+          : invoice.paymentStatus === "partially_refunded"
+            ? "PARTIALLY REFUNDED"
+            : "UNPAID";
 
   const customerName =
     invoice.customerSnapshot?.name ||
@@ -480,19 +484,26 @@ export function generateInvoiceHtml({
                 <td class="font-bold uppercase text-sm">${escapeHtml(pay.method)}</td>
                 <td class="font-bold text-sm">${typeLabel}</td>
                 <td class="text-sm text-muted">${escapeHtml(pay.referenceNote || "—")}</td>
-                <td class="text-right font-mono font-bold ${isVoided ? "line-through text-muted" : ""}">${formatCurrency(pay.amount)}</td>
-                <td class="text-center">${payStatusBadge}</td>
+                <td class="text-right font-mono font-bold ${isVoided ? "line-through text-muted" : ""}" style="white-space: nowrap;">${formatCurrency(pay.amount)}</td>
+                <td class="text-center" style="white-space: nowrap;">${payStatusBadge}</td>
               </tr>
             `;
           })
           .join("")
       : `<tr><td colspan="7" class="text-center text-muted py-3">No payments recorded yet.</td></tr>`;
 
-  // Paid in full stamp (when amountDue === 0 and status is not cancelled)
-  const isPaidInFull = invoice.amountDue === 0 && !isCancelled;
-  const paidStampHtml = isPaidInFull
-    ? `<div class="paid-stamp">PAID IN FULL</div>`
-    : "";
+  // Paid in full / Refunded stamp
+  const isRefunded = invoice.paymentStatus === "refunded";
+  const isPaidInFull =
+    invoice.amountDue === 0 &&
+    !isCancelled &&
+    !isRefunded &&
+    invoice.paymentStatus !== "partially_refunded";
+  const paidStampHtml = isRefunded
+    ? `<div class="paid-stamp" style="color: #b91c1c; border-color: #b91c1c;">REFUNDED</div>`
+    : isPaidInFull
+      ? `<div class="paid-stamp">PAID IN FULL</div>`
+      : "";
 
   return `
 <!DOCTYPE html>
@@ -990,12 +1001,12 @@ export function generateInvoiceHtml({
           <thead>
             <tr>
               <th style="width: 16%;">Payment #</th>
-              <th style="width: 20%;">Date & Time</th>
-              <th style="width: 11%;">Method</th>
-              <th style="width: 11%;">Type</th>
-              <th style="width: 20%;">Reference / Note</th>
-              <th style="width: 12%;" class="text-right">Amount</th>
-              <th style="width: 10%;" class="text-center">Status</th>
+              <th style="width: 17%;">Date & Time</th>
+              <th style="width: 9%;">Method</th>
+              <th style="width: 9%;">Type</th>
+              <th style="width: 22%;">Reference / Note</th>
+              <th style="width: 14%;" class="text-right">Amount</th>
+              <th style="width: 13%;" class="text-center">Status</th>
             </tr>
           </thead>
           <tbody>

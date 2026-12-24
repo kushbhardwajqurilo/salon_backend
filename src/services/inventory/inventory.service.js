@@ -2080,11 +2080,15 @@ export class InventoryService {
             quantityDelta: qty,
             balanceAfter: updatedBalance.onHand,
             movementType: "adjustment",
-            referenceType: "RefundCase",
-            referenceId: refundCase._id,
+            stockDomain: "retail_products",
+            reference: {
+              entityType: "RefundCase",
+              entityId: refundCase._id,
+              identifier: refundCase.refundNumber,
+            },
             idempotencyKey,
             notes: `Refund restock for ${refundCase.refundNumber}`,
-            performedBy: refundCase.initiatedBy,
+            actorId: refundCase.initiatedBy,
           },
           session
         );
