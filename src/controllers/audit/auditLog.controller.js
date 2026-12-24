@@ -43,10 +43,14 @@ export const listAuditLogs = asyncHandler(async (req, res) => {
   const branchIdVal = toBranchOrActorFilter(effectiveBranchId);
   const actorIdVal = toBranchOrActorFilter(actorId);
 
-  const filter = {
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+const filter = {
     ...(branchIdVal ? { branchId: branchIdVal } : {}),
     ...(entityType ? { entityType } : {}),
-    ...(action ? { action } : {}),
+    ...(action
+      ? { action: { $regex: escapeRegex(action.trim()), $options: "i" } }
+      : {}),
     ...(actorIdVal ? { actorId: actorIdVal } : {}),
     ...(startDate ? { startDate } : {}),
     ...(endDate ? { endDate } : {}),

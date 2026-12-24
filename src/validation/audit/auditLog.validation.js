@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 
 const objectIdRegex = /^[0-9a-fA-F]{24}$/;
 const objectIdSchema = z.string().regex(objectIdRegex, "Invalid ObjectId format");
@@ -27,7 +26,7 @@ export const queryAuditLogSchema = z.object({
         .default("-createdAt"),
       branchId: objectIdSchema.optional(),
       entityType: z.string().trim().min(1).optional(),
-      action: z.enum(Object.values(AUDIT_ACTIONS)).optional(),
+      action: z.string().trim().min(1).max(100).optional(),
       actorId: objectIdSchema.optional(),
       startDate: z
         .string()
