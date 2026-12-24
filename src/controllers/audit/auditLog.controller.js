@@ -5,10 +5,10 @@ import { AuditLogService } from "../../services/audit/auditLog.service.js";
 
 const auditLogService = new AuditLogService();
 
-const toObjectIdIfValid = (val) => {
+const toBranchOrActorFilter = (val) => {
   if (!val) return val;
   if (typeof val === "string" && /^[0-9a-fA-F]{24}$/.test(val)) {
-    return new mongoose.Types.ObjectId(val);
+    return { $in: [new mongoose.Types.ObjectId(val), val] };
   }
   return val;
 };
@@ -40,8 +40,8 @@ export const listAuditLogs = asyncHandler(async (req, res) => {
     effectiveBranchId = queryBranchId;
   }
 
-  const branchIdVal = toObjectIdIfValid(effectiveBranchId);
-  const actorIdVal = toObjectIdIfValid(actorId);
+  const branchIdVal = toBranchOrActorFilter(effectiveBranchId);
+  const actorIdVal = toBranchOrActorFilter(actorId);
 
   const filter = {
     ...(branchIdVal ? { branchId: branchIdVal } : {}),
