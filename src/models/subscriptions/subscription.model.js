@@ -239,8 +239,10 @@ subscriptionSchema.post("init", function () {
     const rawRootEnts = this._doc && Array.isArray(this._doc.entitlements) ? this._doc.entitlements : null;
     const primaryMember = this.members.find((m) => m.customerId?.toString() === this.customerId?.toString()) || this.members[0];
     if (primaryMember && Array.isArray(primaryMember.entitlements)) {
-      if (rawRootEnts) {
-        // If raw root entitlements exist (e.g. from legacy direct updates), sync lower remainingQuantity to member
+      // Only sync legacy root entitlements into primaryMember for single-member docs.
+      // Multi-member subscriptions treat members[].entitlements[] as the sole source of truth
+      // so another member's usage can never overwrite the primary member's balance.
+      if (rawRootEnts && this.members.length === 1) {
         for (const re of rawRootEnts) {
           const me = primaryMember.entitlements.find((e) => e.serviceId?.toString() === re.serviceId?.toString());
           if (me && typeof re.remainingQuantity === "number" && re.remainingQuantity < me.remainingQuantity) {

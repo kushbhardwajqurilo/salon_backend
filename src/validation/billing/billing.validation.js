@@ -46,11 +46,16 @@ const invoiceMembershipLineInputSchema = z.object({
   { message: "Per-beneficiary billing requires customerMembershipId", path: ["customerMembershipId"] }
 );
 
-const invoiceSubscriptionLineInputSchema = z.object({
-  planId: objectIdSchema,
-  price: z.coerce.number().min(0, "Price must be non-negative").optional(),
-  soldByStaffId: objectIdSchema.nullable().optional(),
-});
+const invoiceSubscriptionLineInputSchema = z
+  .object({
+    planId: objectIdSchema.optional(),
+    subscriptionId: objectIdSchema.optional(),
+    price: z.coerce.number().min(0, "Price must be non-negative").optional(),
+    soldByStaffId: objectIdSchema.nullable().optional(),
+  })
+  .refine((data) => Boolean(data.planId || data.subscriptionId), {
+    message: "Either planId or subscriptionId must be provided",
+  });
 
 const invoiceCustomServiceLineInputSchema = z.object({
   serviceId: objectIdSchema,

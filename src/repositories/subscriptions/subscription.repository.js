@@ -76,12 +76,25 @@ export class SubscriptionRepository extends BaseRepository {
       query.appliedOperations = { $nin: [operationId, `fence:${operationId}`] };
     }
 
+    let metaQuery = this.model
+      .findOne({ _id: subscriptionId, organizationId })
+      .select("customerId");
+    if (session) metaQuery = metaQuery.session(session);
+    const subMeta = await metaQuery.lean();
+    const shouldMirrorLegacyRoot =
+      Boolean(subMeta?.customerId) &&
+      subMeta.customerId.toString() === memberCustomerId.toString();
+
     const update = {
       $inc: {
         "members.$[mem].entitlements.$[ent].usedQuantity": quantity,
         "members.$[mem].entitlements.$[ent].remainingQuantity": -quantity,
-        "entitlements.$[legacyEnt].usedQuantity": quantity,
-        "entitlements.$[legacyEnt].remainingQuantity": -quantity,
+        ...(shouldMirrorLegacyRoot
+          ? {
+              "entitlements.$[legacyEnt].usedQuantity": quantity,
+              "entitlements.$[legacyEnt].remainingQuantity": -quantity,
+            }
+          : {}),
       },
     };
 
@@ -93,7 +106,7 @@ export class SubscriptionRepository extends BaseRepository {
       arrayFilters: [
         { "mem.customerId": memberCustomerId, "mem.status": { $in: ["active", "pending_payment"] } },
         { "ent.serviceId": serviceId, "ent.remainingQuantity": { $gte: quantity } },
-        { "legacyEnt.serviceId": serviceId },
+        ...(shouldMirrorLegacyRoot ? [{ "legacyEnt.serviceId": serviceId }] : []),
       ],
       returnDocument: "after",
     };
@@ -105,10 +118,14 @@ export class SubscriptionRepository extends BaseRepository {
     try {
       result = await this.model.findOneAndUpdate(query, update, options);
     } catch (err) {
-      delete update.$inc["entitlements.$[legacyEnt].usedQuantity"];
-      delete update.$inc["entitlements.$[legacyEnt].remainingQuantity"];
-      options.arrayFilters = options.arrayFilters.slice(0, 2);
-      result = await this.model.findOneAndUpdate(query, update, options);
+      if (shouldMirrorLegacyRoot) {
+        delete update.$inc["entitlements.$[legacyEnt].usedQuantity"];
+        delete update.$inc["entitlements.$[legacyEnt].remainingQuantity"];
+        options.arrayFilters = options.arrayFilters.slice(0, 2);
+        result = await this.model.findOneAndUpdate(query, update, options);
+      } else {
+        throw err;
+      }
     }
 
     return result;
@@ -139,12 +156,25 @@ export class SubscriptionRepository extends BaseRepository {
       query.appliedOperations = { $ne: restoreOperationId };
     }
 
+    let metaQuery = this.model
+      .findOne({ _id: subscriptionId, organizationId })
+      .select("customerId");
+    if (session) metaQuery = metaQuery.session(session);
+    const subMeta = await metaQuery.lean();
+    const shouldMirrorLegacyRoot =
+      Boolean(subMeta?.customerId) &&
+      subMeta.customerId.toString() === memberCustomerId.toString();
+
     const update = {
       $inc: {
         "members.$[mem].entitlements.$[ent].usedQuantity": -quantity,
         "members.$[mem].entitlements.$[ent].remainingQuantity": quantity,
-        "entitlements.$[legacyEnt].usedQuantity": -quantity,
-        "entitlements.$[legacyEnt].remainingQuantity": quantity,
+        ...(shouldMirrorLegacyRoot
+          ? {
+              "entitlements.$[legacyEnt].usedQuantity": -quantity,
+              "entitlements.$[legacyEnt].remainingQuantity": quantity,
+            }
+          : {}),
       },
     };
 
@@ -156,7 +186,7 @@ export class SubscriptionRepository extends BaseRepository {
       arrayFilters: [
         { "mem.customerId": memberCustomerId },
         { "ent.serviceId": serviceId },
-        { "legacyEnt.serviceId": serviceId },
+        ...(shouldMirrorLegacyRoot ? [{ "legacyEnt.serviceId": serviceId }] : []),
       ],
       returnDocument: "after",
     };
@@ -168,10 +198,14 @@ export class SubscriptionRepository extends BaseRepository {
     try {
       result = await this.model.findOneAndUpdate(query, update, options);
     } catch (err) {
-      delete update.$inc["entitlements.$[legacyEnt].usedQuantity"];
-      delete update.$inc["entitlements.$[legacyEnt].remainingQuantity"];
-      options.arrayFilters = options.arrayFilters.slice(0, 2);
-      result = await this.model.findOneAndUpdate(query, update, options);
+      if (shouldMirrorLegacyRoot) {
+        delete update.$inc["entitlements.$[legacyEnt].usedQuantity"];
+        delete update.$inc["entitlements.$[legacyEnt].remainingQuantity"];
+        options.arrayFilters = options.arrayFilters.slice(0, 2);
+        result = await this.model.findOneAndUpdate(query, update, options);
+      } else {
+        throw err;
+      }
     }
 
     return result;

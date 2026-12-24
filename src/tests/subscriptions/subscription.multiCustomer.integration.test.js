@@ -1273,4 +1273,102 @@ describe("Multi-Customer Subscriptions, Member Isolation & Exact Idempotency Tes
       expect(untouched.members[0].entitlements[0].remainingQuantity).toBe(1);
     });
   });
+
+  describe("Regression: Multi-Member Isolation Against Legacy Root Entitlements Mirror", () => {
+    it("does not corrupt payer balance when a non-payer member redeems a service", async () => {
+      const sub = await Subscription.create({
+        organizationId: org._id,
+        payerCustomerId: customerPayer._id,
+        customerId: customerPayer._id,
+        subscriptionCode: `SUB-ISO-MIRROR-${Date.now()}`,
+        price: 5000,
+        status: "pending_payment",
+        startDate: new Date("2026-01-01"),
+        endDate: new Date("2027-12-31"),
+        entitlements: [
+          {
+            serviceId: serviceHairCut._id,
+            serviceName: "Signature Haircut",
+            totalQuantity: 3,
+            usedQuantity: 0,
+            remainingQuantity: 3,
+          },
+        ],
+        members: [
+          {
+            customerId: customerPayer._id,
+            status: "pending_payment",
+            entitlements: [
+              {
+                serviceId: serviceHairCut._id,
+                serviceName: "Signature Haircut",
+                totalQuantity: 3,
+                usedQuantity: 0,
+                remainingQuantity: 3,
+              },
+            ],
+          },
+          {
+            customerId: customerMemberB._id,
+            status: "pending_payment",
+            entitlements: [
+              {
+                serviceId: serviceHairCut._id,
+                serviceName: "Signature Haircut",
+                totalQuantity: 3,
+                usedQuantity: 0,
+                remainingQuantity: 3,
+              },
+            ],
+          },
+        ],
+      });
+
+      const { SubscriptionRepository } = await import(
+        "../../repositories/subscriptions/subscription.repository.js"
+      );
+      const repo = new SubscriptionRepository();
+
+      // Non-payer Member B redeems 1 haircut (also verifies pending_payment redemption works)
+      const afterDec = await repo.atomicDecrementMemberEntitlement(
+        sub._id,
+        org._id,
+        customerMemberB._id,
+        serviceHairCut._id,
+        1,
+      );
+      expect(afterDec).not.toBeNull();
+
+      // Reload via Mongoose (triggers post("init") hook)
+      const reloaded = await Subscription.findById(sub._id);
+      const payerAfterDec = reloaded.members.find(
+        (m) => m.customerId.toString() === customerPayer._id.toString(),
+      );
+      const memberBAfterDec = reloaded.members.find(
+        (m) => m.customerId.toString() === customerMemberB._id.toString(),
+      );
+      expect(payerAfterDec.entitlements[0].remainingQuantity).toBe(3);
+      expect(payerAfterDec.entitlements[0].usedQuantity).toBe(0);
+      expect(memberBAfterDec.entitlements[0].remainingQuantity).toBe(2);
+      expect(memberBAfterDec.entitlements[0].usedQuantity).toBe(1);
+
+      // Restore Member B's haircut and verify Payer stays at 3
+      await repo.atomicRestoreMemberEntitlement(
+        sub._id,
+        org._id,
+        customerMemberB._id,
+        serviceHairCut._id,
+        1,
+      );
+      const reloadedAfterRestore = await Subscription.findById(sub._id);
+      const payerAfterRestore = reloadedAfterRestore.members.find(
+        (m) => m.customerId.toString() === customerPayer._id.toString(),
+      );
+      const memberBAfterRestore = reloadedAfterRestore.members.find(
+        (m) => m.customerId.toString() === customerMemberB._id.toString(),
+      );
+      expect(payerAfterRestore.entitlements[0].remainingQuantity).toBe(3);
+      expect(memberBAfterRestore.entitlements[0].remainingQuantity).toBe(3);
+    });
+  });
 });

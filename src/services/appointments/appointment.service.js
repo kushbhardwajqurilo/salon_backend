@@ -1020,52 +1020,64 @@ export class AppointmentService {
       status: { $in: ["active", "pending_payment"] },
       isDeleted: false,
       endDate: { $gte: now },
-      $or: [
-        // Case A: Root/Payer subscription (genuine legacy single-customer where members field is undefined)
+      cancellationStatus: { $ne: "in_progress" },
+      $and: [
         {
-          customerId: customerObjId,
-          members: { $exists: false },
-          entitlements: {
-            $elemMatch: {
-              serviceId: serviceObjId,
-              remainingQuantity: { $gte: 1 },
-            },
-          },
-          $and: [
-            {
-              $or: [
-                { permittedBranchIds: { $exists: false } },
-                { permittedBranchIds: { $size: 0 } },
-                { permittedBranchIds: branchObjId },
-              ],
-            },
+          $or: [
+            { startDate: { $exists: false } },
+            { startDate: null },
+            { startDate: { $lte: now } },
           ],
         },
-        // Case B: Multi-member beneficiary entitlement
         {
-          members: {
-            $elemMatch: {
+          $or: [
+            // Case A: Root/Payer subscription (genuine legacy single-customer where members field is undefined)
+            {
               customerId: customerObjId,
-              status: { $in: ["active", "pending_payment"] },
+              members: { $exists: false },
               entitlements: {
                 $elemMatch: {
                   serviceId: serviceObjId,
                   remainingQuantity: { $gte: 1 },
                 },
               },
-              $or: [
-                { permittedBranchIds: { $exists: false } },
-                { permittedBranchIds: { $size: 0 } },
-                { permittedBranchIds: branchObjId },
+              $and: [
+                {
+                  $or: [
+                    { permittedBranchIds: { $exists: false } },
+                    { permittedBranchIds: { $size: 0 } },
+                    { permittedBranchIds: branchObjId },
+                  ],
+                },
               ],
             },
-          },
-          $and: [
+            // Case B: Multi-member beneficiary entitlement
             {
-              $or: [
-                { permittedBranchIds: { $exists: false } },
-                { permittedBranchIds: { $size: 0 } },
-                { permittedBranchIds: branchObjId },
+              members: {
+                $elemMatch: {
+                  customerId: customerObjId,
+                  status: { $in: ["active", "pending_payment"] },
+                  entitlements: {
+                    $elemMatch: {
+                      serviceId: serviceObjId,
+                      remainingQuantity: { $gte: 1 },
+                    },
+                  },
+                  $or: [
+                    { permittedBranchIds: { $exists: false } },
+                    { permittedBranchIds: { $size: 0 } },
+                    { permittedBranchIds: branchObjId },
+                  ],
+                },
+              },
+              $and: [
+                {
+                  $or: [
+                    { permittedBranchIds: { $exists: false } },
+                    { permittedBranchIds: { $size: 0 } },
+                    { permittedBranchIds: branchObjId },
+                  ],
+                },
               ],
             },
           ],
@@ -3836,13 +3848,20 @@ export class AppointmentService {
                       },
                     },
                   };
+                  const shouldMirrorLegacyRoot =
+                    Boolean(subDoc.customerId) &&
+                    subDoc.customerId.toString() === customer._id.toString();
                   const memberUpdate = {
                     $inc: {
                       "members.$[mem].entitlements.$[ent].usedQuantity": 1,
                       "members.$[mem].entitlements.$[ent].remainingQuantity":
                         -1,
-                      "entitlements.$[legacyEnt].usedQuantity": 1,
-                      "entitlements.$[legacyEnt].remainingQuantity": -1,
+                      ...(shouldMirrorLegacyRoot
+                        ? {
+                            "entitlements.$[legacyEnt].usedQuantity": 1,
+                            "entitlements.$[legacyEnt].remainingQuantity": -1,
+                          }
+                        : {}),
                     },
                     $push: {
                       appliedOperations: decOpId,
@@ -3858,7 +3877,9 @@ export class AppointmentService {
                         "ent.serviceId": sId,
                         "ent.remainingQuantity": { $gte: 1 },
                       },
-                      { "legacyEnt.serviceId": sId },
+                      ...(shouldMirrorLegacyRoot
+                        ? [{ "legacyEnt.serviceId": sId }]
+                        : []),
                     ],
                     returnDocument: "after",
                   };
@@ -3870,25 +3891,33 @@ export class AppointmentService {
                       memberOptions,
                     );
                   } catch (err) {
-                    delete memberUpdate.$inc[
-                      "entitlements.$[legacyEnt].usedQuantity"
-                    ];
-                    delete memberUpdate.$inc[
-                      "entitlements.$[legacyEnt].remainingQuantity"
-                    ];
-                    memberOptions.arrayFilters =
-                      memberOptions.arrayFilters.slice(0, 2);
-                    updatedSub = await Subscription.findOneAndUpdate(
-                      memberFilter,
-                      memberUpdate,
-                      memberOptions,
-                    );
+                    if (shouldMirrorLegacyRoot) {
+                      delete memberUpdate.$inc[
+                        "entitlements.$[legacyEnt].usedQuantity"
+                      ];
+                      delete memberUpdate.$inc[
+                        "entitlements.$[legacyEnt].remainingQuantity"
+                      ];
+                      memberOptions.arrayFilters =
+                        memberOptions.arrayFilters.slice(0, 2);
+                      updatedSub = await Subscription.findOneAndUpdate(
+                        memberFilter,
+                        memberUpdate,
+                        memberOptions,
+                      );
+                    } else {
+                      throw err;
+                    }
                   }
                 }
               }
 
-              if (!updatedSub) {
-                // Fallback to legacy single-customer document update
+              const hasMembersArray =
+                subDoc &&
+                Array.isArray(subDoc.members) &&
+                subDoc.members.length > 0;
+              if (!updatedSub && !hasMembersArray) {
+                // Fallback only for genuine legacy single-customer documents without members[]
                 const legacyQuery = {
                   _id: subId,
                   organizationId,

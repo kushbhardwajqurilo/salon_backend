@@ -947,6 +947,24 @@ export class BillingService {
 
       const matchedWaivedLines = [];
 
+      const planServiceIds = (plan.entitlements || [])
+        .map((e) => e.serviceId)
+        .filter(Boolean);
+      const serviceNameById = new Map();
+      if (planServiceIds.length > 0) {
+        let svcQuery = Service.find({
+          _id: { $in: planServiceIds },
+          organizationId,
+        }).select("name");
+        if (session) svcQuery = svcQuery.session(session);
+        const svcDocs = await svcQuery.lean();
+        for (const sd of svcDocs) {
+          if (sd?._id && sd?.name) {
+            serviceNameById.set(sd._id.toString(), sd.name);
+          }
+        }
+      }
+
       const memberEntitlements = (plan.entitlements || []).map((e) => {
         let used = 0;
         const matchingWaived = waivedServiceLines.filter(
@@ -966,7 +984,10 @@ export class BillingService {
         }
         return {
           serviceId: e.serviceId,
-          serviceName: `Service entitlement`,
+          serviceName:
+            serviceNameById.get(e.serviceId.toString()) ||
+            matchingWaived[0]?.name ||
+            "Service entitlement",
           totalQuantity: e.quantity,
           usedQuantity: used,
           remainingQuantity: Math.max(0, e.quantity - used),
@@ -1143,12 +1164,18 @@ export class BillingService {
           if (member.status === "exhausted") {
             member.status = "active";
           }
-          const rootEnt = (targetSub.entitlements || []).find(
-            (e) =>
-              e.serviceId &&
-              e.serviceId.toString() === usage.serviceId.toString(),
-          );
-          restoreEntitlement(rootEnt);
+          // Only mirror restoration onto root entitlements when restoring the primary customer
+          const isPrimaryCustomer =
+            Boolean(targetSub.customerId) &&
+            usage.customerId?.toString() === targetSub.customerId.toString();
+          if (isPrimaryCustomer) {
+            const rootEnt = (targetSub.entitlements || []).find(
+              (e) =>
+                e.serviceId &&
+                e.serviceId.toString() === usage.serviceId.toString(),
+            );
+            restoreEntitlement(rootEnt);
+          }
         } else {
           const rootEnt = (targetSub.entitlements || []).find(
             (e) =>
@@ -2501,14 +2528,16 @@ export class BillingService {
     // 3. Process In-Cart Subscription Plans (Upsell or direct sale)
     // Combine subscriptionLines array and legacy subscriptionId if passed
     const normalizedSubPlanInputs = [...subscriptionLines];
+    const processedExistingSubIds = new Set();
     if (subscriptionId) {
-      // Legacy subscription record lookup
+      // Legacy single subscription record lookup
       const existingSub = await Subscription.findOne({
         _id: subscriptionId,
         organizationId,
         isDeleted: false,
       }).session(session);
       if (existingSub) {
+        processedExistingSubIds.add(existingSub._id.toString());
         invoiceLines.push({
           lineType: "subscription",
           subscriptionId: existingSub._id,
@@ -2527,6 +2556,47 @@ export class BillingService {
     }
 
     for (const subInput of normalizedSubPlanInputs) {
+      if (subInput.subscriptionId) {
+        const subIdStr = subInput.subscriptionId.toString();
+        if (processedExistingSubIds.has(subIdStr)) {
+          continue;
+        }
+        const existingSub = await Subscription.findOne({
+          _id: subInput.subscriptionId,
+          organizationId,
+          isDeleted: false,
+        }).session(session);
+        if (existingSub) {
+          processedExistingSubIds.add(existingSub._id.toString());
+          const soldBy = subInput.soldByStaffId
+            ? await resolveStaffAttribution(
+                subInput.soldByStaffId,
+                organizationId,
+                branchId,
+                session,
+              )
+            : existingSub.attribution?.soldBy || null;
+          invoiceLines.push({
+            lineType: "subscription",
+            subscriptionId: existingSub._id,
+            attribution: {
+              ...(existingSub.attribution || {}),
+              ...(soldBy ? { soldBy } : {}),
+            },
+            name: `Subscription: ${existingSub.subscriptionCode}`,
+            duration: 0,
+            quantity: 1,
+            unitPrice: Number(existingSub.price),
+            lineTotal: Number(existingSub.price),
+            isCoveredBySubscription: false,
+            subscriptionCoveredAmount: 0,
+            discountAmount: 0,
+            customerPayable: Number(existingSub.price),
+          });
+        }
+        continue;
+      }
+
       const plan = await SubscriptionPlan.findOne({
         _id: subInput.planId,
         organizationId,
@@ -3153,14 +3223,90 @@ export class BillingService {
           }
         } else if (
           !s.subscriptionOptOut &&
-          newSubscriptionEntitlements.has(s.serviceId?.toString())
+          s.serviceType !== "custom" &&
+          s.serviceId
         ) {
-          // Same-appointment subscription upsell coverage!
           const sId = s.serviceId.toString();
-          const remainingInCartEnt = newSubscriptionEntitlements.get(sId);
-          if (remainingInCartEnt > 0) {
+          const aptCustomerIdStr = appointment.customerId.toString();
+
+          // Auto-match an existing active/pending_payment subscription (payer or member)
+          // when the appointment line was not explicitly opted out or pre-linked.
+          let matchedExistingSub = null;
+          for (const sub of customerActiveSubs) {
+            if (sub.cancellationStatus === "in_progress") continue;
+            const isWithinDates =
+              (!sub.startDate || new Date(sub.startDate) <= now) &&
+              (!sub.endDate || new Date(sub.endDate) >= now);
+            if (!isWithinDates) continue;
+
+            const hasMembers =
+              Array.isArray(sub.members) && sub.members.length > 0;
+            let member = null;
+            let isCustomerEnrolled = false;
+            if (hasMembers) {
+              member = sub.members.find(
+                (m) => m.customerId.toString() === aptCustomerIdStr,
+              );
+              isCustomerEnrolled =
+                Boolean(member) &&
+                ["active", "pending_payment"].includes(member.status);
+            } else {
+              isCustomerEnrolled =
+                sub.customerId.toString() === aptCustomerIdStr;
+            }
+            if (!isCustomerEnrolled) continue;
+
+            const subBranches = Array.isArray(sub.permittedBranchIds)
+              ? sub.permittedBranchIds
+              : [];
+            const memberBranches =
+              member && Array.isArray(member.permittedBranchIds)
+                ? member.permittedBranchIds
+                : [];
+            if (
+              subBranches.length > 0 &&
+              !subBranches.some((b) => b.toString() === branchIdStr)
+            ) {
+              continue;
+            }
+            if (
+              memberBranches.length > 0 &&
+              !memberBranches.some((b) => b.toString() === branchIdStr)
+            ) {
+              continue;
+            }
+
+            const entitlementsList = hasMembers
+              ? member.entitlements
+              : sub.entitlements;
+            const entitlement = (entitlementsList || []).find(
+              (e) => e.serviceId && e.serviceId.toString() === sId,
+            );
+            if (entitlement && (entitlement.remainingQuantity || 0) > 0) {
+              const allocKey = `${sub._id.toString()}_${sId}`;
+              const currentlyAllocated =
+                allocatedEntitlementCounts.get(allocKey) || 0;
+              if (currentlyAllocated < entitlement.remainingQuantity) {
+                matchedExistingSub = sub;
+                allocatedEntitlementCounts.set(
+                  allocKey,
+                  currentlyAllocated + 1,
+                );
+                break;
+              }
+            }
+          }
+
+          if (matchedExistingSub) {
             isCovered = true;
-            newSubscriptionEntitlements.set(sId, remainingInCartEnt - 1);
+            appliedSubscriptionId = matchedExistingSub._id;
+          } else if (newSubscriptionEntitlements.has(sId)) {
+            // Same-appointment subscription upsell coverage!
+            const remainingInCartEnt = newSubscriptionEntitlements.get(sId);
+            if (remainingInCartEnt > 0) {
+              isCovered = true;
+              newSubscriptionEntitlements.set(sId, remainingInCartEnt - 1);
+            }
           }
         }
 
@@ -8789,7 +8935,10 @@ export class BillingService {
 
         // Priority 1: Check remaining active/redeemable Subscriptions
         let appliedSub = null;
+        const targetCustomerIdStr = String(targetCustomerId);
         for (const sub of activeSubs) {
+          if (sub.cancellationStatus === "in_progress") continue;
+          if (sub.startDate && new Date(sub.startDate) > now) continue;
           if (
             Array.isArray(sub.permittedBranchIds) &&
             sub.permittedBranchIds.length > 0 &&
@@ -8798,7 +8947,38 @@ export class BillingService {
           ) {
             continue;
           }
-          const ent = (sub.entitlements || []).find(
+
+          const hasMembers =
+            Array.isArray(sub.members) && sub.members.length > 0;
+          let targetMember = null;
+          if (hasMembers) {
+            targetMember = sub.members.find(
+              (m) => String(m.customerId) === targetCustomerIdStr,
+            );
+            if (
+              !targetMember ||
+              !["active", "pending_payment"].includes(targetMember.status)
+            ) {
+              continue;
+            }
+            if (
+              Array.isArray(targetMember.permittedBranchIds) &&
+              targetMember.permittedBranchIds.length > 0 &&
+              branchIdStr &&
+              !targetMember.permittedBranchIds.some(
+                (b) => String(b) === branchIdStr,
+              )
+            ) {
+              continue;
+            }
+          } else if (String(sub.customerId) !== targetCustomerIdStr) {
+            continue;
+          }
+
+          const entList = hasMembers
+            ? targetMember.entitlements
+            : sub.entitlements;
+          const ent = (entList || []).find(
             (e) =>
               !e.isDeleted &&
               String(e.serviceId) === serviceIdStr &&
