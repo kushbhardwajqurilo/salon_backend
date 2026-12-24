@@ -1128,7 +1128,8 @@ class MembershipService {
     if (membership.startDate && new Date(membership.startDate) > now) return null;
     if (membership.endDate && new Date(membership.endDate) < now) return null;
 
-    const branchIdStr = branchId ? branchId.toString() : null;
+    const rawBranchId = branchId?._id ?? branchId;
+    const branchIdStr = rawBranchId ? rawBranchId.toString() : null;
     if (
       branchIdStr &&
       Array.isArray(membership.permittedBranchIds) &&
@@ -1138,7 +1139,8 @@ class MembershipService {
       return null;
     }
 
-    const custIdStr = customerId ? customerId.toString() : null;
+    const rawCustomerId = customerId?._id ?? customerId;
+    const custIdStr = rawCustomerId ? rawCustomerId.toString() : null;
     if (Array.isArray(membership.members) && membership.members.length > 0) {
       const memberEntry = membership.members.find(
         (m) => m.customerId && m.customerId.toString() === custIdStr,
@@ -1181,19 +1183,24 @@ class MembershipService {
     organizationId,
     session = null,
   ) {
+    const resolvedCustomerId = customerId?._id ?? customerId;
+    const resolvedBranchId = branchId?._id ?? branchId;
     const now = new Date();
     const andConditions = [
       {
-        $or: [{ customerId }, { "members.customerId": customerId }],
+        $or: [
+          { customerId: resolvedCustomerId },
+          { "members.customerId": resolvedCustomerId },
+        ],
       },
     ];
 
-    if (branchId) {
+    if (resolvedBranchId) {
       andConditions.push({
         $or: [
           { permittedBranchIds: { $exists: false } },
           { permittedBranchIds: { $size: 0 } },
-          { permittedBranchIds: branchId },
+          { permittedBranchIds: resolvedBranchId },
         ],
       });
     }

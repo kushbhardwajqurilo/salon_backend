@@ -4580,8 +4580,8 @@ export class AppointmentService {
       normalizedServiceInputs,
       existingServices,
       dbServices,
-      customerId: appointment.customerId,
-      branchId,
+      customerId: appointment.customerId?._id || appointment.customerId,
+      branchId: branchId?._id || branchId,
       organizationId,
     });
 
