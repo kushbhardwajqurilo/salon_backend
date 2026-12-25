@@ -7,6 +7,36 @@ dotenv.config();
 
 const uri = process.env.MONGO_URI || 'mongodb+srv://kushbhardwaj8800:g38VQcYIESBTWQRR@kushcluster.hinejtf.mongodb.net/?retryWrites=false';
 
+const TEST_DB_PREFIXES = [
+  's_erp_test_',
+  'incentives_test_',
+  'holiday_month_sim_',
+];
+
+const EXACT_TEST_DBS = new Set([
+  'salon_erp_billing_test',
+]);
+
+const PROTECTED_DBS = new Set(['admin', 'local', 'config', 'saloon_erp_test']);
+
+try {
+  const parsedUri = new URL(uri.replace(/^mongodb\+srv:\/\//, 'https://').replace(/^mongodb:\/\//, 'http://'));
+  const activeDb = decodeURIComponent(parsedUri.pathname.replace(/^\//, ''));
+  if (activeDb) PROTECTED_DBS.add(activeDb);
+} catch {
+  // Ignore URL parse errors; static PROTECTED_DBS still applies
+}
+
+const isDryRun = process.argv.includes('--dry-run');
+
+function isEphemeralTestDb(name) {
+  if (PROTECTED_DBS.has(name)) return false;
+  return (
+    EXACT_TEST_DBS.has(name) ||
+    TEST_DB_PREFIXES.some((prefix) => name.startsWith(prefix))
+  );
+}
+
 async function cleanupTestDatabases() {
   try {
     console.log('Connecting to MongoDB Atlas cluster...');
@@ -16,23 +46,33 @@ async function cleanupTestDatabases() {
     const admin = mongoose.connection.db.admin();
     const dbsInfo = await admin.listDatabases();
 
-    console.log('\n--- Scanning for ephemeral test databases (matching ^s_erp_test_) ---');
+    console.log(
+      `\n--- Scanning for ephemeral test databases (${isDryRun ? 'DRY RUN' : 'DELETE MODE'}) ---`
+    );
     let droppedCount = 0;
     let freedCollections = 0;
 
     for (const dbInfo of dbsInfo.databases) {
-      if (dbInfo.name.startsWith('s_erp_test_')) {
+      if (isEphemeralTestDb(dbInfo.name)) {
         const db = mongoose.connection.client.db(dbInfo.name);
         const cols = await db.listCollections().toArray();
-        console.log(`Dropping test database: ${dbInfo.name} (${cols.length} collections)...`);
-        await db.dropDatabase();
+        if (isDryRun) {
+          console.log(`[DRY RUN] Would drop: ${dbInfo.name} (${cols.length} collections)`);
+        } else {
+          console.log(`Dropping test database: ${dbInfo.name} (${cols.length} collections)...`);
+          await db.dropDatabase();
+        }
         droppedCount++;
         freedCollections += cols.length;
       }
     }
 
-    console.log(`\nSuccessfully dropped ${droppedCount} test databases.`);
-    console.log(`Freed ${freedCollections} collections!`);
+    if (isDryRun) {
+      console.log(`\n[DRY RUN] Would drop ${droppedCount} test databases and free ${freedCollections} collections.`);
+    } else {
+      console.log(`\nSuccessfully dropped ${droppedCount} test databases.`);
+      console.log(`Freed ${freedCollections} collections!`);
+    }
 
     // Verify current state
     const afterDbs = await admin.listDatabases();

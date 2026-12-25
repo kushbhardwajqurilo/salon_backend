@@ -10,6 +10,8 @@ import { sendResponse } from "../../utils/response.js";
 import { asyncHandler, AppError } from "../../utils/errors.js";
 import { AuditLogService } from "../../services/audit/auditLog.service.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
+import { SettingsResolverService } from "../../services/settings/settingsResolver.service.js";
+import { resolveEffectiveWeeklySchedule, ROSTER_SOURCES } from "../../utils/effectiveRoster.js";
 
 const auditLogService = new AuditLogService();
 
@@ -222,9 +224,52 @@ export const getCalendarAvailability = asyncHandler(async (req, res) => {
   return sendResponse(res, 200, "Calendar staff availability retrieved", result);
 });
 
+const resolveBranchRosterContext = async (organizationId, branchId) => {
+  const branch = await Branch.findOne({ _id: branchId, organizationId }).lean();
+  if (!branch) {
+    throw new AppError("Branch not found", 404);
+  }
+  const settingsResolver = new SettingsResolverService();
+  let effectiveSettings = null;
+  try {
+    effectiveSettings = await settingsResolver.resolveEffectiveSettings(
+      organizationId,
+      branchId,
+    );
+  } catch {
+    effectiveSettings = null;
+  }
+  const weeklyOffMeta = effectiveSettings?.leaves?.weeklyOffDays;
+  return {
+    branch,
+    weeklyOffDays: weeklyOffMeta?.value ?? null,
+    isExplicitWeeklyOffSource:
+      Boolean(weeklyOffMeta?.source) &&
+      weeklyOffMeta.source !== "system_default",
+  };
+};
+
+const buildRosterResponsePayload = ({ roster, branchContext }) => {
+  const resolved = resolveEffectiveWeeklySchedule({
+    roster: roster || null,
+    branchOperatingHours: branchContext.branch?.operatingHours || null,
+    weeklyOffDays: branchContext.weeklyOffDays,
+    isExplicitWeeklyOffSource: branchContext.isExplicitWeeklyOffSource,
+  });
+
+  return {
+    roster: roster || null,
+    isCustomRoster: resolved.isCustomRoster,
+    source: resolved.source,
+    branchHoursConfigured: resolved.branchHoursConfigured,
+    effectiveWeeklySchedule: resolved.effectiveWeeklySchedule,
+    branchDefaultSchedule: resolved.branchDefaultSchedule,
+  };
+};
+
 /**
  * GET /api/v1/staff/:id/roster
- * Retrieve a staff member's active roster/shift schedule
+ * Retrieve a staff member's effective roster (custom override or inherited branch hours)
  */
 export const getStaffRoster = asyncHandler(async (req, res) => {
   const { id: staffId } = req.params;
@@ -238,19 +283,25 @@ export const getStaffRoster = asyncHandler(async (req, res) => {
     throw new AppError("Branch ID is required to retrieve roster", 400);
   }
 
-  const roster = await StaffRoster.findOne({
-    organizationId: req.organizationId,
-    staffId,
-    branchId,
-    isActive: true,
-  }).lean();
+  const [roster, branchContext] = await Promise.all([
+    StaffRoster.findOne({
+      organizationId: req.organizationId,
+      staffId,
+      branchId,
+      isActive: true,
+    }).lean(),
+    resolveBranchRosterContext(req.organizationId, branchId),
+  ]);
 
-  return sendResponse(
-    res,
-    200,
-    roster ? "Staff roster retrieved" : "No roster configured (using branch hours)",
-    roster || null,
-  );
+  const payload = buildRosterResponsePayload({ roster, branchContext });
+  const message =
+    payload.source === ROSTER_SOURCES.CUSTOM_ROSTER
+      ? "Staff custom roster retrieved"
+      : payload.source === ROSTER_SOURCES.BRANCH_HOURS
+        ? "No custom roster configured (inheriting branch operating hours)"
+        : "No custom roster or branch operating hours configured";
+
+  return sendResponse(res, 200, message, payload);
 });
 
 /**
@@ -271,6 +322,15 @@ export const updateStaffRoster = asyncHandler(async (req, res) => {
     throw new AppError("Staff member not found", 404);
   }
 
+  // Verify branch exists in org
+  const branch = await Branch.findOne({
+    _id: branchId,
+    organizationId: req.organizationId,
+  }).lean();
+  if (!branch) {
+    throw new AppError("Branch not found", 404);
+  }
+
   // Verify staff assigned to branch
   const staffBranch = await StaffBranch.findOne({
     organizationId: req.organizationId,
@@ -282,6 +342,26 @@ export const updateStaffRoster = asyncHandler(async (req, res) => {
     throw new AppError("Staff member is not assigned to this branch", 400);
   }
 
+  const setFields = {
+    ...(weeklySchedule !== undefined ? { weeklySchedule } : {}),
+    ...(overrides !== undefined ? { overrides } : {}),
+    ...(effectiveFrom ? { effectiveFrom: new Date(effectiveFrom) } : {}),
+    ...(effectiveTo !== undefined ? { effectiveTo: effectiveTo ? new Date(effectiveTo) : null } : {}),
+  };
+
+  const setOnInsertFields = {
+    organizationId: req.organizationId,
+    staffId,
+    branchId,
+    isActive: true,
+  };
+
+  // On initial insert without weeklySchedule (e.g. override-only update), store []
+  // so the employee continues inheriting live branch hours for weekly days.
+  if (weeklySchedule === undefined) {
+    setOnInsertFields.weeklySchedule = [];
+  }
+
   const roster = await StaffRoster.findOneAndUpdate(
     {
       organizationId: req.organizationId,
@@ -290,18 +370,8 @@ export const updateStaffRoster = asyncHandler(async (req, res) => {
       isActive: true,
     },
     {
-      $set: {
-        ...(weeklySchedule ? { weeklySchedule } : {}),
-        ...(overrides ? { overrides } : {}),
-        ...(effectiveFrom ? { effectiveFrom: new Date(effectiveFrom) } : {}),
-        ...(effectiveTo !== undefined ? { effectiveTo: effectiveTo ? new Date(effectiveTo) : null } : {}),
-      },
-      $setOnInsert: {
-        organizationId: req.organizationId,
-        staffId,
-        branchId,
-        isActive: true,
-      },
+      $set: setFields,
+      $setOnInsert: setOnInsertFields,
     },
     {
       upsert: true,
@@ -326,4 +396,80 @@ export const updateStaffRoster = asyncHandler(async (req, res) => {
     .catch(() => {});
 
   return sendResponse(res, 200, "Staff roster updated successfully", roster);
+});
+
+/**
+ * DELETE /api/v1/staff/:id/roster
+ * Soft-deactivates the staff member's custom roster at a branch so they revert
+ * to dynamically inheriting the branch's operating hours from Settings.
+ */
+export const resetStaffRoster = asyncHandler(async (req, res) => {
+  const { id: staffId } = req.params;
+  const branchId =
+    req.query.branchId ||
+    req.headers["x-branch-id"] ||
+    req.headers["X-Branch-Id"] ||
+    req.branchId;
+
+  if (!branchId || branchId === "all") {
+    throw new AppError("Branch ID is required to reset roster", 400);
+  }
+
+  const staff = await Staff.findOne({
+    _id: staffId,
+    organizationId: req.organizationId,
+    isDeleted: false,
+  });
+  if (!staff) {
+    throw new AppError("Staff member not found", 404);
+  }
+
+  const branchContext = await resolveBranchRosterContext(
+    req.organizationId,
+    branchId,
+  );
+
+  const deactivated = await StaffRoster.findOneAndUpdate(
+    {
+      organizationId: req.organizationId,
+      staffId,
+      branchId,
+      isActive: true,
+    },
+    {
+      $set: { isActive: false },
+    },
+    { returnDocument: "after" },
+  ).lean();
+
+  if (deactivated) {
+    void auditLogService
+      .createAuditLog(
+        {
+          action: AUDIT_ACTIONS.STAFF_UPDATED,
+          entityType: "StaffRoster",
+          entityId: staffId,
+          branchId,
+          description: `Reset custom roster for staff ${staffId} to branch operating hours`,
+          metadata: {
+            rosterResetToBranchDefault: true,
+            deactivatedRosterId: deactivated._id?.toString(),
+            branchId,
+          },
+        },
+        req.organizationId,
+        req.user.id,
+      )
+      .catch(() => {});
+  }
+
+  const payload = buildRosterResponsePayload({ roster: null, branchContext });
+  return sendResponse(
+    res,
+    200,
+    deactivated
+      ? "Custom roster cleared. Staff now inherits branch operating hours."
+      : "Staff is already inheriting branch operating hours.",
+    payload,
+  );
 });

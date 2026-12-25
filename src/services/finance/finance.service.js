@@ -2179,8 +2179,30 @@ export class FinanceService {
     const paymentAgg = await Payment.aggregate([
       { $match: paymentMatch },
       {
+        $lookup: {
+          from: Invoice.collection.name,
+          let: { invId: "$invoiceId" },
+          pipeline: [
+            { $match: { $expr: { $eq: ["$_id", "$$invId"] } } },
+            { $project: { _id: 0, status: 1, isDeleted: 1 } },
+          ],
+          as: "invoice",
+        },
+      },
+      {
+        $unwind: {
+          path: "$invoice",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
         $group: {
-          _id: { type: "$type", method: "$method" },
+          _id: {
+            type: "$type",
+            method: "$method",
+            invoiceStatus: "$invoice.status",
+            invoiceIsDeleted: "$invoice.isDeleted",
+          },
           totalPaise: {
             $sum: { $round: [{ $multiply: [{ $abs: "$amount" }, 100] }, 0] },
           },
@@ -2189,17 +2211,23 @@ export class FinanceService {
       },
     ]);
 
-    let refundPaise = 0;
+    // Separate P&L (accrual-matched) refunds from cash-basis drawer refunds:
+    // - revenueRefundPaise: only refunds on finalized, non-deleted invoices (matches grossRevenue population)
+    // - cashRefundPaise: all completed refunds in the period (matches actual cash/tender movement)
+    let revenueRefundPaise = 0;
+    let cashRefundPaise = 0;
     let collectionsPaise = 0;
     const tenders = { cash: 0, card: 0, upi: 0, other: 0 };
 
     for (const row of paymentAgg) {
-      const type = row._id.type;
-      const method = row._id.method;
+      const { type, method, invoiceStatus, invoiceIsDeleted } = row._id;
       const paise = row.totalPaise;
 
       if (type === "refund") {
-        refundPaise += paise;
+        cashRefundPaise += paise;
+        if (invoiceStatus === "finalized" && invoiceIsDeleted !== true) {
+          revenueRefundPaise += paise;
+        }
         if (method === "cash") tenders.cash -= paise;
         else if (method === "card") tenders.card -= paise;
         else if (method === "upi") tenders.upi -= paise;
@@ -2213,7 +2241,7 @@ export class FinanceService {
       }
     }
 
-    const netRevenuePaise = grossRevenuePaise - refundPaise;
+    const netRevenuePaise = grossRevenuePaise - revenueRefundPaise;
 
     // -------------------------------------------------------------
     // 3. Approved Operating Overhead (Expenses)
@@ -2435,7 +2463,7 @@ export class FinanceService {
       costCoverageNotice,
       isCogsFullyValued,
       grossRevenue: grossRevenuePaise / 100,
-      refunds: refundPaise / 100,
+      refunds: revenueRefundPaise / 100,
       netRevenue: netRevenuePaise / 100,
       invoiceCount,
       revenueStreams: {
@@ -2450,7 +2478,8 @@ export class FinanceService {
         upi: tenders.upi / 100,
         other: tenders.other / 100,
         totalCollected: collectionsPaise / 100,
-        netCollections: (collectionsPaise - refundPaise) / 100,
+        totalRefunded: cashRefundPaise / 100,
+        netCollections: (collectionsPaise - cashRefundPaise) / 100,
       },
       operatingExpenses: {
         ...operatingExpenses,
@@ -3561,6 +3590,14 @@ export class FinanceService {
         reason: c.discrepancy.reason || "",
       }));
     } else if (reportType === "expense_breakdown") {
+      const branch =
+        branchId && branchId !== "all"
+          ? await Branch.findById(branchId).lean()
+          : null;
+      const timezone = branch?.timezone || "Asia/Kolkata";
+      const { startUtc } = FinanceService.getBranchDayBounds(startDate, timezone);
+      const { endUtc } = FinanceService.getBranchDayBounds(endDate, timezone);
+
       const expenses = await Expense.find({
         organizationId,
         ...(branchId && branchId !== "all"
@@ -3568,9 +3605,25 @@ export class FinanceService {
           : {}),
         approvalStatus: "approved",
         isDeleted: false,
+        $nor: [
+          {
+            sourceType: "procurement_invoice",
+            category: {
+              $in: [
+                "supplies",
+                "inventory_purchase",
+                "inventory",
+                "stock",
+                "retail_products",
+                "salon_consumables",
+              ],
+            },
+          },
+          { sourceType: "procurement_payment" },
+        ],
         expenseDate: {
-          $gte: new Date(`${startDate}T00:00:00.000Z`),
-          $lte: new Date(`${endDate}T23:59:59.999Z`),
+          $gte: startUtc,
+          $lte: endUtc,
         },
       })
         .populate("branchId", "name")

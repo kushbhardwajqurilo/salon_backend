@@ -12,6 +12,7 @@
     "seed:services": "node src/seed/serviceSeed.js",
     "seed:customers": "node src/seed/customerSeed.js",
     "seed:staff": "node src/seed/staffSeed.js",
+    "seed:leave-policies": "node src/seed/leavePolicySeed.js",
     "permissions:sync": "node src/scripts/syncPermissions.js",
     "customers:migrate": "node src/scripts/migrateCustomers.js",
     "users:migrate-usernames": "node src/scripts/migrateUsernames.js",

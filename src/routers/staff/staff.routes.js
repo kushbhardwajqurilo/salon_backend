@@ -15,8 +15,12 @@ import {
 import {
   getStaffRoster,
   updateStaffRoster,
+  resetStaffRoster,
 } from "../../controllers/availability/staffAvailability.controller.js";
-import { updateStaffRosterSchema } from "../../validation/availability/staffAvailability.validation.js";
+import {
+  updateStaffRosterSchema,
+  resetStaffRosterSchema,
+} from "../../validation/availability/staffAvailability.validation.js";
 
 const router = express.Router();
 
@@ -167,6 +171,15 @@ router.put(
   authorize("employees.update"),
   validate(updateStaffRosterSchema),
   updateStaffRoster
+);
+
+router.delete(
+  "/:id/roster",
+  authenticate,
+  requireOrganizationScope,
+  authorize("employees.update"),
+  validate(resetStaffRosterSchema),
+  resetStaffRoster
 );
 
 export default router;

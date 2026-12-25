@@ -23,10 +23,12 @@ import { Staff } from "../models/staff/staff.model.js";
 import { Leave } from "../models/leaves/leave.model.js";
 import { Attendance } from "../models/attendance/attendance.model.js";
 import { AuditLog } from "../models/audit/auditLog.model.js";
+import { StaffRoster } from "../models/staff/staffRoster.model.js";
 import { CalendarResolverService } from "../services/holidays/calendarResolver.service.js";
 import { SettingsResolverService } from "../services/settings/settingsResolver.service.js";
 import { deriveBusinessDate } from "../services/attendance/attendance.service.js";
 import { getOperatingHoursForDay } from "../utils/operatingHours.js";
+import { resolveEffectiveScheduleForDate } from "../utils/effectiveRoster.js";
 import { logger } from "../utils/logger.js";
 
 const AUDIT_ACTION = "ATTENDANCE_AUTO_MARKED_ABSENT";
@@ -326,6 +328,52 @@ async function markStaffAbsent({
   return { marked: true, attendanceId: updated._id };
 }
 
+async function resolveStaffCutoffForDay({
+  roster = null,
+  branch = null,
+  dateStr,
+  dayIndex,
+  resolvedDay = null,
+  weeklyOffDays = null,
+  isExplicitWeeklyOffSource = false,
+  graceMinutes = 15,
+  branchFallbackCutoffMinutes = null,
+}) {
+  const effectiveSchedule = resolveEffectiveScheduleForDate({
+    roster,
+    branchOperatingHours: branch?.operatingHours || null,
+    dateStr,
+    dayOfWeek: dayIndex,
+    calendarDay: resolvedDay,
+    weeklyOffDays,
+    isExplicitWeeklyOffSource,
+  });
+
+  if (!effectiveSchedule.isWorkingDay) {
+    return { shouldEvaluate: false, cutoffMinutes: null, source: effectiveSchedule.source };
+  }
+
+  const endTimeStr = effectiveSchedule.endTime;
+  const closeMinutes = hhmmToMinutes(endTimeStr);
+  if (closeMinutes !== null) {
+    return {
+      shouldEvaluate: true,
+      cutoffMinutes: closeMinutes + graceMinutes,
+      source: effectiveSchedule.source,
+    };
+  }
+
+  if (branchFallbackCutoffMinutes !== null) {
+    return {
+      shouldEvaluate: true,
+      cutoffMinutes: branchFallbackCutoffMinutes,
+      source: effectiveSchedule.source,
+    };
+  }
+
+  return { shouldEvaluate: false, cutoffMinutes: null, source: effectiveSchedule.source };
+}
+
 async function runAutoMarkAbsentSweep() {
   logger.info("[AutoMarkAbsent] Sweep started.");
 
@@ -409,23 +457,76 @@ async function runAutoMarkAbsentSweep() {
         continue;
       }
 
-      const cutoffMoment = cutoffDateTime(attendanceDate, cutoff.cutoffMinutes);
+      const resolver = new SettingsResolverService();
+      const effectiveSettings = resolver.resolveFromDocuments({
+        organization: null,
+        orgSettings: orgSettingsDoc,
+        branch,
+        branchSettings: branchSettingsDoc,
+      });
+      const graceMinutes =
+        effectiveSettings.attendance.graceMinutes.value !== undefined
+          ? effectiveSettings.attendance.graceMinutes.value
+          : 15;
+      const weeklyOffMeta = effectiveSettings.leaves.weeklyOffDays;
+      const weeklyOffDays = weeklyOffMeta?.value ?? null;
+      const isExplicitWeeklyOffSource =
+        Boolean(weeklyOffMeta?.source) &&
+        weeklyOffMeta.source !== "system_default";
+
+      const staffIds = await getActiveStaffIds(organizationId, branchId);
+      if (staffIds.length === 0) continue;
+
+      const [withAttendance, onLeave, activeRosters] = await Promise.all([
+        getStaffWithExistingAttendance(organizationId, branchId, staffIds, attendanceDate),
+        getStaffOnApprovedLeave(organizationId, branchId, staffIds, attendanceDate),
+        StaffRoster.find({
+          organizationId,
+          branchId,
+          staffId: { $in: staffIds },
+          isActive: true,
+        }).lean(),
+      ]);
+      const rosterByStaff = new Map(
+        activeRosters.map((r) => [r.staffId.toString(), r]),
+      );
+
       const now = new Date();
-      if (now < cutoffMoment) {
+      let branchCountedAsProcessed = false;
+
+      const toMark = [];
+      for (const id of staffIds) {
+        if (withAttendance.has(id) || onLeave.has(id)) continue;
+        const staffCutoff = await resolveStaffCutoffForDay({
+          roster: rosterByStaff.get(id) || null,
+          branch,
+          dateStr: attendanceDate,
+          dayIndex,
+          resolvedDay,
+          weeklyOffDays,
+          isExplicitWeeklyOffSource,
+          graceMinutes,
+          branchFallbackCutoffMinutes: cutoff.cutoffMinutes,
+        });
+        if (!staffCutoff.shouldEvaluate || staffCutoff.cutoffMinutes === null) {
+          continue;
+        }
+        const staffCutoffMoment = cutoffDateTime(
+          attendanceDate,
+          staffCutoff.cutoffMinutes,
+        );
+        if (now < staffCutoffMoment) {
+          continue;
+        }
+        branchCountedAsProcessed = true;
+        toMark.push(id);
+      }
+
+      if (!branchCountedAsProcessed) {
         continue;
       }
 
       totalProcessed += 1;
-
-      const staffIds = await getActiveStaffIds(organizationId, branchId);
-      const [withAttendance, onLeave] = await Promise.all([
-        getStaffWithExistingAttendance(organizationId, branchId, staffIds, attendanceDate),
-        getStaffOnApprovedLeave(organizationId, branchId, staffIds, attendanceDate),
-      ]);
-
-      const toMark = staffIds.filter(
-        (id) => !withAttendance.has(id) && !onLeave.has(id),
-      );
 
       for (const staffId of toMark) {
         const result = await markStaffAbsent({
@@ -452,5 +553,6 @@ export {
   resolveBranchCalendarDay,
   isWorkingDay,
   resolveCutoffMinutes,
+  resolveStaffCutoffForDay,
   DEFAULT_INTERVAL_MS,
 };

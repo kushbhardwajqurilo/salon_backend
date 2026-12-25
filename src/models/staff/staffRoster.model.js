@@ -57,15 +57,9 @@ const staffRosterSchema = new mongoose.Schema(
     },
     weeklySchedule: {
       type: [dayScheduleSchema],
-      default: () => [
-        { dayOfWeek: 0, isWorkingDay: false, shifts: [] },
-        { dayOfWeek: 1, isWorkingDay: true, shifts: [{ startTime: "09:00", endTime: "20:00" }] },
-        { dayOfWeek: 2, isWorkingDay: true, shifts: [{ startTime: "09:00", endTime: "20:00" }] },
-        { dayOfWeek: 3, isWorkingDay: true, shifts: [{ startTime: "09:00", endTime: "20:00" }] },
-        { dayOfWeek: 4, isWorkingDay: true, shifts: [{ startTime: "09:00", endTime: "20:00" }] },
-        { dayOfWeek: 5, isWorkingDay: true, shifts: [{ startTime: "09:00", endTime: "20:00" }] },
-        { dayOfWeek: 6, isWorkingDay: true, shifts: [{ startTime: "09:00", endTime: "20:00" }] },
-      ],
+      // Empty default ensures override-only rosters continue inheriting live branch operatingHours
+      // instead of freezing a hardcoded 09:00-20:00 schedule.
+      default: () => [],
     },
     overrides: {
       type: [dateOverrideSchema],

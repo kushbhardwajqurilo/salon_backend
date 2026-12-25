@@ -50,6 +50,14 @@ const providerConfigurationSchema = new Schema(
       enum: ['idle', 'syncing', 'error', 'paused'],
       default: 'idle',
     },
+    syncLockUntil: {
+      type: Date,
+      default: null,
+    },
+    syncLockOwner: {
+      type: String,
+      default: null,
+    },
     errorMessage: {
       type: String,
     },

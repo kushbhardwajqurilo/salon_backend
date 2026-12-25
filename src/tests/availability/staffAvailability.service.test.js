@@ -1515,7 +1515,8 @@ describe("Authoritative Staff Availability Engine - 28 Production Scenarios", ()
         isActive: true,
       });
 
-      // 1. Without roster configured on past date -> review_required (missing expectation, not assumed absent)
+      // 1a. Without custom roster on a branch WITH operatingHours -> inherits branch hours,
+      //     so a past working day with no punch/leave resolves to "absent".
       let calendarData =
         await staffAvailabilityService.getStaffCalendarAvailability({
           organizationId: orgId.toString(),
@@ -1523,9 +1524,44 @@ describe("Authoritative Staff Availability Engine - 28 Production Scenarios", ()
           date: pastDateStr,
           staffId: staffD._id.toString(),
         });
-      expect(calendarData.lanes[0].attendanceDetails.status).toBe(
+      expect(calendarData.lanes[0].attendanceDetails.status).toBe("absent");
+      expect(calendarData.lanes[0].attendanceDetails.scheduleSource).toBe(
+        "branch_hours",
+      );
+
+      // 1b. Without custom roster AND without branch operatingHours -> review_required
+      const branchNoHours = await Branch.create({
+        organizationId: orgId,
+        name: `No Hours Branch ${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        timezone: "Asia/Kolkata",
+        isActive: true,
+        operatingHours: null,
+      });
+      await StaffBranch.create({
+        organizationId: orgId,
+        staffId: staffD._id,
+        branchId: branchNoHours._id,
+        isActive: true,
+      });
+      const unconfiguredCalendar =
+        await staffAvailabilityService.getStaffCalendarAvailability({
+          organizationId: orgId.toString(),
+          branchId: branchNoHours._id.toString(),
+          date: pastDateStr,
+          staffId: staffD._id.toString(),
+        });
+      expect(unconfiguredCalendar.lanes[0].attendanceDetails.status).toBe(
         "review_required",
       );
+      expect(
+        unconfiguredCalendar.lanes[0].attendanceDetails.scheduleSource,
+      ).toBe("unconfigured");
+      await StaffBranch.deleteOne({
+        organizationId: orgId,
+        staffId: staffD._id,
+        branchId: branchNoHours._id,
+      });
+      await Branch.deleteOne({ _id: branchNoHours._id });
 
       // 2. Scheduled working day with no attendance in the past -> absent
       const pastDateObj = new Date(`${pastDateStr}T12:00:00.000Z`);

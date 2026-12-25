@@ -243,7 +243,8 @@ function parseSummaryTime(value) {
 }
 
 /**
- * Fetch E-TimeOffice's documented daily IN/OUT summary for one branch-local date.
+ * Fetch E-TimeOffice's documented IN/OUT summary for a date or date range.
+ * Keeps backward compatibility with the single `date` parameter.
  */
 export async function fetchInOutPunchData({
   baseUrl,
@@ -251,11 +252,15 @@ export async function fetchInOutPunchData({
   username,
   password,
   date,
+  fromDate,
+  toDate,
 }) {
+  const startIso = fromDate || date;
+  const endIso = toDate || fromDate || date;
   const url = new URL(`${normalizeBaseUrl(baseUrl)}/DownloadInOutPunchData`);
   url.searchParams.set("Empcode", "ALL");
-  url.searchParams.set("FromDate", formatProviderDate(date));
-  url.searchParams.set("ToDate", formatProviderDate(date));
+  url.searchParams.set("FromDate", formatProviderDate(startIso));
+  url.searchParams.set("ToDate", formatProviderDate(endIso));
 
   const response = await fetch(url.toString(), {
     method: "GET",
@@ -286,22 +291,86 @@ export async function fetchInOutPunchData({
 }
 
 const inFlightBranches = new Set();
+const SYNC_LEASE_MS = 5 * 60 * 1000; // 5-minute lease auto-expires if a container crashes
+const BACKFILL_CHUNK_DAYS = 7; // Keep API responses fast and avoid provider timeouts
+
+function isValidIsoDate(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  return (
+    providerDateToIso(
+      `${value.slice(8, 10)}/${value.slice(5, 7)}/${value.slice(0, 4)}`,
+    ) === value
+  );
+}
+
+async function acquireBranchSyncLock({ organizationId, branchId, owner }) {
+  const now = new Date();
+  const leaseUntil = new Date(now.getTime() + SYNC_LEASE_MS);
+  const acquired = await ProviderConfiguration.findOneAndUpdate(
+    {
+      organizationId,
+      branchId,
+      providerName: "eTimeOffice",
+      $or: [
+        { syncLockUntil: null },
+        { syncLockUntil: { $exists: false } },
+        { syncLockUntil: { $lt: now } },
+      ],
+    },
+    {
+      $set: {
+        syncStatus: "syncing",
+        syncLockUntil: leaseUntil,
+        syncLockOwner: owner,
+        errorMessage: null,
+      },
+    },
+    { returnDocument: "after" },
+  );
+  return acquired;
+}
+
+async function releaseBranchSyncLock({ organizationId, branchId, owner, updates }) {
+  await ProviderConfiguration.findOneAndUpdate(
+    {
+      organizationId,
+      branchId,
+      providerName: "eTimeOffice",
+      $or: [{ syncLockOwner: owner }, { syncLockOwner: null }],
+    },
+    {
+      $set: {
+        ...updates,
+        syncLockUntil: null,
+        syncLockOwner: null,
+      },
+    },
+  ).catch(() => {});
+}
 
 /**
- * Sync daily attendance summaries for a single branch from E-TimeOffice.
- * Uses an in-memory per-branch lock to prevent overlapping manual/cron runs.
+ * Sync attendance summaries for a single branch from E-TimeOffice.
+ * Uses a DB-backed lease lock for deploy safety across containers/restarts,
+ * chunks date ranges to avoid API timeouts, and checkpoints after each chunk.
  */
 export async function syncETimeOfficeForBranch({
   organizationId,
   branchId,
   request = null,
+  fromDate = null,
+  toDate = null,
+  isBackfill = false,
 }) {
   const lockKey = `${organizationId}:${branchId}`;
   if (inFlightBranches.has(lockKey)) {
     return { skipped: true, reason: "Sync already in progress for this branch." };
   }
 
+  const lockOwner = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   inFlightBranches.add(lockKey);
+  let dbLockHeld = false;
   try {
     const config = await resolveETimeOfficeConfig({ organizationId, branchId });
     const branch = await Branch.findOne({
@@ -314,11 +383,35 @@ export async function syncETimeOfficeForBranch({
     if (!branch?.timezone) {
       throw new Error("Active branch with a valid timezone was not found.");
     }
+
+    const today = getLocalDate(new Date(), branch.timezone);
+    const hasCustomRange = Boolean(fromDate || toDate);
+    if (hasCustomRange) {
+      if (!isValidIsoDate(fromDate) || !isValidIsoDate(toDate)) {
+        throw new Error("Invalid date range. Use YYYY-MM-DD for both fromDate and toDate.");
+      }
+      if (fromDate > toDate) {
+        throw new Error("fromDate cannot be after toDate.");
+      }
+    }
+
     const checkpointDeviceId = `${ETIMEOFFICE_CHECKPOINT_DEVICE_PREFIX}-${branchId}`;
-    await ProviderConfiguration.findOneAndUpdate(
-      { organizationId, branchId, providerName: "eTimeOffice" },
-      { $set: { syncStatus: "syncing", errorMessage: null } },
-    );
+
+    if (config.source === "database") {
+      const locked = await acquireBranchSyncLock({
+        organizationId,
+        branchId,
+        owner: lockOwner,
+      });
+      if (!locked) {
+        return {
+          skipped: true,
+          reason: "Another instance is currently syncing this branch. Please try again shortly.",
+        };
+      }
+      dbLockHeld = true;
+    }
+
     const syncState = await ProviderSyncState.findOne({
       organizationId,
       branchId,
@@ -327,27 +420,36 @@ export async function syncETimeOfficeForBranch({
       streamIdentifier: "realtime",
     }).lean();
 
-    const today = getLocalDate(new Date(), branch.timezone);
     const savedCheckpoint = syncState?.lastSuccessfulCheckpoint;
-    const checkpointDate =
-      typeof savedCheckpoint === "string" &&
-      /^\d{4}-\d{2}-\d{2}$/.test(savedCheckpoint) &&
-      providerDateToIso(
-        `${savedCheckpoint.slice(8, 10)}/${savedCheckpoint.slice(5, 7)}/${savedCheckpoint.slice(0, 4)}`,
-      ) === savedCheckpoint &&
-      savedCheckpoint <= today
+    const validSavedCheckpoint =
+      isValidIsoDate(savedCheckpoint) && savedCheckpoint <= today
         ? savedCheckpoint
-        : `${today.slice(0, 7)}-01`;
-    let dateToSync = checkpointDate;
+        : null;
+
+    const rangeStart = hasCustomRange
+      ? fromDate
+      : validSavedCheckpoint || `${today.slice(0, 7)}-01`;
+    const rangeEnd = hasCustomRange
+      ? (toDate > today ? today : toDate)
+      : today;
+
+    let chunkStart = rangeStart;
     let ingestedCount = 0;
     let summaryRowCount = 0;
-    while (dateToSync <= today) {
+    let lastCompletedDate = validSavedCheckpoint;
+
+    const chunkDays = hasCustomRange ? BACKFILL_CHUNK_DAYS : 1;
+    while (chunkStart <= rangeEnd) {
+      const candidateChunkEnd = addCalendarDays(chunkStart, chunkDays - 1);
+      const chunkEnd = candidateChunkEnd > rangeEnd ? rangeEnd : candidateChunkEnd;
+
       const summaryRows = await fetchInOutPunchData({
         baseUrl: config.baseUrl,
         corporateId: config.corporateId,
         username: config.username,
         password: config.password,
-        date: dateToSync,
+        fromDate: chunkStart,
+        toDate: chunkEnd,
       });
       summaryRowCount += summaryRows.length;
 
@@ -355,9 +457,14 @@ export async function syncETimeOfficeForBranch({
       for (const row of summaryRows) {
         const externalEmployeeCode = String(row.Empcode || "").trim();
         const summaryDate = providerDateToIso(row.DateString);
-        if (!externalEmployeeCode || !summaryDate || summaryDate !== dateToSync) {
+        if (
+          !externalEmployeeCode ||
+          !summaryDate ||
+          summaryDate < chunkStart ||
+          summaryDate > chunkEnd
+        ) {
           throw new Error(
-            `E-TimeOffice returned an invalid daily attendance row for ${dateToSync}.`,
+            `E-TimeOffice returned an invalid daily attendance row for ${chunkStart} to ${chunkEnd}.`,
           );
         }
 
@@ -368,7 +475,7 @@ export async function syncETimeOfficeForBranch({
           const time = parseSummaryTime(row[field]);
           if (time === undefined) {
             throw new Error(
-              `E-TimeOffice returned an invalid ${field} for employee ${externalEmployeeCode} on ${dateToSync}.`,
+              `E-TimeOffice returned an invalid ${field} for employee ${externalEmployeeCode} on ${summaryDate}.`,
             );
           }
           if (!time) continue;
@@ -379,7 +486,7 @@ export async function syncETimeOfficeForBranch({
           );
           if (!punchAt) {
             throw new Error(
-              `E-TimeOffice returned an invalid ${field} for employee ${externalEmployeeCode} on ${dateToSync}.`,
+              `E-TimeOffice returned an invalid ${field} for employee ${externalEmployeeCode} on ${summaryDate}.`,
             );
           }
           const eventId = `etimeoffice-summary-${externalEmployeeCode}-${summaryDate}-${punchType}`;
@@ -394,7 +501,7 @@ export async function syncETimeOfficeForBranch({
           const existingEvent = eventsById.get(eventId);
           if (existingEvent && existingEvent.punchTime !== event.punchTime) {
             throw new Error(
-              `E-TimeOffice returned conflicting ${field} values for employee ${externalEmployeeCode} on ${dateToSync}.`,
+              `E-TimeOffice returned conflicting ${field} values for employee ${externalEmployeeCode} on ${summaryDate}.`,
             );
           }
           eventsById.set(eventId, event);
@@ -408,18 +515,55 @@ export async function syncETimeOfficeForBranch({
           branchId,
           providerName: "eTimeOffice",
           streamIdentifier: "realtime",
-          checkpoint: dateToSync,
+          checkpoint: chunkEnd,
           events,
           request: request || {
-            headers: { "x-sync-source": "attendance-sync-worker" },
+            headers: {
+              "x-sync-source": "attendance-sync-worker",
+              ...(isBackfill || hasCustomRange ? { "x-sync-mode": "backfill" } : {}),
+            },
             ip: null,
           },
         });
         ingestedCount += ingestResult?.results?.length ?? events.length;
       }
-      dateToSync = addCalendarDays(dateToSync, 1);
+
+      // Advance checkpoint per chunk (never regress checkpoint during an older backfill)
+      if (!lastCompletedDate || chunkEnd > lastCompletedDate) {
+        lastCompletedDate = chunkEnd;
+        await ProviderSyncState.findOneAndUpdate(
+          {
+            organizationId,
+            branchId,
+            provider: "eTimeOffice",
+            deviceId: checkpointDeviceId,
+            streamIdentifier: "realtime",
+          },
+          {
+            $set: {
+              lastSuccessfulCheckpoint: lastCompletedDate,
+              outcome: chunkEnd < rangeEnd ? "partial" : "completed",
+              eventCount: ingestedCount,
+              processedCount: ingestedCount,
+              syncStatus: chunkEnd < rangeEnd ? "syncing" : "idle",
+              lastAttemptedAt: new Date(),
+              lastSuccessfulAt: new Date(),
+              lastError: null,
+            },
+          },
+          {
+            upsert: true,
+            returnDocument: "after",
+            setDefaultsOnInsert: true,
+            runValidators: true,
+          },
+        );
+      }
+
+      chunkStart = addCalendarDays(chunkEnd, 1);
     }
 
+    const finalCheckpoint = lastCompletedDate || rangeEnd;
     const savedSyncState = await ProviderSyncState.findOneAndUpdate(
       {
         organizationId,
@@ -430,7 +574,7 @@ export async function syncETimeOfficeForBranch({
       },
       {
         $set: {
-          lastSuccessfulCheckpoint: today,
+          lastSuccessfulCheckpoint: finalCheckpoint,
           outcome: "completed",
           eventCount: ingestedCount,
           processedCount: ingestedCount,
@@ -451,31 +595,55 @@ export async function syncETimeOfficeForBranch({
       throw new Error("E-TimeOffice checkpoint was not durably recorded.");
     }
 
-    await ProviderConfiguration.findOneAndUpdate(
-      { organizationId, branchId, providerName: "eTimeOffice" },
-      { $set: { syncStatus: "idle", lastSync: new Date(), errorMessage: null } },
-    );
+    if (dbLockHeld) {
+      await releaseBranchSyncLock({
+        organizationId,
+        branchId,
+        owner: lockOwner,
+        updates: { syncStatus: "idle", lastSync: new Date(), errorMessage: null },
+      });
+      dbLockHeld = false;
+    } else {
+      await ProviderConfiguration.findOneAndUpdate(
+        { organizationId, branchId, providerName: "eTimeOffice" },
+        { $set: { syncStatus: "idle", lastSync: new Date(), errorMessage: null } },
+      );
+    }
 
     return {
       skipped: false,
       source: config.source,
+      isBackfill: Boolean(isBackfill || hasCustomRange),
       fetchedCount: ingestedCount,
       ingestedCount,
       summaryRowCount,
-      fromDate: checkpointDate,
-      throughDate: today,
+      fromDate: rangeStart,
+      throughDate: rangeEnd,
     };
   } catch (error) {
-    await ProviderConfiguration.findOneAndUpdate(
-      { organizationId, branchId, providerName: "eTimeOffice" },
-      {
-        $set: {
+    if (dbLockHeld) {
+      await releaseBranchSyncLock({
+        organizationId,
+        branchId,
+        owner: lockOwner,
+        updates: {
           syncStatus: "error",
           errorMessage: error.message,
           lastErrorAt: new Date(),
         },
-      },
-    ).catch(() => {});
+      });
+    } else {
+      await ProviderConfiguration.findOneAndUpdate(
+        { organizationId, branchId, providerName: "eTimeOffice" },
+        {
+          $set: {
+            syncStatus: "error",
+            errorMessage: error.message,
+            lastErrorAt: new Date(),
+          },
+        },
+      ).catch(() => {});
+    }
     throw error;
   } finally {
     inFlightBranches.delete(lockKey);

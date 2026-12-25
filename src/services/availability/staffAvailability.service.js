@@ -15,9 +15,23 @@ import { Appointment } from "../../models/appointments/appointment.model.js";
 import { Attendance } from "../../models/attendance/attendance.model.js";
 import { AttendancePunch } from "../../models/attendance/attendancePunch.model.js";
 import { AttendanceBranchConflict } from "../../models/attendance/AttendanceLeaveAppointmentConflict.model.js";
+import { Service } from "../../models/services/service.model.js";
 import { CalendarResolverService } from "../holidays/calendarResolver.service.js";
+import { SettingsResolverService } from "../settings/settingsResolver.service.js";
 import { getOperatingHoursForDay } from "../../utils/operatingHours.js";
+import {
+  doesSlotFitShifts,
+  resolveEffectiveScheduleForDate,
+  ROSTER_SOURCES,
+} from "../../utils/effectiveRoster.js";
 import { parseLocalToUTC, formatUTCToLocal } from "../../utils/date.js";
+import {
+  classifySameBranchConflict,
+  computeBlockedEndAt,
+  getEffectiveBlockedEndAt,
+  normalizeBufferMinutes,
+  resolveEffectiveAppointmentBuffer,
+} from "../../utils/appointmentBuffer.js";
 import { deriveBusinessDate } from "../attendance/attendance.service.js";
 import { AppError } from "../../utils/errors.js";
 
@@ -40,6 +54,7 @@ export const REASON_CODES = {
   APPROVED_LEAVE: "APPROVED_LEAVE",
   PARTIAL_DAY_LEAVE_CONFLICT: "PARTIAL_DAY_LEAVE_CONFLICT",
   APPOINTMENT_CONFLICT: "APPOINTMENT_CONFLICT",
+  BUFFER_CONFLICT: "BUFFER_CONFLICT",
   CROSS_BRANCH_CONFLICT: "CROSS_BRANCH_CONFLICT",
   TRAVEL_TIME_CONFLICT: "TRAVEL_TIME_CONFLICT",
   ATTENDANCE_CLOCKED_OUT: "ATTENDANCE_CLOCKED_OUT",
@@ -284,19 +299,15 @@ export class StaffAvailabilityService {
     // 5. Branch Calendar & Operating Hours Validation (via CalendarResolverService + operatingHours helper)
     const dateObj = new Date(`${dateStr}T12:00:00Z`);
     const dayOfWeek = dateObj.getUTCDay(); // 0 = Sunday
-    let calDay = null;
-    try {
-      const calendarResolver = new CalendarResolverService();
-      const cal = await calendarResolver.resolveCalendarRange({
-        organizationId,
-        branchId,
-        startDate: dateStr,
-        endDate: dateStr,
-      });
-      calDay = cal?.days?.[0] || null;
-    } catch {
-      calDay = null;
-    }
+    const {
+      calendarDay: calDay,
+      weeklyOffDays,
+      isExplicitWeeklyOffSource,
+    } = await this._resolveBranchScheduleContext(
+      organizationId,
+      branch,
+      dateStr,
+    );
 
     if (calDay && !calDay.isWorkingDay) {
       reasons.push(REASON_CODES.BRANCH_CLOSED);
@@ -318,7 +329,6 @@ export class StaffAvailabilityService {
         status = AVAILABILITY_STATUS.UNAVAILABLE;
       } else if (dayHours.isConfigured && dayHours.openTime && dayHours.closeTime) {
         const slotStartMin = timeToMinutes(localStartStr);
-        const slotEndMin = timeToMinutes(localEndStr);
         const branchOpenMin = timeToMinutes(dayHours.openTime);
         const branchCloseMin = timeToMinutes(dayHours.closeTime);
         if (!options?.allowAfterHours && (slotStartMin < branchOpenMin || slotStartMin >= branchCloseMin)) {
@@ -344,7 +354,7 @@ export class StaffAvailabilityService {
       }
     }
 
-    // 7. Staff Roster / Shift Validation
+    // 7. Staff Roster / Shift Validation (custom roster -> branch operating hours -> unconfigured)
     const roster = await safeFindOne(StaffRoster, {
       organizationId,
       branchId,
@@ -352,55 +362,44 @@ export class StaffAvailabilityService {
       isActive: true,
     });
 
-    if (!roster) {
+    const effectiveSchedule = resolveEffectiveScheduleForDate({
+      roster,
+      branchOperatingHours: branch.operatingHours || null,
+      dateStr,
+      dayOfWeek,
+      calendarDay: calDay,
+      weeklyOffDays,
+      isExplicitWeeklyOffSource,
+    });
+
+    if (effectiveSchedule.source === ROSTER_SOURCES.UNCONFIGURED) {
       warnings.push(REASON_CODES.NO_ROSTER_CONFIGURED);
       if (options.strictRoster) {
         reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
         status = AVAILABILITY_STATUS.UNAVAILABLE;
       }
-    } else {
-      // Check date override first
-      const dateOverride = (roster.overrides || []).find(
-        (o) => o.date === dateStr,
-      );
-      if (dateOverride) {
-        if (!dateOverride.isWorkingDay) {
-          reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-          status = AVAILABILITY_STATUS.UNAVAILABLE;
-        } else if (dateOverride.shifts && dateOverride.shifts.length > 0) {
-          const slotStartMin = timeToMinutes(localStartStr);
-          const slotEndMin = timeToMinutes(localEndStr);
-          const fitsInShift = dateOverride.shifts.some(
-            (shift) =>
-              slotStartMin >= timeToMinutes(shift.startTime) &&
-              slotEndMin <= timeToMinutes(shift.endTime),
-          );
-          if (!fitsInShift) {
-            reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-            status = AVAILABILITY_STATUS.UNAVAILABLE;
-          }
-        }
-      } else {
-        // Fall back to weekly schedule
-        const weeklyDay = (roster.weeklySchedule || []).find(
-          (d) => d.dayOfWeek === dayOfWeek,
-        );
-        if (!weeklyDay || !weeklyDay.isWorkingDay) {
-          reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-          status = AVAILABILITY_STATUS.UNAVAILABLE;
-        } else if (weeklyDay.shifts && weeklyDay.shifts.length > 0) {
-          const slotStartMin = timeToMinutes(localStartStr);
-          const slotEndMin = timeToMinutes(localEndStr);
-          const fitsInShift = weeklyDay.shifts.some(
-            (shift) =>
-              slotStartMin >= timeToMinutes(shift.startTime) &&
-              slotEndMin <= timeToMinutes(shift.endTime),
-          );
-          if (!fitsInShift) {
-            reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-            status = AVAILABILITY_STATUS.UNAVAILABLE;
-          }
-        }
+    } else if (!effectiveSchedule.isWorkingDay) {
+      if (
+        !effectiveSchedule.isBranchClosed ||
+        !reasons.includes(REASON_CODES.BRANCH_CLOSED)
+      ) {
+        reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
+      }
+      status = AVAILABILITY_STATUS.UNAVAILABLE;
+    } else if (effectiveSchedule.shifts.length > 0) {
+      const slotStartMin = timeToMinutes(localStartStr);
+      const slotEndMin = timeToMinutes(localEndStr);
+      const skipForAfterHours =
+        Boolean(options?.allowAfterHours) &&
+        !effectiveSchedule.isCustomRoster &&
+        (effectiveSchedule.source === ROSTER_SOURCES.BRANCH_HOURS ||
+          effectiveSchedule.source === ROSTER_SOURCES.SPECIAL_WORKING_DAY);
+      if (
+        !skipForAfterHours &&
+        !doesSlotFitShifts(slotStartMin, slotEndMin, effectiveSchedule.shifts)
+      ) {
+        reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
+        status = AVAILABILITY_STATUS.UNAVAILABLE;
       }
     }
 
@@ -476,42 +475,68 @@ export class StaffAvailabilityService {
     });
 
     const travelBufferMin =
-      options.travelBufferMinutes ||
-      branch.bufferMinutes ||
-      DEFAULT_TRAVEL_BUFFER_MINUTES;
+      options.travelBufferMinutes !== undefined &&
+      options.travelBufferMinutes !== null
+        ? normalizeBufferMinutes(options.travelBufferMinutes)
+        : DEFAULT_TRAVEL_BUFFER_MINUTES;
+
+    const candidateBufferMin = await this._resolveCandidateBufferMinutes({
+      organizationId,
+      branchId,
+      serviceIds,
+      options,
+    });
+    const candidateBlockedEndAt = computeBlockedEndAt(endAt, candidateBufferMin);
 
     for (const appt of sameDayAppointments) {
       const apptStartAt = new Date(appt.startAt);
       const apptEndAt = new Date(appt.endAt);
+      const apptBlockedEndAt = getEffectiveBlockedEndAt(appt);
       const isTargetBranch =
         appt.branchId?._id?.toString() === branchId.toString() ||
         appt.branchId?.toString() === branchId.toString();
 
-      // Check Direct Time Overlap
-      if (isIntervalOverlapping(startAt, endAt, apptStartAt, apptEndAt)) {
-        if (isTargetBranch) {
+      if (isTargetBranch) {
+        const conflictKind = classifySameBranchConflict({
+          newStartAt: startAt,
+          newEndAt: endAt,
+          newBlockedEndAt: candidateBlockedEndAt,
+          existingStartAt: apptStartAt,
+          existingEndAt: apptEndAt,
+          existingBlockedEndAt: apptBlockedEndAt,
+        });
+        if (conflictKind === "service_overlap") {
           reasons.push(REASON_CODES.APPOINTMENT_CONFLICT);
-        } else {
-          reasons.push(REASON_CODES.CROSS_BRANCH_CONFLICT);
+          status = AVAILABILITY_STATUS.UNAVAILABLE;
+          continue;
         }
+        if (conflictKind === "buffer_conflict") {
+          reasons.push(REASON_CODES.BUFFER_CONFLICT);
+          status = AVAILABILITY_STATUS.UNAVAILABLE;
+          continue;
+        }
+        continue;
+      }
+
+      // Check Direct Time Overlap for cross-branch appointments
+      if (isIntervalOverlapping(startAt, endAt, apptStartAt, apptEndAt)) {
+        reasons.push(REASON_CODES.CROSS_BRANCH_CONFLICT);
         status = AVAILABILITY_STATUS.UNAVAILABLE;
         continue;
       }
 
       // Check Travel Time Buffer if appointment is at another branch
-      if (!isTargetBranch) {
-        if (apptStartAt >= endAt) {
-          const gapMin = (apptStartAt.getTime() - endAt.getTime()) / 60000;
-          if (gapMin < travelBufferMin) {
-            reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
-            status = AVAILABILITY_STATUS.UNAVAILABLE;
-          }
-        } else if (apptEndAt <= startAt) {
-          const gapMin = (startAt.getTime() - apptEndAt.getTime()) / 60000;
-          if (gapMin < travelBufferMin) {
-            reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
-            status = AVAILABILITY_STATUS.UNAVAILABLE;
-          }
+      if (apptStartAt >= endAt) {
+        const gapMin = (apptStartAt.getTime() - endAt.getTime()) / 60000;
+        if (gapMin < travelBufferMin) {
+          reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
+          status = AVAILABILITY_STATUS.UNAVAILABLE;
+        }
+      } else if (apptEndAt <= startAt) {
+        const gapMin = (startAt.getTime() - apptEndAt.getTime()) / 60000;
+        if (gapMin < travelBufferMin) {
+          reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
+          status = AVAILABILITY_STATUS.UNAVAILABLE;
         }
       }
     }
@@ -632,26 +657,15 @@ export class StaffAvailabilityService {
           }
         }
       } else {
-        // Missing attendance record: check staff roster / shift start
+        // Missing attendance record: evaluate against effective schedule
+        // (custom roster -> branch operating hours). Never infer absence when unconfigured.
         const hasClockIn = todayPunches.some((p) => p.punchType === "in");
         if (!hasClockIn) {
-          let expectedShiftStartStr = null;
-          const dateOverride = (roster?.overrides || []).find(
-            (o) => o.date === dateStr,
-          );
-          if (dateOverride?.shifts && dateOverride.shifts.length > 0) {
-            expectedShiftStartStr = dateOverride.shifts[0].startTime;
-          } else {
-            const weeklyDay = (roster?.weeklySchedule || []).find(
-              (d) => d.dayOfWeek === dayOfWeek,
-            );
-            if (weeklyDay?.shifts && weeklyDay.shifts.length > 0) {
-              expectedShiftStartStr = weeklyDay.shifts[0].startTime;
-            }
-          }
+          const expectedShiftStartStr =
+            effectiveSchedule.isConfigured && effectiveSchedule.isWorkingDay
+              ? effectiveSchedule.startTime
+              : null;
 
-          // Do not infer absence from branch opening hours when staff shifts are not configured.
-          // Only evaluate expected shift start if a specific staff roster/shift is actually configured.
           if (expectedShiftStartStr) {
             const expectedShiftStartUTC = parseLocalToUTC(
               dateStr,
@@ -913,9 +927,46 @@ export class StaffAvailabilityService {
     const dateObj = new Date(`${dateStr}T12:00:00Z`);
     const dayOfWeek = dateObj.getUTCDay();
     const travelBufferMin =
-      options.travelBufferMinutes ||
-      branch?.bufferMinutes ||
-      DEFAULT_TRAVEL_BUFFER_MINUTES;
+      options.travelBufferMinutes !== undefined &&
+      options.travelBufferMinutes !== null
+        ? normalizeBufferMinutes(options.travelBufferMinutes)
+        : DEFAULT_TRAVEL_BUFFER_MINUTES;
+
+    const branchListForContext = isAllBranches
+      ? await Branch.find({
+          _id: { $in: authorizedBranchIds },
+          organizationId,
+        }).lean()
+      : [branch];
+    const branchContextMap = new Map();
+    await Promise.all(
+      branchListForContext.map(async (b) => {
+        const ctx = await this._resolveBranchScheduleContext(
+          organizationId,
+          b,
+          dateStr,
+        );
+        branchContextMap.set(b._id.toString(), { branch: b, ...ctx });
+      }),
+    );
+
+    const primaryAssignedBranchByStaff = new Map();
+    for (const ab of activeAssignments) {
+      const sid = ab.staffId.toString();
+      if (!primaryAssignedBranchByStaff.has(sid) || ab.isPrimary) {
+        primaryAssignedBranchByStaff.set(sid, ab.branchId.toString());
+      }
+    }
+
+    const candidateBufferMin = isAllBranches
+      ? 0
+      : await this._resolveCandidateBufferMinutes({
+          organizationId,
+          branchId,
+          serviceIds: registeredServiceIds,
+          options,
+        });
+    const candidateBlockedEndAt = computeBlockedEndAt(endAt, candidateBufferMin);
 
     for (const sid of assignedStaffIds) {
       const staffMember = staffMap.get(sid);
@@ -944,52 +995,53 @@ export class StaffAvailabilityService {
         status = AVAILABILITY_STATUS.UNAVAILABLE;
       }
 
-      // Roster Check
-      const rosterKey = `${sid}_${branchId}`;
+      // Effective Schedule Check (custom roster -> branch operating hours -> unconfigured)
+      const evalBranchId = isAllBranches
+        ? primaryAssignedBranchByStaff.get(sid) || branch?._id?.toString()
+        : branchId.toString();
+      const evalBranchCtx = branchContextMap.get(evalBranchId) || {
+        branch,
+        calendarDay: null,
+        weeklyOffDays: null,
+        isExplicitWeeklyOffSource: false,
+      };
+      const rosterKey = `${sid}_${evalBranchId}`;
       const roster = rosterMap.get(rosterKey);
-      if (!roster) {
+      const effectiveSchedule = resolveEffectiveScheduleForDate({
+        roster,
+        branchOperatingHours: evalBranchCtx.branch?.operatingHours || null,
+        dateStr,
+        dayOfWeek,
+        calendarDay: evalBranchCtx.calendarDay,
+        weeklyOffDays: evalBranchCtx.weeklyOffDays,
+        isExplicitWeeklyOffSource: evalBranchCtx.isExplicitWeeklyOffSource,
+      });
+
+      if (effectiveSchedule.source === ROSTER_SOURCES.UNCONFIGURED) {
         warnings.push(REASON_CODES.NO_ROSTER_CONFIGURED);
         if (options.strictRoster) {
           reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
           status = AVAILABILITY_STATUS.UNAVAILABLE;
         }
-      } else {
-        const dateOverride = (roster.overrides || []).find(
-          (o) => o.date === dateStr,
-        );
-        if (dateOverride) {
-          if (!dateOverride.isWorkingDay) {
-            reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-            status = AVAILABILITY_STATUS.UNAVAILABLE;
-          } else if (dateOverride.shifts && dateOverride.shifts.length > 0) {
-            const fits = dateOverride.shifts.some(
-              (s) =>
-                slotStartMin >= timeToMinutes(s.startTime) &&
-                slotEndMin <= timeToMinutes(s.endTime),
-            );
-            if (!fits) {
-              reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-              status = AVAILABILITY_STATUS.UNAVAILABLE;
-            }
-          }
+      } else if (!effectiveSchedule.isWorkingDay) {
+        if (effectiveSchedule.isBranchClosed) {
+          reasons.push(REASON_CODES.BRANCH_CLOSED);
         } else {
-          const weeklyDay = (roster.weeklySchedule || []).find(
-            (d) => d.dayOfWeek === dayOfWeek,
-          );
-          if (!weeklyDay || !weeklyDay.isWorkingDay) {
-            reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-            status = AVAILABILITY_STATUS.UNAVAILABLE;
-          } else if (weeklyDay.shifts && weeklyDay.shifts.length > 0) {
-            const fits = weeklyDay.shifts.some(
-              (s) =>
-                slotStartMin >= timeToMinutes(s.startTime) &&
-                slotEndMin <= timeToMinutes(s.endTime),
-            );
-            if (!fits) {
-              reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
-              status = AVAILABILITY_STATUS.UNAVAILABLE;
-            }
-          }
+          reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
+        }
+        status = AVAILABILITY_STATUS.UNAVAILABLE;
+      } else if (effectiveSchedule.shifts.length > 0) {
+        const skipForAfterHours =
+          Boolean(options?.allowAfterHours) &&
+          !effectiveSchedule.isCustomRoster &&
+          (effectiveSchedule.source === ROSTER_SOURCES.BRANCH_HOURS ||
+            effectiveSchedule.source === ROSTER_SOURCES.SPECIAL_WORKING_DAY);
+        if (
+          !skipForAfterHours &&
+          !doesSlotFitShifts(slotStartMin, slotEndMin, effectiveSchedule.shifts)
+        ) {
+          reasons.push(REASON_CODES.STAFF_NOT_SCHEDULED);
+          status = AVAILABILITY_STATUS.UNAVAILABLE;
         }
       }
 
@@ -1036,34 +1088,51 @@ export class StaffAvailabilityService {
       for (const appt of staffAppointments) {
         const aStart = new Date(appt.startAt);
         const aEnd = new Date(appt.endAt);
+        const aBlockedEnd = getEffectiveBlockedEndAt(appt);
         const isTarget =
           isAllBranches ||
           appt.branchId?._id?.toString() === branchId.toString() ||
           appt.branchId?.toString() === branchId.toString();
 
+        if (isTarget) {
+          const conflictKind = classifySameBranchConflict({
+            newStartAt: startAt,
+            newEndAt: endAt,
+            newBlockedEndAt: candidateBlockedEndAt,
+            existingStartAt: aStart,
+            existingEndAt: aEnd,
+            existingBlockedEndAt: aBlockedEnd,
+          });
+          if (conflictKind === "service_overlap") {
+            reasons.push(REASON_CODES.APPOINTMENT_CONFLICT);
+            status = AVAILABILITY_STATUS.UNAVAILABLE;
+            continue;
+          }
+          if (conflictKind === "buffer_conflict") {
+            reasons.push(REASON_CODES.BUFFER_CONFLICT);
+            status = AVAILABILITY_STATUS.UNAVAILABLE;
+            continue;
+          }
+          continue;
+        }
+
         if (isIntervalOverlapping(startAt, endAt, aStart, aEnd)) {
-          reasons.push(
-            isTarget
-              ? REASON_CODES.APPOINTMENT_CONFLICT
-              : REASON_CODES.CROSS_BRANCH_CONFLICT,
-          );
+          reasons.push(REASON_CODES.CROSS_BRANCH_CONFLICT);
           status = AVAILABILITY_STATUS.UNAVAILABLE;
           continue;
         }
 
-        if (!isTarget) {
-          if (aStart >= endAt) {
-            const gap = (aStart.getTime() - endAt.getTime()) / 60000;
-            if (gap < travelBufferMin) {
-              reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
-              status = AVAILABILITY_STATUS.UNAVAILABLE;
-            }
-          } else if (aEnd <= startAt) {
-            const gap = (startAt.getTime() - aEnd.getTime()) / 60000;
-            if (gap < travelBufferMin) {
-              reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
-              status = AVAILABILITY_STATUS.UNAVAILABLE;
-            }
+        if (aStart >= endAt) {
+          const gap = (aStart.getTime() - endAt.getTime()) / 60000;
+          if (gap < travelBufferMin) {
+            reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
+            status = AVAILABILITY_STATUS.UNAVAILABLE;
+          }
+        } else if (aEnd <= startAt) {
+          const gap = (startAt.getTime() - aEnd.getTime()) / 60000;
+          if (gap < travelBufferMin) {
+            reasons.push(REASON_CODES.TRAVEL_TIME_CONFLICT);
+            status = AVAILABILITY_STATUS.UNAVAILABLE;
           }
         }
       }
@@ -1137,26 +1206,15 @@ export class StaffAvailabilityService {
             }
           }
         } else {
-          // Missing attendance record: check staff roster / shift start
+          // Missing attendance record: evaluate against effective schedule
+          // (custom roster -> branch operating hours). Never infer absence when unconfigured.
           const hasClockIn = staffPunches.some((p) => p.punchType === "in");
           if (!hasClockIn) {
-            let expectedShiftStartStr = null;
-            const dateOverride = (roster?.overrides || []).find(
-              (o) => o.date === dateStr,
-            );
-            if (dateOverride?.shifts && dateOverride.shifts.length > 0) {
-              expectedShiftStartStr = dateOverride.shifts[0].startTime;
-            } else {
-              const weeklyDay = (roster?.weeklySchedule || []).find(
-                (d) => d.dayOfWeek === dayOfWeek,
-              );
-              if (weeklyDay?.shifts && weeklyDay.shifts.length > 0) {
-                expectedShiftStartStr = weeklyDay.shifts[0].startTime;
-              }
-            }
+            const expectedShiftStartStr =
+              effectiveSchedule.isConfigured && effectiveSchedule.isWorkingDay
+                ? effectiveSchedule.startTime
+                : null;
 
-            // Do not infer absence from branch opening hours when staff shifts are not configured.
-            // Only evaluate expected shift start if a specific staff roster/shift is actually configured.
             if (expectedShiftStartStr) {
               const expectedShiftStartUTC = parseLocalToUTC(
                 dateStr,
@@ -1364,13 +1422,21 @@ export class StaffAvailabilityService {
       branchAssignmentsByStaff.set(sid, existing);
     }
 
+    // Batch resolve calendar + weeklyOff settings per branch (no N+1)
+    const calendarBranchContextMap = new Map();
+    await Promise.all(
+      branches.map(async (b) => {
+        const ctx = await this._resolveBranchScheduleContext(
+          organizationId,
+          b,
+          dateStr,
+        );
+        calendarBranchContextMap.set(b._id.toString(), ctx);
+      }),
+    );
+
     const lanes = staffList.map((member) => {
       const sid = member._id.toString();
-      const staffRoster = rosters.find((r) => r.staffId.toString() === sid);
-      const staffLeave = leaves.find((l) => l.staffId.toString() === sid);
-      const staffAttendance = attendances.find(
-        (a) => a.staffId.toString() === sid,
-      );
       const staffBranches = branchAssignmentsByStaff.get(sid) || [];
 
       // Determine staff member's applicable branch timezone
@@ -1380,6 +1446,22 @@ export class StaffAvailabilityService {
         (primaryStaffBranch
           ? branchMap.get(primaryStaffBranch.branchId)
           : null) || branches[0];
+      const branchIdStr = branchDetails?._id?.toString();
+      const branchScheduleCtx = calendarBranchContextMap.get(branchIdStr) || {
+        calendarDay: null,
+        weeklyOffDays: null,
+        isExplicitWeeklyOffSource: false,
+      };
+      const staffRoster =
+        rosters.find(
+          (r) =>
+            r.staffId.toString() === sid &&
+            r.branchId?.toString() === branchIdStr,
+        ) || rosters.find((r) => r.staffId.toString() === sid);
+      const staffLeave = leaves.find((l) => l.staffId.toString() === sid);
+      const staffAttendance = attendances.find(
+        (a) => a.staffId.toString() === sid,
+      );
       const tz = branchDetails?.timezone || primaryTimezone;
       const staffCurrentDate = deriveBusinessDate(new Date(), tz);
 
@@ -1388,57 +1470,22 @@ export class StaffAvailabilityService {
         (p) => deriveBusinessDate(p.punchAt, tz) === dateStr,
       );
 
-      // Resolve scheduled shift and working day status for dateStr
-      let scheduledShiftStart = null;
-      let scheduledShiftEnd = null;
-      let isWorkingDay = true;
-      let hasRosterConfigured = Boolean(staffRoster);
+      // Resolve effective schedule (custom roster -> branch operating hours -> unconfigured)
+      const effectiveSchedule = resolveEffectiveScheduleForDate({
+        roster: staffRoster,
+        branchOperatingHours: branchDetails?.operatingHours || null,
+        dateStr,
+        dayOfWeek,
+        calendarDay: branchScheduleCtx.calendarDay,
+        weeklyOffDays: branchScheduleCtx.weeklyOffDays,
+        isExplicitWeeklyOffSource: branchScheduleCtx.isExplicitWeeklyOffSource,
+      });
 
-      // Check branch operating hours for closure
-      const dayKey = DAY_MAP[dayOfWeek];
-      const opHours =
-        branchDetails?.operatingHours instanceof Map
-          ? branchDetails.operatingHours.get(dayKey) ||
-            branchDetails.operatingHours.get(String(dayOfWeek))
-          : branchDetails?.operatingHours?.[dayKey] ||
-            branchDetails?.operatingHours?.[dayOfWeek];
-
-      const isBranchClosed = opHours?.isOpen === false;
-
-      const dateOverride = (staffRoster?.overrides || []).find(
-        (o) => o.date === dateStr,
-      );
-      if (dateOverride) {
-        isWorkingDay = dateOverride.isWorkingDay;
-        if (dateOverride.shifts && dateOverride.shifts.length > 0) {
-          scheduledShiftStart = dateOverride.shifts[0].startTime;
-          scheduledShiftEnd =
-            dateOverride.shifts[dateOverride.shifts.length - 1].endTime;
-        }
-      } else if (staffRoster) {
-        const weeklyDay = (staffRoster.weeklySchedule || []).find(
-          (d) => d.dayOfWeek === dayOfWeek,
-        );
-        if (weeklyDay) {
-          isWorkingDay = weeklyDay.isWorkingDay;
-          if (weeklyDay.shifts && weeklyDay.shifts.length > 0) {
-            scheduledShiftStart = weeklyDay.shifts[0].startTime;
-            scheduledShiftEnd =
-              weeklyDay.shifts[weeklyDay.shifts.length - 1].endTime;
-          }
-        }
-      }
-
-      if (
-        !scheduledShiftStart &&
-        !isBranchClosed &&
-        opHours?.isOpen !== false &&
-        opHours?.openTime &&
-        opHours?.closeTime
-      ) {
-        scheduledShiftStart = opHours.openTime;
-        scheduledShiftEnd = opHours.closeTime;
-      }
+      const scheduledShiftStart = effectiveSchedule.startTime;
+      const scheduledShiftEnd = effectiveSchedule.endTime;
+      const isWorkingDay = effectiveSchedule.isWorkingDay;
+      const isBranchClosed = effectiveSchedule.isBranchClosed;
+      const hasEffectiveSchedule = effectiveSchedule.isConfigured;
 
       // First clock in and last clock out
       const clockInPunch = staffPunches.find((p) => p.punchType === "in");
@@ -1464,10 +1511,10 @@ export class StaffAvailabilityService {
       //    - If clocked in and not clocked out -> present (even if partial-day leave applies)
       //    - If last punch is out -> clocked_out
       // 5. Explicit attendance record status (present, late, early_departure)
-      // 6. Branch closed / Staff non-working day / Not scheduled / No roster:
+      // 6. Branch closed / Staff non-working day / Unconfigured schedule:
       //    - If branch closed -> not_started (closed)
       //    - If not a working day -> not_started (off duty)
-      //    - If no roster configured and past/today -> review_required (missing expectation)
+      //    - If neither custom roster nor branch hours configured and past/today -> review_required
       // 7. Missing attendance evidence:
       //    - Future date -> not_started
       //    - Past scheduled working date without attendance -> absent
@@ -1516,9 +1563,10 @@ export class StaffAvailabilityService {
           normalizedStatus = "not_started";
         } else if (!isWorkingDay) {
           normalizedStatus = "not_started";
-        } else if (!hasRosterConfigured && dateStr <= staffCurrentDate) {
+        } else if (!hasEffectiveSchedule && dateStr <= staffCurrentDate) {
           normalizedStatus = "review_required";
-          reviewReason = "No roster configured to establish expected shift";
+          reviewReason =
+            "Neither custom roster nor branch operating hours configured to establish expected shift";
         } else if (dateStr > staffCurrentDate) {
           // Future date: not started
           normalizedStatus = "not_started";
@@ -1582,6 +1630,7 @@ export class StaffAvailabilityService {
           attendanceDate: dateStr,
           scheduledShiftStart,
           scheduledShiftEnd,
+          scheduleSource: effectiveSchedule.source,
           clockInTime,
           clockOutTime,
           reviewReason,
@@ -1642,6 +1691,99 @@ export class StaffAvailabilityService {
       serviceIds,
       excludeAppointmentId: appointment._id,
     });
+  }
+
+  async _resolveBranchScheduleContext(organizationId, branch, dateStr) {
+    const branchId = branch?._id || null;
+    let calendarDay = null;
+    let weeklyOffDays = null;
+    let isExplicitWeeklyOffSource = false;
+
+    if (
+      branchId &&
+      (mongoose.connection.readyState !== 0 ||
+        isMethodMocked(CalendarResolverService.prototype.resolveCalendarRange))
+    ) {
+      try {
+        const calendarResolver = new CalendarResolverService();
+        const cal = await calendarResolver.resolveCalendarRange({
+          organizationId,
+          branchId,
+          startDate: dateStr,
+          endDate: dateStr,
+        });
+        calendarDay = cal?.days?.[0] || null;
+      } catch {
+        calendarDay = null;
+      }
+    }
+
+    if (
+      branchId &&
+      (mongoose.connection.readyState !== 0 ||
+        isMethodMocked(SettingsResolverService.prototype.resolveEffectiveSettings))
+    ) {
+      try {
+        const resolver = new SettingsResolverService();
+        const effective = await resolver.resolveEffectiveSettings(
+          organizationId,
+          branchId,
+        );
+        const weeklyOffMeta = effective?.leaves?.weeklyOffDays;
+        weeklyOffDays = weeklyOffMeta?.value ?? null;
+        isExplicitWeeklyOffSource =
+          Boolean(weeklyOffMeta?.source) &&
+          weeklyOffMeta.source !== "system_default";
+      } catch {
+        weeklyOffDays = null;
+        isExplicitWeeklyOffSource = false;
+      }
+    }
+
+    return { calendarDay, weeklyOffDays, isExplicitWeeklyOffSource };
+  }
+
+  async _resolveCandidateBufferMinutes({
+    organizationId,
+    branchId,
+    serviceIds = [],
+    options = {},
+  }) {
+    if (options.bufferMinutes !== undefined && options.bufferMinutes !== null) {
+      return normalizeBufferMinutes(options.bufferMinutes);
+    }
+
+    let baseBufferSetting = null;
+    if (mongoose.connection.readyState !== 0 && organizationId && branchId) {
+      try {
+        const resolver = new SettingsResolverService();
+        const effective = await resolver.resolveEffectiveSettings(
+          organizationId,
+          branchId,
+        );
+        baseBufferSetting = effective?.appointments?.bufferMinutes ?? null;
+      } catch {
+        baseBufferSetting = null;
+      }
+    }
+
+    let serviceBuffers = [];
+    if (
+      Array.isArray(serviceIds) &&
+      serviceIds.length > 0 &&
+      (mongoose.connection.readyState !== 0 || isMethodMocked(Service.find))
+    ) {
+      const svcs = await safeFind(Service, {
+        _id: { $in: serviceIds },
+        organizationId,
+      });
+      serviceBuffers = svcs.map((s) => s.bufferMinutes ?? 0);
+    }
+
+    return resolveEffectiveAppointmentBuffer({
+      baseBufferSetting,
+      serviceBuffers,
+    }).bufferMinutes;
   }
 
   _buildResponse({

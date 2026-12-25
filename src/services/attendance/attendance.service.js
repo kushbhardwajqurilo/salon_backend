@@ -18,6 +18,7 @@ import { Leave } from "../../models/leaves/leave.model.js";
 import { StaffRoster } from "../../models/staff/staffRoster.model.js";
 import { CalendarResolverService } from "../holidays/calendarResolver.service.js";
 import { SettingsResolverService } from "../settings/settingsResolver.service.js";
+import { resolveEffectiveScheduleForDate } from "../../utils/effectiveRoster.js";
 import { Appointment } from "../../models/appointments/appointment.model.js";
 import { AuditLog } from "../../models/audit/auditLog.model.js";
 import providerRegistry from "../../providers/attendance/provider.registry.js";
@@ -2399,53 +2400,63 @@ async function reconcileAttendanceStatusFromPunches({
         deriveBusinessDate(punch.punchAt, branchTimezone) === attendanceDate,
     )
     .sort((left, right) => new Date(left.punchAt) - new Date(right.punchAt));
-  // Resolve schedule from StaffRoster (employee shifts) + SettingsResolverService (graceMinutes),
-  // NOT from branch.operatingHours.
+  // Resolve effective schedule: StaffRoster (override) -> Branch operatingHours (default) -> unconfigured.
+  // Also respects SettingsResolverService (graceMinutes, weeklyOffDays) and CalendarResolverService overrides.
   let scheduleOptions = { timezone: branchTimezone };
   try {
     const settingsResolver = new SettingsResolverService();
-    const [roster, effectiveSettings] = await Promise.all([
-      StaffRoster.findOne({
-        organizationId,
-        branchId,
-        staffId,
-        isActive: true,
-      }).lean(),
-      settingsResolver.resolveEffectiveSettings(organizationId, branchId),
-    ]);
+    const calendarResolver = new CalendarResolverService();
+    const [roster, branch, effectiveSettings, resolvedCalendar] =
+      await Promise.all([
+        StaffRoster.findOne({
+          organizationId,
+          branchId,
+          staffId,
+          isActive: true,
+        }).lean(),
+        Branch.findOne({ _id: branchId, organizationId })
+          .select("operatingHours timezone")
+          .lean(),
+        settingsResolver.resolveEffectiveSettings(organizationId, branchId),
+        calendarResolver
+          .resolveCalendarRange({
+            organizationId,
+            branchId,
+            startDate: attendanceDate,
+            endDate: attendanceDate,
+          })
+          .catch(() => null),
+      ]);
 
-    const tz = effectiveSettings?.regional?.timezone?.value || branchTimezone;
+    const tz =
+      effectiveSettings?.regional?.timezone?.value ||
+      branch?.timezone ||
+      branchTimezone;
     const graceMinutes =
       effectiveSettings?.attendance?.graceMinutes?.value ?? 15;
+    const weeklyOffMeta = effectiveSettings?.leaves?.weeklyOffDays;
+    const calendarDay = resolvedCalendar?.days?.[0] || null;
     scheduleOptions = { timezone: tz, graceMinutes };
 
-    if (roster) {
-      const dateOverride = (roster.overrides || []).find(
-        (o) => o.date === attendanceDate,
-      );
-      if (dateOverride) {
-        if (dateOverride.isWorkingDay && dateOverride.shifts?.length > 0) {
-          scheduleOptions.scheduledOpenTime = dateOverride.shifts[0].startTime;
-          scheduleOptions.scheduledCloseTime =
-            dateOverride.shifts[dateOverride.shifts.length - 1].endTime;
-        }
-      } else {
-        const dayOfWeek = new Date(
-          `${attendanceDate}T12:00:00.000Z`,
-        ).getUTCDay();
-        const weeklyDay = (roster.weeklySchedule || []).find(
-          (d) => d.dayOfWeek === dayOfWeek,
-        );
-        if (
-          weeklyDay &&
-          weeklyDay.isWorkingDay &&
-          weeklyDay.shifts?.length > 0
-        ) {
-          scheduleOptions.scheduledOpenTime = weeklyDay.shifts[0].startTime;
-          scheduleOptions.scheduledCloseTime =
-            weeklyDay.shifts[weeklyDay.shifts.length - 1].endTime;
-        }
-      }
+    const effectiveSchedule = resolveEffectiveScheduleForDate({
+      roster,
+      branchOperatingHours: branch?.operatingHours || null,
+      dateStr: attendanceDate,
+      calendarDay,
+      weeklyOffDays: weeklyOffMeta?.value ?? null,
+      isExplicitWeeklyOffSource:
+        Boolean(weeklyOffMeta?.source) &&
+        weeklyOffMeta.source !== "system_default",
+    });
+
+    if (
+      effectiveSchedule.isConfigured &&
+      effectiveSchedule.isWorkingDay &&
+      effectiveSchedule.startTime &&
+      effectiveSchedule.endTime
+    ) {
+      scheduleOptions.scheduledOpenTime = effectiveSchedule.startTime;
+      scheduleOptions.scheduledCloseTime = effectiveSchedule.endTime;
     }
   } catch {
     // Graceful fallback to default derivation
@@ -2779,7 +2790,7 @@ async function getMonthlyMusterRoll({
   if (branchId && branchId !== "all") {
     branchFilter = { branchId };
     targetBranch = await Branch.findOne({ _id: branchId, organizationId })
-      .select("timezone")
+      .select("timezone operatingHours")
       .lean();
   } else if (
     Array.isArray(accessibleBranchIds) &&
@@ -2985,21 +2996,16 @@ async function getMonthlyMusterRoll({
       } else {
         const calDay = calendarDayMap.get(dateStr);
         const staffRoster = rosterByStaff.get(sId);
-        let rosterOff = false;
-        if (staffRoster && calDay?.status !== "special_working_day") {
-          const override = (staffRoster.overrides || []).find(
-            (o) => o.date === dateStr,
-          );
-          if (override) {
-            rosterOff = !override.isWorkingDay;
-          } else {
-            const dow = new Date(`${dateStr}T12:00:00.000Z`).getUTCDay();
-            const wd = (staffRoster.weeklySchedule || []).find(
-              (w) => w.dayOfWeek === dow,
-            );
-            if (wd && !wd.isWorkingDay) rosterOff = true;
-          }
-        }
+        const effectiveSchedule = resolveEffectiveScheduleForDate({
+          roster: staffRoster || null,
+          branchOperatingHours: targetBranch?.operatingHours || null,
+          dateStr,
+          calendarDay: calDay || null,
+        });
+        const rosterOff =
+          effectiveSchedule.isCustomRoster &&
+          !effectiveSchedule.isWorkingDay &&
+          calDay?.status !== "special_working_day";
 
         if (calDay?.status === "branch_closure") {
           dailyBreakdown[dateStr] = {

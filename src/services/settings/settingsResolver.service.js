@@ -72,7 +72,7 @@ export class SettingsResolverService {
 
     const appointments = {
       bufferMinutes: resolveSettingValue(
-        branchSettings?.appointmentOverrides?.bufferMinutes ?? branch?.bufferMinutes,
+        branchSettings?.appointmentOverrides?.bufferMinutes,
         orgSettings?.defaults?.appointmentBufferMinutes,
         SYSTEM_SETTING_DEFAULTS.appointments.bufferMinutes
       ),

@@ -49,6 +49,7 @@ const appointmentServiceSnapshotSchema = new mongoose.Schema(
     },
     membershipDiscountAmount: { type: Number, default: 0, min: 0 },
     membershipDiscountPercentage: { type: Number, default: 0, min: 0 },
+    bufferMinutes: { type: Number, default: 0, min: 0, max: 240 },
   },
   { _id: true },
 );
@@ -85,6 +86,22 @@ const appointmentSchema = new mongoose.Schema(
     // Authoritative Canonical UTC Instants
     startAt: { type: Date, required: true, index: true },
     endAt: { type: Date, required: true, index: true },
+
+    // Snapshot of applied turnaround/cleanup buffer (minutes) and occupied end instant.
+    // Never included in billable totalDuration, pricing, or customer reminders.
+    bufferMinutes: { type: Number, default: 0, min: 0, max: 240 },
+    blockedEndAt: { type: Date, default: null, index: true },
+    bufferSource: {
+      type: String,
+      enum: [
+        "branch_override",
+        "organization",
+        "service_max",
+        "system_default",
+        "manual_override",
+      ],
+      default: "system_default",
+    },
 
     // Server-derived Denormalized Presentation Fields (interpreted in Branch Timezone)
     appointmentDate: { type: String, required: true }, // "YYYY-MM-DD"

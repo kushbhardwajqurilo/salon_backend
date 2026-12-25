@@ -83,6 +83,11 @@ import { Service } from "../../models/services/service.model.js";
 import { Branch } from "../../models/branches/branch.model.js";
 import { Leave } from "../../models/leaves/leave.model.js";
 import { getOperatingHoursForDay } from "../../utils/operatingHours.js";
+import {
+  computeBlockedEndAt,
+  getEffectiveBlockedEndAt,
+  resolveEffectiveAppointmentBuffer,
+} from "../../utils/appointmentBuffer.js";
 import { SettingsResolverService } from "../settings/settingsResolver.service.js";
 import { Subscription } from "../../models/subscriptions/subscription.model.js";
 import { SubscriptionUsage } from "../../models/subscriptions/subscriptionUsage.model.js";
@@ -688,7 +693,6 @@ export class AppointmentService {
         );
       }
     } else if (
-      !calDay &&
       branch?.operatingHours &&
       !options?.allowAfterHours &&
       localStartTime
@@ -704,6 +708,23 @@ export class AppointmentService {
           400,
           { code: REASON_CODES.BRANCH_CLOSED },
         );
+      }
+      if (
+        dayHours.isConfigured &&
+        dayHours.isOpen === true &&
+        dayHours.openTime &&
+        dayHours.closeTime
+      ) {
+        const slotStartMin = timeToMinutes(localStartTime);
+        const openMin = timeToMinutes(dayHours.openTime);
+        const closeMin = timeToMinutes(dayHours.closeTime);
+        if (slotStartMin < openMin || slotStartMin >= closeMin) {
+          throw new AppError(
+            `Branch operating hours on ${dateStr} are ${dayHours.openTime}–${dayHours.closeTime}. Enable "Allow after-hours booking" to book outside branch hours.`,
+            400,
+            { code: REASON_CODES.BRANCH_CLOSED },
+          );
+        }
       }
     }
   }
@@ -806,6 +827,13 @@ export class AppointmentService {
           "Staff member has an overlapping appointment during this time window",
           409,
           { code: reasons[0] },
+        );
+      }
+      if (reasons.includes(REASON_CODES.BUFFER_CONFLICT)) {
+        throw new AppError(
+          "This slot violates the required turnaround buffer between appointments for the selected staff member",
+          409,
+          { code: REASON_CODES.BUFFER_CONFLICT },
         );
       }
       if (reasons.includes(REASON_CODES.TRAVEL_TIME_CONFLICT)) {
@@ -1465,6 +1493,7 @@ export class AppointmentService {
         serviceId: s._id,
         name: s.name,
         duration: s.duration,
+        bufferMinutes: s.bufferMinutes ?? 0,
         price: resolvedPrice,
         appliedSubscriptionId: item.appliedSubscriptionId || null,
         subscriptionOptOut: Boolean(item.subscriptionOptOut),
@@ -1508,6 +1537,11 @@ export class AppointmentService {
     // 4. Calculate Time & Canonical Instants
     const startAt = parseLocalToUTC(targetDate, startTime, tz);
     const endAt = new Date(startAt.getTime() + totalDuration * 60000);
+    const { bufferMinutes, bufferSource } = resolveEffectiveAppointmentBuffer({
+      baseBufferSetting: effectiveSettings?.appointments?.bufferMinutes ?? null,
+      serviceBuffers: serviceSnapshots.map((s) => s.bufferMinutes ?? 0),
+    });
+    const blockedEndAt = computeBlockedEndAt(endAt, bufferMinutes);
 
     const formattedStart = formatUTCToLocal(startAt, tz);
     const formattedEnd = formatUTCToLocal(endAt, tz);
@@ -1543,7 +1577,10 @@ export class AppointmentService {
         endAt,
         null,
         registeredServiceIds,
-        { allowAfterHours: Boolean(data.allowAfterHours) },
+        {
+          allowAfterHours: Boolean(data.allowAfterHours),
+          bufferMinutes,
+        },
       );
     } else {
       await this.validateBranchCalendar(
@@ -1635,9 +1672,11 @@ export class AppointmentService {
       manualDiscountAmount: discount || 0,
     });
 
-    // 7. Generate Code & Minute Buckets
+    // 7. Generate Code & Minute Buckets (covers [startAt, blockedEndAt) for atomic buffer enforcement)
     const appointmentCode = await this.generateAppointmentCode(organizationId);
-    const slotMinutes = staffId ? generateSlotMinutes(startAt, endAt) : [];
+    const slotMinutes = staffId
+      ? generateSlotMinutes(startAt, blockedEndAt)
+      : [];
 
     // Floor Queue & Status: All new appointments start as 'scheduled'. Staff assignment does NOT imply service has started.
     // For walk-ins arriving at the salon, arrivedAt is recorded immediately to establish queue arrival order.
@@ -1681,6 +1720,9 @@ export class AppointmentService {
         services: serviceSnapshots,
         startAt,
         endAt,
+        bufferMinutes,
+        blockedEndAt,
+        bufferSource,
         appointmentDate: formattedStart.dateStr,
         startTime: formattedStart.timeStr,
         endTime: formattedEnd.timeStr,
@@ -2074,6 +2116,7 @@ export class AppointmentService {
           serviceId: s._id,
           name: s.name,
           duration: s.duration,
+          bufferMinutes: s.bufferMinutes ?? 0,
           price: resolvedPrice,
           appliedSubscriptionId: isAlreadyRedeemed
             ? existingLine?.appliedSubscriptionId
@@ -2103,14 +2146,32 @@ export class AppointmentService {
       });
 
       // Calculate start and end times deterministically from scheduled startAt and totalDuration
+      const branch = await Branch.findOne({ _id: branchId, organizationId });
+      const tz = branch?.timezone || DEFAULT_TIMEZONE;
+      const settingsResolver = new SettingsResolverService();
+      const effectiveSettings = await settingsResolver.resolveEffectiveSettings(
+        organizationId,
+        branchId,
+      );
+      const { bufferMinutes, bufferSource } = resolveEffectiveAppointmentBuffer(
+        {
+          baseBufferSetting:
+            effectiveSettings?.appointments?.bufferMinutes ?? null,
+          serviceBuffers: serviceSnapshots.map((s) => s.bufferMinutes ?? 0),
+        },
+      );
       const startAt = appointment.startAt;
       const endAt = new Date(startAt.getTime() + totalDuration * 60000);
-      const formattedEnd = formatUTCToLocal(endAt);
+      const blockedEndAt = computeBlockedEndAt(endAt, bufferMinutes);
+      const formattedEnd = formatUTCToLocal(endAt, tz);
 
       updates.services = serviceSnapshots;
       updates.totalDuration = totalDuration;
       updates.endAt = endAt;
       updates.endTime = formattedEnd.timeStr;
+      updates.bufferMinutes = bufferMinutes;
+      updates.blockedEndAt = blockedEndAt;
+      updates.bufferSource = bufferSource;
       updates.pricing = calculateAppointmentPricing({
         services: serviceSnapshots,
         manualDiscountAmount:
@@ -2129,7 +2190,7 @@ export class AppointmentService {
 
       const targetStaffId = appointment.staffId;
       if (targetStaffId) {
-        updates.slotMinutes = generateSlotMinutes(startAt, endAt);
+        updates.slotMinutes = generateSlotMinutes(startAt, blockedEndAt);
       }
     } else if (discount !== undefined) {
       updates.pricing = calculateAppointmentPricing({
@@ -2153,6 +2214,10 @@ export class AppointmentService {
         updates.endAt || appointment.endAt,
         id,
         registeredServiceIds,
+        {
+          bufferMinutes:
+            updates.bufferMinutes ?? appointment.bufferMinutes ?? 0,
+        },
       );
     }
 
@@ -2230,6 +2295,20 @@ export class AppointmentService {
       startAt.getTime() + appointment.totalDuration * 60000,
     );
 
+    // Re-resolve buffer from target branch's current effective settings on reschedule
+    const settingsResolver = new SettingsResolverService();
+    const effectiveSettings = await settingsResolver.resolveEffectiveSettings(
+      organizationId,
+      branchId,
+    );
+    const { bufferMinutes, bufferSource } = resolveEffectiveAppointmentBuffer({
+      baseBufferSetting: effectiveSettings?.appointments?.bufferMinutes ?? null,
+      serviceBuffers: (appointment.services || []).map(
+        (s) => s.bufferMinutes ?? 0,
+      ),
+    });
+    const blockedEndAt = computeBlockedEndAt(endAt, bufferMinutes);
+
     const formattedStart = formatUTCToLocal(startAt, tz);
     const formattedEnd = formatUTCToLocal(endAt, tz);
 
@@ -2259,6 +2338,7 @@ export class AppointmentService {
         endAt,
         id,
         registeredServiceIds,
+        { bufferMinutes },
       );
     } else {
       await this.validateBranchCalendar(
@@ -2271,7 +2351,7 @@ export class AppointmentService {
     }
 
     const slotMinutes = appointment.staffId
-      ? generateSlotMinutes(startAt, endAt)
+      ? generateSlotMinutes(startAt, blockedEndAt)
       : [];
 
     // Cancel old reminders
@@ -2302,6 +2382,9 @@ export class AppointmentService {
         {
           startAt,
           endAt,
+          bufferMinutes,
+          blockedEndAt,
+          bufferSource,
           appointmentDate: formattedStart.dateStr,
           startTime: formattedStart.timeStr,
           endTime: formattedEnd.timeStr,
@@ -2437,7 +2520,30 @@ export class AppointmentService {
       updatedEndTime = formattedEnd.timeStr;
     }
 
+    let updatedBufferMinutes = appointment.bufferMinutes ?? 0;
+    let updatedBufferSource = appointment.bufferSource || "system_default";
+    let updatedBlockedEndAt = getEffectiveBlockedEndAt(appointment);
+
     if (staffId) {
+      const settingsResolver = new SettingsResolverService();
+      const effectiveSettings = await settingsResolver.resolveEffectiveSettings(
+        organizationId,
+        branchId,
+      );
+      const resolvedBuffer = resolveEffectiveAppointmentBuffer({
+        baseBufferSetting:
+          effectiveSettings?.appointments?.bufferMinutes ?? null,
+        serviceBuffers: (appointment.services || []).map(
+          (s) => s.bufferMinutes ?? 0,
+        ),
+      });
+      updatedBufferMinutes = resolvedBuffer.bufferMinutes;
+      updatedBufferSource = resolvedBuffer.bufferSource;
+      updatedBlockedEndAt = computeBlockedEndAt(
+        updatedEndAt,
+        updatedBufferMinutes,
+      );
+
       const registeredServiceIds = (appointment.services || [])
         .filter((s) => s.serviceType === "registered" && s.serviceId)
         .map((s) => s.serviceId.toString());
@@ -2451,8 +2557,9 @@ export class AppointmentService {
         updatedEndAt,
         id,
         registeredServiceIds,
+        { bufferMinutes: updatedBufferMinutes },
       );
-      slotMinutes = generateSlotMinutes(updatedStartAt, updatedEndAt);
+      slotMinutes = generateSlotMinutes(updatedStartAt, updatedBlockedEndAt);
     }
 
     try {
@@ -2463,6 +2570,9 @@ export class AppointmentService {
           slotMinutes,
           startAt: updatedStartAt,
           endAt: updatedEndAt,
+          bufferMinutes: updatedBufferMinutes,
+          blockedEndAt: updatedBlockedEndAt,
+          bufferSource: updatedBufferSource,
           appointmentDate: updatedAppointmentDate,
           startTime: updatedStartTime,
           endTime: updatedEndTime,
@@ -4524,6 +4634,7 @@ export class AppointmentService {
         serviceId: s._id.toString(),
         name: s.name,
         duration: s.duration,
+        bufferMinutes: s.bufferMinutes ?? 0,
         price: resolvedPrice,
         appliedSubscriptionId: resolvedAppliedSubscriptionId,
         subscriptionOptOut,
@@ -4595,6 +4706,31 @@ export class AppointmentService {
         discount !== undefined ? undefined : appointment.pricing?.discount,
     });
 
+    let baseBufferSetting = null;
+    if (mongoose.connection.readyState !== 0) {
+      try {
+        const settingsResolver = new SettingsResolverService();
+        const effectiveSettings = await settingsResolver.resolveEffectiveSettings(
+          organizationId,
+          branchId,
+        );
+        baseBufferSetting = effectiveSettings?.appointments?.bufferMinutes ?? null;
+      } catch {
+        baseBufferSetting = null;
+      }
+    }
+    const {
+      bufferMinutes: initiatingBufferMinutes,
+      bufferSource: initiatingBufferSource,
+    } = resolveEffectiveAppointmentBuffer({
+      baseBufferSetting,
+      serviceBuffers: proposedServiceSnapshots.map((s) => s.bufferMinutes ?? 0),
+    });
+    const initiatingProposedBlockedEndAt = computeBlockedEndAt(
+      proposedEndAt,
+      initiatingBufferMinutes,
+    );
+
     const initiatingAppointmentProposal = {
       id: appointment._id.toString(),
       appointmentCode: appointment.appointmentCode,
@@ -4608,6 +4744,9 @@ export class AppointmentService {
       proposedEndAt,
       proposedStartTime: initiatingFormattedStart.timeStr,
       proposedEndTime: initiatingFormattedProposedEnd.timeStr,
+      bufferMinutes: initiatingBufferMinutes,
+      bufferSource: initiatingBufferSource,
+      proposedBlockedEndAt: initiatingProposedBlockedEndAt,
       totalDuration,
       remainingMinutes,
       pricing: proposedPricing,
@@ -4731,13 +4870,17 @@ export class AppointmentService {
       }).sort({ startAt: 1 });
 
       let currentChainEnd = proposedEndAt;
+      let currentChainBufferMinutes = initiatingBufferMinutes;
 
       for (const nextApt of subsequentAppointments) {
         const nextStartAt = new Date(nextApt.startAt);
-        const nextEndAt = new Date(nextApt.endAt);
+        const currentChainBlockedEnd = computeBlockedEndAt(
+          currentChainEnd,
+          currentChainBufferMinutes,
+        );
 
-        // Check if next appointment overlaps with the advancing chain end
-        if (nextStartAt < currentChainEnd) {
+        // Check if next appointment overlaps with the advancing chain blocked end (service end + buffer)
+        if (nextStartAt < currentChainBlockedEnd) {
           // Invariant: Do not silently shift in_progress appointments
           if (nextApt.status === "in_progress") {
             conflicts.push({
@@ -4747,46 +4890,29 @@ export class AppointmentService {
               reason:
                 "Cannot shift an appointment that is already in progress.",
               actionRequired: "reassign_or_shorten",
-              conflictingWithEndAt: currentChainEnd,
+              conflictingWithEndAt: currentChainBlockedEnd,
             });
             break;
           }
 
-          // Determine applicable buffer between appointments:
-          // Check branch-configured bufferMinutes or previous service-configured bufferMinutes
-          const branchBuffer =
-            branch?.bufferMinutes && branch.bufferMinutes > 0
-              ? branch.bufferMinutes
-              : 0;
-          let serviceBuffer = 0;
-          // Determine buffer from previous appointment in chain
-          const prevServices =
-            affectedAppointments.length > 0
-              ? null // handled by previous appointment in chain
-              : proposedServiceSnapshots;
-          if (prevServices) {
-            for (const ps of prevServices) {
-              if (ps.serviceId) {
-                const matchedSvc = dbServices.find(
-                  (s) => s._id.toString() === ps.serviceId.toString(),
-                );
-                if (
-                  matchedSvc?.bufferMinutes &&
-                  matchedSvc.bufferMinutes > serviceBuffer
-                ) {
-                  serviceBuffer = matchedSvc.bufferMinutes;
-                }
-              }
-            }
-          }
-          const effectiveBuffer = Math.max(branchBuffer, serviceBuffer);
-
-          // Propose shifting next appointment so it starts after previous service ends + buffer
-          const shiftedStartAt = new Date(
-            currentChainEnd.getTime() + effectiveBuffer * 60000,
-          );
+          // Propose shifting next appointment so it starts after previous service ends + previous effective buffer
+          const shiftedStartAt = new Date(currentChainBlockedEnd.getTime());
           const shiftedEndAt = new Date(
             shiftedStartAt.getTime() + nextApt.totalDuration * 60000,
+          );
+          const nextServiceBuffers = (nextApt.services || []).map(
+            (s) => s.bufferMinutes ?? 0,
+          );
+          const {
+            bufferMinutes: nextEffectiveBuffer,
+            bufferSource: nextBufferSource,
+          } = resolveEffectiveAppointmentBuffer({
+            baseBufferSetting,
+            serviceBuffers: nextServiceBuffers,
+          });
+          const shiftedBlockedEndAt = computeBlockedEndAt(
+            shiftedEndAt,
+            nextEffectiveBuffer,
           );
           const shiftedStartLocal = formatUTCToLocal(shiftedStartAt, tz);
           const shiftedEndLocal = formatUTCToLocal(shiftedEndAt, tz);
@@ -4905,6 +5031,10 @@ export class AppointmentService {
             proposedEndAt: shiftedEndAt,
             proposedStartTime: shiftedStartLocal.timeStr,
             proposedEndTime: shiftedEndLocal.timeStr,
+            bufferMinutes: nextEffectiveBuffer,
+            bufferSource: nextBufferSource,
+            proposedBlockedEndAt: shiftedBlockedEndAt,
+            appliedPrecedingBufferMinutes: currentChainBufferMinutes,
             delayMinutes: Math.round(
               (shiftedStartAt.getTime() - nextStartAt.getTime()) / 60000,
             ),
@@ -4912,8 +5042,9 @@ export class AppointmentService {
               "Cascaded due to service extension on preceding appointment.",
           });
 
-          // Advance chain end to this shifted appointment's end time
+          // Advance chain end and buffer to this shifted appointment
           currentChainEnd = shiftedEndAt;
+          currentChainBufferMinutes = nextEffectiveBuffer;
         }
       }
     }
@@ -4947,10 +5078,11 @@ export class AppointmentService {
       initiatingId: appointment._id.toString(),
       initiatingVersion: appointment.version || 1,
       proposedEndAt: proposedEndAt.toISOString(),
+      initiatingBufferMinutes,
       canonicalServices,
       effectiveDiscount: proposedPricing.discount,
       affectedIdsAndVersions: affectedAppointments.map(
-        (a) => `${a.id}:${a.version}`,
+        (a) => `${a.id}:${a.version}:${a.bufferMinutes ?? 0}`,
       ),
     });
 
@@ -5082,9 +5214,12 @@ export class AppointmentService {
           // Shift all affected subsequent appointments atomically first to free up slots
           const updatedAffected = [];
           for (const aff of freshPreview.affectedAppointments) {
+            const affBlockedEndAt =
+              aff.proposedBlockedEndAt ||
+              computeBlockedEndAt(aff.proposedEndAt, aff.bufferMinutes ?? 0);
             const affSlotMinutes = generateSlotMinutes(
               new Date(aff.proposedStartAt),
-              new Date(aff.proposedEndAt),
+              new Date(affBlockedEndAt),
             );
 
             // Handle documents where version may not have been explicitly set (legacy records default to 1)
@@ -5104,6 +5239,9 @@ export class AppointmentService {
                   endAt: aff.proposedEndAt,
                   startTime: aff.proposedStartTime,
                   endTime: aff.proposedEndTime,
+                  bufferMinutes: aff.bufferMinutes ?? 0,
+                  blockedEndAt: affBlockedEndAt,
+                  bufferSource: aff.bufferSource || "system_default",
                   slotMinutes: affSlotMinutes,
                 },
                 $inc: { version: 1 },
@@ -5121,10 +5259,16 @@ export class AppointmentService {
           }
 
           // Now expand initiating appointment into its newly vacated slots
+          const initBlockedEndAt =
+            initProposal.proposedBlockedEndAt ||
+            computeBlockedEndAt(
+              initProposal.proposedEndAt,
+              initProposal.bufferMinutes ?? 0,
+            );
           const initSlotMinutes = appointment.staffId
             ? generateSlotMinutes(
                 new Date(initProposal.proposedStartAt),
-                new Date(initProposal.proposedEndAt),
+                new Date(initBlockedEndAt),
               )
             : [];
 
@@ -5145,6 +5289,9 @@ export class AppointmentService {
                 totalDuration: initProposal.totalDuration,
                 endAt: initProposal.proposedEndAt,
                 endTime: initProposal.proposedEndTime,
+                bufferMinutes: initProposal.bufferMinutes ?? 0,
+                blockedEndAt: initBlockedEndAt,
+                bufferSource: initProposal.bufferSource || "system_default",
                 pricing: initProposal.pricing,
                 slotMinutes: initSlotMinutes,
               },

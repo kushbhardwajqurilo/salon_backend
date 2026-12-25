@@ -295,13 +295,50 @@ export const syncProviderNowController = asyncHandler(async (req, res) => {
     throw new AppError(`Manual pull sync is not supported for provider "${providerName}".`, 400);
   }
   const { organizationId, branchId } = trustedContext(req);
-  const data = await syncETimeOfficeForBranch({ organizationId, branchId, request: req });
+  const fromDate = typeof req.body?.fromDate === 'string' ? req.body.fromDate.trim() : null;
+  const toDate = typeof req.body?.toDate === 'string' ? req.body.toDate.trim() : null;
+  const isBackfill = Boolean(fromDate || toDate);
+
+  if (isBackfill && (!fromDate || !toDate)) {
+    throw new AppError('Both fromDate and toDate are required for a date-range sync.', 400);
+  }
+
+  const data = await syncETimeOfficeForBranch({
+    organizationId,
+    branchId,
+    request: req,
+    fromDate,
+    toDate,
+    isBackfill,
+  });
+
+  if (!data.skipped) {
+    await logAttendanceAudit(req, {
+      action: AUDIT_ACTIONS.ATTENDANCE_PROVIDER_INGESTED,
+      entityType: 'AttendanceProvider',
+      entityId: 'eTimeOffice',
+      description: isBackfill
+        ? `Backfilled ${data.fetchedCount} punch(es) from E-TimeOffice (${data.fromDate} to ${data.throughDate})`
+        : `Synced ${data.fetchedCount} punch(es) from E-TimeOffice`,
+      metadata: {
+        providerName: 'eTimeOffice',
+        isBackfill,
+        fromDate: data.fromDate,
+        throughDate: data.throughDate,
+        fetchedCount: data.fetchedCount,
+        summaryRowCount: data.summaryRowCount,
+      },
+    });
+  }
+
   res.status(200).json({
     success: true,
     data,
     message: data.skipped
       ? data.reason
-      : `Synced ${data.fetchedCount} punch(es) from E-TimeOffice.`,
+      : isBackfill
+        ? `Synced ${data.fetchedCount} punch(es) from E-TimeOffice (${data.fromDate} to ${data.throughDate}).`
+        : `Synced ${data.fetchedCount} punch(es) from E-TimeOffice.`,
   });
 });
 
