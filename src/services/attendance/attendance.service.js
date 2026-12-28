@@ -2846,6 +2846,41 @@ async function getMonthlyMusterRoll({
   };
   const attendanceRecords = await Attendance.find(attendanceQuery).lean();
 
+  // Fetch non-duplicate punches in this month to populate daily in/out times
+  const punchStartDate = new Date(startDate.getTime() - 24 * 60 * 60 * 1000);
+  const punchEndDate = new Date(endDate.getTime() + 24 * 60 * 60 * 1000);
+  const monthPunches = activeStaffIds.length
+    ? await AttendancePunch.find({
+        organizationId,
+        staffId: { $in: activeStaffIds },
+        punchAt: { $gte: punchStartDate, $lte: punchEndDate },
+        isDeleted: { $ne: true },
+        isDuplicate: { $ne: true },
+        ...branchFilter,
+      })
+        .select("staffId punchType punchAt")
+        .sort({ punchAt: 1 })
+        .lean()
+    : [];
+
+  const punchesByStaffDate = new Map();
+  for (const punch of monthPunches) {
+    const sId = punch.staffId.toString();
+    const pDateKey = deriveBusinessDate(punch.punchAt, branchTimezone);
+    const key = `${sId}:${pDateKey}`;
+    const existing = punchesByStaffDate.get(key) || {
+      inTime: null,
+      outTime: null,
+    };
+    const iso = new Date(punch.punchAt).toISOString();
+    if (punch.punchType === "in") {
+      if (!existing.inTime) existing.inTime = iso;
+    } else if (punch.punchType === "out") {
+      existing.outTime = iso;
+    }
+    punchesByStaffDate.set(key, existing);
+  }
+
   // Fetch approved leaves in this month
   const leaves = await Leave.find({
     organizationId,
@@ -2953,11 +2988,17 @@ async function getMonthlyMusterRoll({
       });
 
       if (att) {
+        const dayPunches = punchesByStaffDate.get(`${sId}:${dateStr}`) || {
+          inTime: null,
+          outTime: null,
+        };
         dailyBreakdown[dateStr] = {
           status: att.status,
           date: dateStr,
           attendanceId: att._id,
           isReconciled: att.isReconciled,
+          inTime: dayPunches.inTime,
+          outTime: dayPunches.outTime,
         };
         if (att.status === "present") {
           presentCount++;

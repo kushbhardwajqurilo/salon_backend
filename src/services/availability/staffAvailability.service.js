@@ -549,6 +549,7 @@ export class StaffAvailabilityService {
       // Same-day operational evaluation
       const attendance = await safeFindOne(Attendance, {
         organizationId,
+        branchId,
         staffId,
         attendanceDate: attendanceDateUTC,
         isDeleted: false,
@@ -557,6 +558,7 @@ export class StaffAvailabilityService {
       // Recent punches today
       const punches = await safeFind(AttendancePunch, {
         organizationId,
+        branchId,
         staffId,
         punchAt: {
           $gte: new Date(startAt.getTime() - 24 * 60 * 60 * 1000),
@@ -885,12 +887,14 @@ export class StaffAvailabilityService {
       const [attendances, punches] = await Promise.all([
         Attendance.find({
           organizationId,
+          branchId,
           staffId: { $in: validStaffIds },
           attendanceDate: attendanceDateUTC,
           isDeleted: false,
         }).lean(),
         AttendancePunch.find({
           organizationId,
+          branchId,
           staffId: { $in: validStaffIds },
           punchAt: {
             $gte: new Date(startAt.getTime() - 24 * 60 * 60 * 1000),
@@ -1371,6 +1375,7 @@ export class StaffAvailabilityService {
     const attendanceDateUTC = new Date(`${dateStr}T00:00:00.000Z`);
     const attendances = await Attendance.find({
       organizationId,
+      branchId: { $in: branchIds },
       staffId: { $in: assignedStaffIds },
       attendanceDate: attendanceDateUTC,
       isDeleted: false,
@@ -1380,6 +1385,7 @@ export class StaffAvailabilityService {
     const dayStart = attendanceDateUTC.getTime();
     const punches = await AttendancePunch.find({
       organizationId,
+      branchId: { $in: branchIds },
       staffId: { $in: assignedStaffIds },
       punchAt: {
         $gte: new Date(dayStart - 24 * 60 * 60 * 1000),
@@ -1460,14 +1466,18 @@ export class StaffAvailabilityService {
         ) || rosters.find((r) => r.staffId.toString() === sid);
       const staffLeave = leaves.find((l) => l.staffId.toString() === sid);
       const staffAttendance = attendances.find(
-        (a) => a.staffId.toString() === sid,
+        (a) =>
+          a.staffId.toString() === sid &&
+          (!branchIdStr || a.branchId?.toString() === branchIdStr),
       );
       const tz = branchDetails?.timezone || primaryTimezone;
       const staffCurrentDate = deriveBusinessDate(new Date(), tz);
 
-      // Filter punches belonging to this local dateStr
+      // Filter punches belonging to this local dateStr and branch
       const staffPunches = (punchesByStaff.get(sid) || []).filter(
-        (p) => deriveBusinessDate(p.punchAt, tz) === dateStr,
+        (p) =>
+          deriveBusinessDate(p.punchAt, tz) === dateStr &&
+          (!branchIdStr || p.branchId?.toString() === branchIdStr),
       );
 
       // Resolve effective schedule (custom roster -> branch operating hours -> unconfigured)
