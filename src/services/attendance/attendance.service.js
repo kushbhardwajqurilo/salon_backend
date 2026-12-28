@@ -3332,7 +3332,7 @@ async function adjustAttendancePunch({
     }
     record.adjustmentHistory = record.adjustmentHistory || [];
     record.adjustmentHistory.push({
-      changedBy: actorId,
+      actorId,
       changedAt: new Date(),
       reason: cleanReason,
       previousStatus: record.status,

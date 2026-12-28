@@ -1,6 +1,9 @@
 import mongoose from "mongoose";
 import { sanitizeAuditMetadata } from "../../utils/auditSanitizer.js";
-import { getAuditContext, markRequestAudited } from "../../utils/auditContext.js";
+import {
+  getAuditContext,
+  markRequestAudited,
+} from "../../utils/auditContext.js";
 
 export const AUDIT_ACTIONS = {
   CUSTOMER_CREATED: "CUSTOMER_CREATED",
@@ -47,8 +50,10 @@ export const AUDIT_ACTIONS = {
   SUBSCRIPTION_INVOICE_OTP_VERIFIED: "SUBSCRIPTION_INVOICE_OTP_VERIFIED",
   SUBSCRIPTION_INVOICE_OTP_FAILED: "SUBSCRIPTION_INVOICE_OTP_FAILED",
   SUBSCRIPTION_INVOICE_MANUAL_OVERRIDE: "SUBSCRIPTION_INVOICE_MANUAL_OVERRIDE",
-  SUBSCRIPTION_APPOINTMENT_MANUAL_OVERRIDE: "SUBSCRIPTION_APPOINTMENT_MANUAL_OVERRIDE",
-  SUBSCRIPTION_INVOICE_AUTH_INVALIDATED: "SUBSCRIPTION_INVOICE_AUTH_INVALIDATED",
+  SUBSCRIPTION_APPOINTMENT_MANUAL_OVERRIDE:
+    "SUBSCRIPTION_APPOINTMENT_MANUAL_OVERRIDE",
+  SUBSCRIPTION_INVOICE_AUTH_INVALIDATED:
+    "SUBSCRIPTION_INVOICE_AUTH_INVALIDATED",
   SUBSCRIPTION_PLAN_CREATED: "SUBSCRIPTION_PLAN_CREATED",
   SUBSCRIPTION_PLAN_UPDATED: "SUBSCRIPTION_PLAN_UPDATED",
   SUBSCRIPTION_PLAN_DELETED: "SUBSCRIPTION_PLAN_DELETED",
@@ -78,9 +83,12 @@ export const AUDIT_ACTIONS = {
   ATTENDANCE_AUTO_MARKED_ABSENT: "ATTENDANCE_AUTO_MARKED_ABSENT",
   STAFF_PUNCH_IN: "STAFF_PUNCH_IN",
   STAFF_PUNCH_OUT: "STAFF_PUNCH_OUT",
+  PUNCH_TOGGLE_TYPE: "PUNCH_TOGGLE_TYPE",
+  PUNCH_MARK_DUPLICATE: "PUNCH_MARK_DUPLICATE",
   ATTENDANCE_DEVICE_MAPPING_CREATED: "ATTENDANCE_DEVICE_MAPPING_CREATED",
   ATTENDANCE_DEVICE_MAPPING_UPDATED: "ATTENDANCE_DEVICE_MAPPING_UPDATED",
-  ATTENDANCE_DEVICE_MAPPING_DEACTIVATED: "ATTENDANCE_DEVICE_MAPPING_DEACTIVATED",
+  ATTENDANCE_DEVICE_MAPPING_DEACTIVATED:
+    "ATTENDANCE_DEVICE_MAPPING_DEACTIVATED",
   ATTENDANCE_PROVIDER_INGESTED: "ATTENDANCE_PROVIDER_INGESTED",
   INVOICE_CREATED: "INVOICE_CREATED",
   INVOICE_UPDATED: "INVOICE_UPDATED",
@@ -109,8 +117,6 @@ export const AUDIT_ACTIONS = {
   PROCUREMENT_GOODS_RECEIVED: "PROCUREMENT_GOODS_RECEIVED",
   PROCUREMENT_INVOICE_CREATED: "PROCUREMENT_INVOICE_CREATED",
   PROCUREMENT_PAYMENT_RECORDED: "PROCUREMENT_PAYMENT_RECORDED",
-  INVENTORY_PRODUCT_CREATED: "INVENTORY_PRODUCT_CREATED",
-  INVENTORY_PRODUCT_UPDATED: "INVENTORY_PRODUCT_UPDATED",
   INVENTORY_DOMAIN_ALLOCATED: "INVENTORY_DOMAIN_ALLOCATED",
   INVENTORY_BATCH_VALUED: "INVENTORY_BATCH_VALUED",
   INCENTIVE_SCHEME_CREATED: "INCENTIVE_SCHEME_CREATED",
@@ -318,27 +324,25 @@ auditLogSchema.index(
   },
 );
 
+function applyAuditContext(doc, ctx) {
+  markRequestAudited();
+  if (!doc.branchId && ctx.branchId) doc.branchId = ctx.branchId;
+  if (!doc.ipAddress && ctx.ipAddress) doc.ipAddress = ctx.ipAddress;
+  if (!doc.userAgent && ctx.userAgent) doc.userAgent = ctx.userAgent;
+  if ((!doc.source || doc.source === "api") && ctx.source) {
+    doc.source = ctx.source;
+  }
+  if ((!doc.actorType || doc.actorType === "user") && ctx.actorType) {
+    doc.actorType = ctx.actorType;
+  }
+}
+
 // Enrich request context & sanitize metadata on every save
 // (protects both AuditLogService and direct new AuditLog/create paths across all modules)
 auditLogSchema.pre("save", function () {
   const ctx = getAuditContext();
   if (ctx) {
-    markRequestAudited();
-    if (!this.branchId && ctx.branchId) {
-      this.branchId = ctx.branchId;
-    }
-    if (!this.ipAddress && ctx.ipAddress) {
-      this.ipAddress = ctx.ipAddress;
-    }
-    if (!this.userAgent && ctx.userAgent) {
-      this.userAgent = ctx.userAgent;
-    }
-    if ((!this.source || this.source === "api") && ctx.source) {
-      this.source = ctx.source;
-    }
-    if ((!this.actorType || this.actorType === "user") && ctx.actorType) {
-      this.actorType = ctx.actorType;
-    }
+    applyAuditContext(this, ctx);
   }
   if (this.metadata && typeof this.metadata === "object") {
     this.metadata = sanitizeAuditMetadata(this.metadata);
