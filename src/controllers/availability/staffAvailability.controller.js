@@ -1,7 +1,4 @@
-import {
-  staffAvailabilityService,
-  AVAILABILITY_STATUS,
-} from "../../services/availability/staffAvailability.service.js";
+import { staffAvailabilityService } from "../../services/availability/staffAvailability.service.js";
 import { StaffRoster } from "../../models/staff/staffRoster.model.js";
 import { Branch } from "../../models/branches/branch.model.js";
 import { Staff } from "../../models/staff/staff.model.js";
@@ -11,7 +8,10 @@ import { asyncHandler, AppError } from "../../utils/errors.js";
 import { AuditLogService } from "../../services/audit/auditLog.service.js";
 import { AUDIT_ACTIONS } from "../../models/audit/auditLog.model.js";
 import { SettingsResolverService } from "../../services/settings/settingsResolver.service.js";
-import { resolveEffectiveWeeklySchedule, ROSTER_SOURCES } from "../../utils/effectiveRoster.js";
+import {
+  resolveEffectiveWeeklySchedule,
+  ROSTER_SOURCES,
+} from "../../utils/effectiveRoster.js";
 
 const auditLogService = new AuditLogService();
 
@@ -32,7 +32,8 @@ const parseServiceIds = (param) => {
 
 const stripStaffContactDetails = (result) => {
   const strip = (evaluation) => {
-    if (!evaluation?.staff || typeof evaluation.staff !== "object") return evaluation;
+    if (!evaluation?.staff || typeof evaluation.staff !== "object")
+      return evaluation;
     const { id, name, designation } = evaluation.staff;
     return { ...evaluation, staff: { id, name, designation } };
   };
@@ -105,7 +106,10 @@ export const getStaffAvailability = asyncHandler(async (req, res) => {
   if (!branchId || branchId === "all") {
     // If "all" and org-wide access, can find available staff across all branches
     if (!req.user?.hasOrgWideAccess) {
-      throw new AppError("Please select a specific Branch to check availability", 400);
+      throw new AppError(
+        "Please select a specific Branch to check availability",
+        400,
+      );
     }
   } else {
     // Verify branch authorization
@@ -140,12 +144,7 @@ export const getStaffAvailability = asyncHandler(async (req, res) => {
       ? stripStaffContactDetails(result)
       : stripScheduleDetailsForCreateOnly(stripStaffContactDetails(result));
 
-    return sendResponse(
-      res,
-      200,
-      "Staff availability evaluated",
-      responseData,
-    );
+    return sendResponse(res, 200, "Staff availability evaluated", responseData);
   }
 
   // Batch evaluation for all assigned staff in target branch
@@ -221,7 +220,12 @@ export const getCalendarAvailability = asyncHandler(async (req, res) => {
     hasOrgWideAccess: req.user?.hasOrgWideAccess === true,
   });
 
-  return sendResponse(res, 200, "Calendar staff availability retrieved", result);
+  return sendResponse(
+    res,
+    200,
+    "Calendar staff availability retrieved",
+    result,
+  );
 });
 
 const resolveBranchRosterContext = async (organizationId, branchId) => {
@@ -310,7 +314,8 @@ export const getStaffRoster = asyncHandler(async (req, res) => {
  */
 export const updateStaffRoster = asyncHandler(async (req, res) => {
   const { id: staffId } = req.params;
-  const { branchId, weeklySchedule, overrides, effectiveFrom, effectiveTo } = req.body;
+  const { branchId, weeklySchedule, overrides, effectiveFrom, effectiveTo } =
+    req.body;
 
   // Verify staff exists and belongs to org
   const staff = await Staff.findOne({
@@ -346,7 +351,9 @@ export const updateStaffRoster = asyncHandler(async (req, res) => {
     ...(weeklySchedule !== undefined ? { weeklySchedule } : {}),
     ...(overrides !== undefined ? { overrides } : {}),
     ...(effectiveFrom ? { effectiveFrom: new Date(effectiveFrom) } : {}),
-    ...(effectiveTo !== undefined ? { effectiveTo: effectiveTo ? new Date(effectiveTo) : null } : {}),
+    ...(effectiveTo !== undefined
+      ? { effectiveTo: effectiveTo ? new Date(effectiveTo) : null }
+      : {}),
   };
 
   const setOnInsertFields = {
@@ -375,7 +382,7 @@ export const updateStaffRoster = asyncHandler(async (req, res) => {
     },
     {
       upsert: true,
-      returnDocument: 'after',
+      returnDocument: "after",
       runValidators: true,
     },
   );
@@ -391,7 +398,7 @@ export const updateStaffRoster = asyncHandler(async (req, res) => {
         metadata: { rosterUpdated: true, branchId, effectiveFrom, effectiveTo },
       },
       req.organizationId,
-      req.user.id
+      req.user.id,
     )
     .catch(() => {});
 
