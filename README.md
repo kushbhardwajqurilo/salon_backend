@@ -585,7 +585,7 @@ npm start
 ### Verify It's Running
 
 ```bash
-curl http://localhost:5000/health
+curl http://localhost:5014/health
 ```
 
 Expected response:
@@ -603,7 +603,7 @@ Expected response:
 
 | Variable                    | Required | Default       | Description                                    |
 |-----------------------------|----------|---------------|------------------------------------------------|
-| `PORT`                      | No       | `5000`        | Server port                                    |
+| `PORT`                      | No       | `5014`        | Server port                                    |
 | `NODE_ENV`                  | No       | `development` | `development` / `production` / `test`          |
 | `PROCESS_ROLE`              | No       | `all`         | `all`, `api`, or `worker`; split API and background work in production |
 | `MONGO_URI`                 | **Yes**  | —             | MongoDB connection string                      |
@@ -627,7 +627,7 @@ Expected response:
 | `AUTOBYSMS_API_KEY`         | No       | —             | AutoBySMS API key                              |
 | `AUTOBYSMS_SENDER_ID`       | No       | `SALOON`      | AutoBySMS sender ID                            |
 | `AUTOBYSMS_TEMPLATE_ID`     | No       | —             | AutoBySMS template ID                          |
-| `APP_URL`                   | No       | `http://localhost:5000` | Base URL used in verification/reset emails |
+| `APP_URL`                   | No       | `http://localhost:5014` | Base URL used in verification/reset emails |
 
 ---
 

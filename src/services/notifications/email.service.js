@@ -149,7 +149,7 @@ export class EmailService {
 
   async sendVerificationEmail({ email, name, token }) {
     const subject = "Verify Your Saloon ERP Email Address";
-    const verificationUrl = `${process.env.APP_URL || "http://localhost:5000"}/api/v1/auth/verify-email?token=${token}`;
+    const verificationUrl = `${process.env.APP_URL || "http://localhost:5014"}/api/v1/auth/verify-email?token=${token}`;
 
     const html = `
       <!DOCTYPE html>

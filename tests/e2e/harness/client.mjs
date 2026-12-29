@@ -149,10 +149,10 @@ export function assertZeroTax(payload, path = "root", seen = new WeakSet()) {
 export class TestHttpClient {
   /**
    * @param {Object} [options]
-   * @param {string} [options.baseUrl="http://127.0.0.1:5000/api/v1"] - Base URL
+   * @param {string} [options.baseUrl="http://127.0.0.1:5014/api/v1"] - Base URL
    * @param {Object} [options.defaultHeaders={}] - Default headers to attach
    */
-  constructor({ baseUrl = "http://127.0.0.1:5000/api/v1", defaultHeaders = {} } = {}) {
+  constructor({ baseUrl = "http://127.0.0.1:5014/api/v1", defaultHeaders = {} } = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.defaultHeaders = {
       "Content-Type": "application/json",

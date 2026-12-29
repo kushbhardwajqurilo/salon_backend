@@ -504,7 +504,7 @@ flowchart LR
 ### 10.1 Environment Configuration
 Create a `.env` file in the root directory:
 ```env
-PORT=5000
+PORT=5014
 NODE_ENV=development
 MONGO_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/saloon_erp_dev?retryWrites=true&w=majority
 REDIS_HOST=127.0.0.1

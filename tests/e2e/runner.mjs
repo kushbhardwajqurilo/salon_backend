@@ -128,7 +128,7 @@ Options:
   --smoke          Execute fast smoke verification suite (health, auth, multi-tenancy, zero-tax)
   --tier=<1|2|3|4> Execute tests for a specific methodology tier
   --filter=<text>  Run only tests matching the specified filename or title filter
-  --url=<url>      Target an external base URL (e.g. http://localhost:5000)
+  --url=<url>      Target an external base URL (e.g. http://localhost:5014)
   --tap            Emit pure TAP v13 test output
   --help, -h       Display this help message
 `);

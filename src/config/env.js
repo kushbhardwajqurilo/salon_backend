@@ -5,7 +5,7 @@ import { z } from "zod";
 dotenv.config();
 
 const envSchema = z.object({
-  PORT: z.coerce.number().default(5000),
+  PORT: z.coerce.number().default(5014),
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
   PROCESS_ROLE: z.enum(["all", "api", "worker"]).default("all"),
   MONGO_URI: z

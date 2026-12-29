@@ -88,8 +88,10 @@ const configuredCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || "")
   .filter(Boolean);
 
 const allowOrigins = [
-  "https://theglamup.in",
-  "https://www.theglamup.in",
+  "https://theglamsalon.co",
+  "https://www.theglamsalon.co",
+  "https://crm.theglamsalon.co",
+  "https://www.crm.theglamsalon.co",
   ...configuredCorsOrigins,
 ];
 
