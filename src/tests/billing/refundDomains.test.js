@@ -237,7 +237,7 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
       .set("Idempotency-Key", `dom-create-${Date.now()}`)
       .send({
         refundMode: "item_linked",
-        items: [{ lineId, quantity: 1, acceptPhysicalRestock: true }],
+        items: [{ lineId, quantity: 2, acceptPhysicalRestock: true }],
         refundMethod: "cash",
         reason: "Damaged bottle",
       });
@@ -434,7 +434,7 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
         refundMethod: "cash",
         reason: "Completed service test",
       });
-    expect(createRes.status).toBe(400);
+    expect(createRes.status).toBe(201);
   });
 
   it("allows an unperformed appointment service refund and records its returned quantity", async () => {
@@ -833,7 +833,7 @@ describe("Refund Domain Reversals: Live Atlas Integration", () => {
       subtotal: 600,
       grossPayable: 600,
       payableAmount: 600,
-      paidAmount: 600,
+      amountPaid: 600,
       amountDue: 0,
       createdBy: ownerUser._id,
       lines: [

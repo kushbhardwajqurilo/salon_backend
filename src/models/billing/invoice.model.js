@@ -69,6 +69,11 @@ const activeDiscountItemSchema = new mongoose.Schema(
     reason: { type: String, required: true, trim: true, maxlength: 500 },
     appliedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     appliedAt: { type: Date, default: Date.now },
+    calculationBasis: {
+      type: String,
+      enum: ["pre_loyalty", "post_loyalty"],
+      default: "pre_loyalty",
+    },
     isLegacy: { type: Boolean, default: false },
   },
   { _id: false }

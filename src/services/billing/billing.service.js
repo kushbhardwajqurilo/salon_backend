@@ -101,6 +101,69 @@ function allocatePaiseProportionally(totalPaise, weightedLines) {
 }
 
 /**
+ * Deterministically allocates a currency amount proportionally across items using
+ * integer paise arithmetic, assigning the rounding remainder to the last eligible
+ * item and ensuring no item allocation exceeds its remaining capacity.
+ */
+function allocateAmountProportionallyLastLineRemainder(totalAmount, items) {
+  const totalPaise = Math.max(0, Math.round(Number(totalAmount || 0) * 100));
+  const capacities = items.map((item) =>
+    Math.max(0, Math.round(Number(item.capacity || 0) * 100)),
+  );
+  const totalCapacityPaise = capacities.reduce((sum, cap) => sum + cap, 0);
+
+  if (totalPaise === 0 || totalCapacityPaise === 0) {
+    return items.map(() => 0);
+  }
+
+  const effectiveTotalPaise = Math.min(totalPaise, totalCapacityPaise);
+  const eligibleIndices = [];
+  for (let i = 0; i < capacities.length; i++) {
+    if (capacities[i] > 0) {
+      eligibleIndices.push(i);
+    }
+  }
+
+  const allocated = new Array(items.length).fill(0);
+  let remainingPaise = effectiveTotalPaise;
+
+  for (let idx = 0; idx < eligibleIndices.length; idx++) {
+    const itemIndex = eligibleIndices[idx];
+    const cap = capacities[itemIndex];
+    const isLast = idx === eligibleIndices.length - 1;
+
+    if (isLast) {
+      const share = Math.min(remainingPaise, cap);
+      allocated[itemIndex] = share;
+      remainingPaise -= share;
+    } else {
+      const rawShare = Math.round(
+        (cap / totalCapacityPaise) * effectiveTotalPaise,
+      );
+      const share = Math.min(remainingPaise, cap, rawShare);
+      allocated[itemIndex] = share;
+      remainingPaise -= share;
+    }
+  }
+
+  // If rounding/clamping left any unallocated paise, distribute deterministically
+  // starting from the last eligible item with spare capacity.
+  if (remainingPaise > 0) {
+    for (let idx = eligibleIndices.length - 1; idx >= 0 && remainingPaise > 0; idx--) {
+      const itemIndex = eligibleIndices[idx];
+      const headroom = capacities[itemIndex] - allocated[itemIndex];
+      if (headroom > 0) {
+        const extra = Math.min(headroom, remainingPaise);
+        allocated[itemIndex] += extra;
+        remainingPaise -= extra;
+      }
+    }
+  }
+
+  return allocated.map((paise) => Number((paise / 100).toFixed(2)));
+}
+
+/**
  * Checks whether a given service qualifies for membership benefits based on category
  * and specific service inclusion and exclusion lists.
  * Rules:
@@ -361,13 +424,48 @@ export class BillingService {
   }
 
   /**
-   * Two-pass authoritative discount recomputation engine.
+   * Builds a structured pre-loyalty invoice-level discount entry for a manual
+   * discount provided at checkout or draft update time so breakdowns
+   * (Invoice Details, PDF, Receipt, Discount History) never lose visibility
+   * of the manual discount as an unitemized scalar.
+   */
+  buildManualCheckoutDiscountEntry(
+    amount,
+    userId = null,
+    reason = "Manual discount applied during checkout",
+  ) {
+    const value = Number(Number(amount || 0).toFixed(2));
+    if (!Number.isFinite(value) || value <= 0) {
+      return [];
+    }
+    return [
+      {
+        discountId: new mongoose.Types.ObjectId(),
+        name: "Manual Discount",
+        discountLevel: "invoice",
+        lineId: null,
+        discountType: "fixed",
+        enteredValue: value,
+        calculatedAmount: value,
+        reason,
+        appliedBy: userId || null,
+        appliedAt: new Date(),
+        calculationBasis: "pre_loyalty",
+        isLegacy: false,
+      },
+    ];
+  }
+
+  /**
+   * Authoritative multi-stage discount recomputation engine.
    * Pass 0: Line totals and subscription isolation
-   * Pass 1: Sequential line-level and selected-lines discounts on uncovered lines
-   * Pass 2: Sequential invoice-level discounts on remaining net uncovered pool
-   * Pass 3: Proportional allocation with last-line penny remainder
-   * Pass 4: Loyalty preview/redemption if applicable
-   * Pass 5: Total aggregation and payment status derivation
+   * Pass 1: Membership benefits (clamped to line total)
+   * Pass 2a: Pre-loyalty sequential line-level and selected-lines discounts
+   * Pass 2b: Pre-loyalty sequential invoice-level discounts + proportional allocation
+   * Pass 3: Existing loyalty redemption applied exactly once across remaining payable lines
+   * Pass 4: Post-loyalty discounts (line, selected_lines, and invoice) applied in
+   *         chronological order against post-benefit remaining payable balances
+   * Pass 5: Total aggregation, reconciliation, and payment status derivation
    */
   recalculateInvoiceFinancials(
     lines,
@@ -382,7 +480,7 @@ export class BillingService {
     // Pass 0: Line totals and subscription isolation
     for (const line of lines) {
       const lineTotal = Number(
-        Number(line.lineTotal || line.unitPrice * (line.quantity || 1)).toFixed(
+        Number(line.lineTotal ?? line.unitPrice * (line.quantity || 1) ?? 0).toFixed(
           2,
         ),
       );
@@ -399,6 +497,7 @@ export class BillingService {
         line.allocatedInvoiceDiscount = 0;
         line.discountAmount = 0;
         line.customerPayable = 0;
+        line.netUncoveredLineBase = 0;
       } else {
         line.subscriptionCoveredAmount = 0;
         eligibleUncoveredAmount = Number(
@@ -407,165 +506,268 @@ export class BillingService {
       }
     }
 
-    // Pass 1: Sequential line-level discounts
-    let lineDiscountsTotal = 0;
     const uncoveredLines = lines.filter((l) => !l.isCoveredBySubscription);
+    const remainingByLine = new Map();
+    const lineDiscountTotals = new Map();
+    const allocatedInvoiceByLine = new Map();
+    const totalDiscountByLine = new Map();
 
+    // Pass 1: Membership benefits
     for (const line of uncoveredLines) {
       const membershipDisc = this.getLineMembershipDiscount(line);
-      let remainingLineBase = Math.max(
+      const netAfterMembership = Math.max(
         0,
         Number((line.lineTotal - membershipDisc).toFixed(2)),
       );
-      let calculatedLineDiscount = 0;
-      const appliedDiscounts = Array.isArray(line.appliedDiscounts)
-        ? line.appliedDiscounts
-        : [];
-
-      for (const d of appliedDiscounts) {
-        let calc = 0;
-        if (d.discountType === "percentage") {
-          calc = Number(
-            ((remainingLineBase * d.enteredValue) / 100).toFixed(2),
-          );
-        } else {
-          // For fixed discount on a line (whether single-line or pre-allocated selected_lines),
-          // enteredValue is the fixed amount allocated to this line.
-          calc = Math.min(
-            remainingLineBase,
-            Number(Number(d.enteredValue).toFixed(2)),
-          );
-        }
-        calc = Math.max(0, calc);
-        d.calculatedAmount = calc;
-        calculatedLineDiscount = Number(
-          (calculatedLineDiscount + calc).toFixed(2),
-        );
-        remainingLineBase = Math.max(
-          0,
-          Number((remainingLineBase - calc).toFixed(2)),
-        );
-      }
-
-      line.lineDiscountTotal = calculatedLineDiscount;
-      lineDiscountsTotal = Number(
-        (lineDiscountsTotal + calculatedLineDiscount).toFixed(2),
-      );
-      line.netUncoveredLineBase = remainingLineBase;
+      remainingByLine.set(line, netAfterMembership);
+      lineDiscountTotals.set(line, 0);
+      allocatedInvoiceByLine.set(line, 0);
+      totalDiscountByLine.set(line, membershipDisc);
     }
 
-    // Pass 2: Sequential invoice-level discounts on remaining net uncovered pool
-    const netUncoveredPool = uncoveredLines.reduce(
-      (acc, l) => Number((acc + (l.netUncoveredLineBase || 0)).toFixed(2)),
-      0,
-    );
-    let remainingPool = netUncoveredPool;
+    const applySingleDiscountToBase = (discount, base) => {
+      let calc = 0;
+      if (discount.discountType === "percentage") {
+        calc = Number(((base * discount.enteredValue) / 100).toFixed(2));
+      } else {
+        calc = Math.min(
+          base,
+          Number(Number(discount.enteredValue || 0).toFixed(2)),
+        );
+      }
+      return Math.max(0, calc);
+    };
+
+    let lineDiscountsTotal = 0;
     let invoiceDiscountsTotal = 0;
     const invDiscounts = Array.isArray(invoiceAppliedDiscounts)
       ? invoiceAppliedDiscounts
       : [];
 
-    for (const d of invDiscounts) {
-      let calc = 0;
-      if (d.discountType === "percentage") {
-        calc = Number(((remainingPool * d.enteredValue) / 100).toFixed(2));
-      } else {
-        calc = Math.min(
-          remainingPool,
-          Number(Number(d.enteredValue).toFixed(2)),
-        );
-      }
-      calc = Math.max(0, calc);
-      d.calculatedAmount = calc;
-      invoiceDiscountsTotal = Number((invoiceDiscountsTotal + calc).toFixed(2));
-      remainingPool = Math.max(0, Number((remainingPool - calc).toFixed(2)));
-    }
+    // Pass 2a: Pre-loyalty line-level & selected-lines discounts
+    for (const line of uncoveredLines) {
+      let remBase = remainingByLine.get(line);
+      const appliedDiscounts = Array.isArray(line.appliedDiscounts)
+        ? line.appliedDiscounts
+        : [];
 
-    // Pass 3: Proportional invoice discount allocation across uncovered lines
-    let remainingInvoiceDiscountToDistribute = invoiceDiscountsTotal;
-
-    for (let i = 0; i < uncoveredLines.length; i++) {
-      const line = uncoveredLines[i];
-      const isLast = i === uncoveredLines.length - 1;
-
-      if (netUncoveredPool === 0 || invoiceDiscountsTotal === 0) {
-        line.allocatedInvoiceDiscount = 0;
-      } else if (isLast) {
-        line.allocatedInvoiceDiscount = Number(
-          remainingInvoiceDiscountToDistribute.toFixed(2),
+      for (const d of appliedDiscounts) {
+        if (d.calculationBasis === "post_loyalty") {
+          continue;
+        }
+        const calc = applySingleDiscountToBase(d, remBase);
+        d.calculatedAmount = calc;
+        remBase = Math.max(0, Number((remBase - calc).toFixed(2)));
+        lineDiscountTotals.set(
+          line,
+          Number((lineDiscountTotals.get(line) + calc).toFixed(2)),
         );
-        remainingInvoiceDiscountToDistribute = 0;
-      } else {
-        const proportional = Number(
-          (
-            (line.netUncoveredLineBase / netUncoveredPool) *
-            invoiceDiscountsTotal
-          ).toFixed(2),
+        totalDiscountByLine.set(
+          line,
+          Number((totalDiscountByLine.get(line) + calc).toFixed(2)),
         );
-        const allocated = Math.min(
-          remainingInvoiceDiscountToDistribute,
-          proportional,
-        );
-        line.allocatedInvoiceDiscount = allocated;
-        remainingInvoiceDiscountToDistribute = Number(
-          (remainingInvoiceDiscountToDistribute - allocated).toFixed(2),
-        );
+        lineDiscountsTotal = Number((lineDiscountsTotal + calc).toFixed(2));
       }
 
-      const membershipDisc = this.getLineMembershipDiscount(line);
-      line.discountAmount = Number(
-        (
-          membershipDisc +
-          (line.lineDiscountTotal || 0) +
-          (line.allocatedInvoiceDiscount || 0)
-        ).toFixed(2),
-      );
-      line.customerPayable = Math.max(
-        0,
-        Number((line.lineTotal - line.discountAmount).toFixed(2)),
-      );
+      remainingByLine.set(line, remBase);
+      line.netUncoveredLineBase = remBase;
     }
 
-    // Pass 4: Loyalty discount (cannot exceed remaining uncovered pool)
-    const postInvoiceDiscountPool = Math.max(
+    // Pass 2b: Pre-loyalty invoice-level discounts
+    const preLoyaltyInvDiscounts = invDiscounts.filter(
+      (d) => d.calculationBasis !== "post_loyalty",
+    );
+    let preLoyaltyInvPool = uncoveredLines.reduce(
+      (acc, l) => Number((acc + remainingByLine.get(l)).toFixed(2)),
       0,
-      Number((netUncoveredPool - invoiceDiscountsTotal).toFixed(2)),
     );
-    const loyaltyDiscountAmount = Math.min(
-      postInvoiceDiscountPool,
-      Math.max(0, Number(Number(existingLoyaltyDiscount || 0).toFixed(2))),
-    );
+    let preLoyaltyInvDiscountTotal = 0;
 
-    // Distribute loyaltyDiscountAmount proportionally across remaining customerPayable lines
-    // so line.discountAmount and line.customerPayable stay reconciled with header payableAmount.
-    if (loyaltyDiscountAmount > 0 && postInvoiceDiscountPool > 0) {
-      const loyaltyEligibleLines = uncoveredLines.filter(
-        (l) => (l.customerPayable || 0) > 0,
+    for (const d of preLoyaltyInvDiscounts) {
+      const calc = applySingleDiscountToBase(d, preLoyaltyInvPool);
+      d.calculatedAmount = calc;
+      preLoyaltyInvDiscountTotal = Number(
+        (preLoyaltyInvDiscountTotal + calc).toFixed(2),
       );
-      let remainingLoyalty = loyaltyDiscountAmount;
-      loyaltyEligibleLines.forEach((line, idx) => {
-        const isLast = idx === loyaltyEligibleLines.length - 1;
-        const share = isLast
-          ? Number(remainingLoyalty.toFixed(2))
-          : Math.min(
-              line.customerPayable,
-              Number(
-                (
-                  (line.customerPayable / postInvoiceDiscountPool) *
-                  loyaltyDiscountAmount
-                ).toFixed(2),
-              ),
-            );
-        remainingLoyalty = Number((remainingLoyalty - share).toFixed(2));
-        line.discountAmount = Number(((line.discountAmount || 0) + share).toFixed(2));
-        line.customerPayable = Math.max(
-          0,
-          Number((line.customerPayable - share).toFixed(2)),
-        );
+      invoiceDiscountsTotal = Number((invoiceDiscountsTotal + calc).toFixed(2));
+      preLoyaltyInvPool = Math.max(
+        0,
+        Number((preLoyaltyInvPool - calc).toFixed(2)),
+      );
+    }
+
+    if (preLoyaltyInvDiscountTotal > 0) {
+      const allocations = allocateAmountProportionallyLastLineRemainder(
+        preLoyaltyInvDiscountTotal,
+        uncoveredLines.map((l) => ({ capacity: remainingByLine.get(l) })),
+      );
+      uncoveredLines.forEach((line, idx) => {
+        const alloc = allocations[idx];
+        if (alloc > 0) {
+          allocatedInvoiceByLine.set(
+            line,
+            Number((allocatedInvoiceByLine.get(line) + alloc).toFixed(2)),
+          );
+          totalDiscountByLine.set(
+            line,
+            Number((totalDiscountByLine.get(line) + alloc).toFixed(2)),
+          );
+          remainingByLine.set(
+            line,
+            Math.max(0, Number((remainingByLine.get(line) - alloc).toFixed(2))),
+          );
+        }
       });
     }
 
-    // Pass 5: Total aggregation & reconciliation
+    // Pass 3: Existing loyalty redemption (applied exactly once across remaining payable)
+    const postPreLoyaltyPool = uncoveredLines.reduce(
+      (acc, l) => Number((acc + remainingByLine.get(l)).toFixed(2)),
+      0,
+    );
+    const loyaltyDiscountAmount = Math.min(
+      postPreLoyaltyPool,
+      Math.max(0, Number(Number(existingLoyaltyDiscount || 0).toFixed(2))),
+    );
+
+    if (loyaltyDiscountAmount > 0 && postPreLoyaltyPool > 0) {
+      const loyaltyAllocations = allocateAmountProportionallyLastLineRemainder(
+        loyaltyDiscountAmount,
+        uncoveredLines.map((l) => ({ capacity: remainingByLine.get(l) })),
+      );
+      uncoveredLines.forEach((line, idx) => {
+        const share = loyaltyAllocations[idx];
+        if (share > 0) {
+          totalDiscountByLine.set(
+            line,
+            Number((totalDiscountByLine.get(line) + share).toFixed(2)),
+          );
+          remainingByLine.set(
+            line,
+            Math.max(0, Number((remainingByLine.get(line) - share).toFixed(2))),
+          );
+        }
+      });
+    }
+
+    // Pass 4: Post-loyalty discounts applied in chronological order on remaining payable balances
+    const postLoyaltyOps = [];
+    const seenPostLineDiscountIds = new Map();
+
+    for (const line of uncoveredLines) {
+      const appliedDiscounts = Array.isArray(line.appliedDiscounts)
+        ? line.appliedDiscounts
+        : [];
+      appliedDiscounts.forEach((d, arrIdx) => {
+        if (d.calculationBasis !== "post_loyalty") return;
+        const key = d.discountId
+          ? d.discountId.toString()
+          : `line-${arrIdx}-${Math.random()}`;
+        const timestamp = d.appliedAt ? new Date(d.appliedAt).getTime() : 0;
+        if (seenPostLineDiscountIds.has(key)) {
+          seenPostLineDiscountIds.get(key).entries.push({ line, discount: d });
+        } else {
+          const op = {
+            kind: "line",
+            timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+            order: postLoyaltyOps.length,
+            entries: [{ line, discount: d }],
+          };
+          seenPostLineDiscountIds.set(key, op);
+          postLoyaltyOps.push(op);
+        }
+      });
+    }
+
+    invDiscounts.forEach((d, arrIdx) => {
+      if (d.calculationBasis !== "post_loyalty") return;
+      const timestamp = d.appliedAt ? new Date(d.appliedAt).getTime() : 0;
+      postLoyaltyOps.push({
+        kind: "invoice",
+        timestamp: Number.isFinite(timestamp) ? timestamp : 0,
+        order: 100000 + arrIdx,
+        discount: d,
+      });
+    });
+
+    postLoyaltyOps.sort((a, b) => {
+      if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+      return a.order - b.order;
+    });
+
+    for (const op of postLoyaltyOps) {
+      if (op.kind === "line") {
+        for (const { line, discount } of op.entries) {
+          const remBase = remainingByLine.get(line);
+          const calc = applySingleDiscountToBase(discount, remBase);
+          discount.calculatedAmount = calc;
+          if (calc > 0) {
+            remainingByLine.set(
+              line,
+              Math.max(0, Number((remBase - calc).toFixed(2))),
+            );
+            lineDiscountTotals.set(
+              line,
+              Number((lineDiscountTotals.get(line) + calc).toFixed(2)),
+            );
+            totalDiscountByLine.set(
+              line,
+              Number((totalDiscountByLine.get(line) + calc).toFixed(2)),
+            );
+            lineDiscountsTotal = Number((lineDiscountsTotal + calc).toFixed(2));
+          }
+        }
+      } else {
+        const d = op.discount;
+        const pool = uncoveredLines.reduce(
+          (acc, l) => Number((acc + remainingByLine.get(l)).toFixed(2)),
+          0,
+        );
+        const calc = applySingleDiscountToBase(d, pool);
+        d.calculatedAmount = calc;
+        if (calc > 0) {
+          invoiceDiscountsTotal = Number(
+            (invoiceDiscountsTotal + calc).toFixed(2),
+          );
+          const allocations = allocateAmountProportionallyLastLineRemainder(
+            calc,
+            uncoveredLines.map((l) => ({ capacity: remainingByLine.get(l) })),
+          );
+          uncoveredLines.forEach((line, idx) => {
+            const alloc = allocations[idx];
+            if (alloc > 0) {
+              allocatedInvoiceByLine.set(
+                line,
+                Number((allocatedInvoiceByLine.get(line) + alloc).toFixed(2)),
+              );
+              totalDiscountByLine.set(
+                line,
+                Number((totalDiscountByLine.get(line) + alloc).toFixed(2)),
+              );
+              remainingByLine.set(
+                line,
+                Math.max(
+                  0,
+                  Number((remainingByLine.get(line) - alloc).toFixed(2)),
+                ),
+              );
+            }
+          });
+        }
+      }
+    }
+
+    // Pass 5: Persist per-line fields and reconcile invoice totals
+    for (const line of uncoveredLines) {
+      line.lineDiscountTotal = lineDiscountTotals.get(line);
+      line.allocatedInvoiceDiscount = allocatedInvoiceByLine.get(line);
+      line.discountAmount = totalDiscountByLine.get(line);
+      line.customerPayable = Math.max(
+        0,
+        Number(remainingByLine.get(line).toFixed(2)),
+      );
+    }
+
     const membershipDiscountTotal = this.sumLineMembershipDiscounts(lines);
     const discountTotal = Number(
       (
@@ -1609,14 +1811,17 @@ export class BillingService {
       }
     }
 
-    const totalDiscountToAllocate = Number(
-      (standardDiscount + loyaltyDiscountAmount).toFixed(2),
+    const manualDiscountEntries = this.buildManualCheckoutDiscountEntry(
+      standardDiscount,
+      userId,
     );
 
-    // Calculate totals and allocate discount to uncovered lines strictly
-    const totals = this.calculateInvoiceTotals(
+    // Calculate totals and allocate manual & loyalty discounts separately to uncovered lines
+    const totals = this.recalculateInvoiceFinancials(
       invoiceLines,
-      totalDiscountToAllocate,
+      manualDiscountEntries,
+      loyaltyDiscountAmount,
+      0,
     );
 
     const amountPaid = 0;
@@ -1638,7 +1843,10 @@ export class BillingService {
       customerSnapshot,
       lines: invoiceLines,
       subtotal: totals.subtotal,
+      lineDiscountsTotal: totals.lineDiscountsTotal,
+      invoiceDiscountsTotal: totals.invoiceDiscountsTotal,
       discountTotal: totals.discountTotal,
+      appliedDiscounts: manualDiscountEntries,
       loyaltyRedeemedPoints,
       loyaltyDiscountAmount,
       grossPayable: totals.grossPayable,
@@ -1940,12 +2148,15 @@ export class BillingService {
       }
     }
 
-    const totalDiscountToAllocate = Number(
-      (standardDiscount + loyaltyDiscountAmount).toFixed(2),
+    const manualDiscountEntries = this.buildManualCheckoutDiscountEntry(
+      standardDiscount,
+      userId,
     );
-    const totals = this.calculateInvoiceTotals(
+    const totals = this.recalculateInvoiceFinancials(
       invoiceLines,
-      totalDiscountToAllocate,
+      manualDiscountEntries,
+      loyaltyDiscountAmount,
+      0,
     );
 
     const amountPaid = 0;
@@ -1969,7 +2180,10 @@ export class BillingService {
       customerSnapshot,
       lines: invoiceLines,
       subtotal: totals.subtotal,
+      lineDiscountsTotal: totals.lineDiscountsTotal,
+      invoiceDiscountsTotal: totals.invoiceDiscountsTotal,
       discountTotal: totals.discountTotal,
+      appliedDiscounts: manualDiscountEntries,
       loyaltyRedeemedPoints,
       loyaltyDiscountAmount,
       grossPayable: totals.grossPayable,
@@ -2223,12 +2437,15 @@ export class BillingService {
       }
     }
 
-    const totalDiscountToAllocate = Number(
-      (standardDiscount + loyaltyDiscountAmount).toFixed(2),
+    const manualDiscountEntries = this.buildManualCheckoutDiscountEntry(
+      standardDiscount,
+      userId,
     );
-    const totals = this.calculateInvoiceTotals(
+    const totals = this.recalculateInvoiceFinancials(
       invoiceLines,
-      totalDiscountToAllocate,
+      manualDiscountEntries,
+      loyaltyDiscountAmount,
+      0,
     );
 
     const amountPaid = 0;
@@ -2251,7 +2468,10 @@ export class BillingService {
       customerSnapshot,
       lines: invoiceLines,
       subtotal: totals.subtotal,
+      lineDiscountsTotal: totals.lineDiscountsTotal,
+      invoiceDiscountsTotal: totals.invoiceDiscountsTotal,
       discountTotal: totals.discountTotal,
+      appliedDiscounts: manualDiscountEntries,
       loyaltyRedeemedPoints,
       loyaltyDiscountAmount,
       grossPayable: totals.grossPayable,
@@ -3803,12 +4023,18 @@ export class BillingService {
       }
     }
 
-    // Preserve per-line membership discounts and allocate any manual/loyalty discount
-    // proportionally across remaining uncovered line balances.
-    const additionalDiscount = Number(
-      (manualDiscount + loyaltyDiscountAmount).toFixed(2),
+    // Preserve per-line membership discounts and record manual/loyalty discounts separately
+    // across remaining uncovered line balances.
+    const manualDiscountEntries = this.buildManualCheckoutDiscountEntry(
+      manualDiscount,
+      userId,
     );
-    const totals = this.calculateInvoiceTotals(invoiceLines, additionalDiscount);
+    const totals = this.recalculateInvoiceFinancials(
+      invoiceLines,
+      manualDiscountEntries,
+      loyaltyDiscountAmount,
+      0,
+    );
 
     const amountPaid = 0;
     const amountDue = totals.payableAmount;
@@ -3837,7 +4063,10 @@ export class BillingService {
       invoiceDoc.customerSnapshot = customerSnapshot;
       invoiceDoc.lines = invoiceLines;
       invoiceDoc.subtotal = totals.subtotal;
+      invoiceDoc.lineDiscountsTotal = totals.lineDiscountsTotal;
+      invoiceDoc.invoiceDiscountsTotal = totals.invoiceDiscountsTotal;
       invoiceDoc.discountTotal = totals.discountTotal;
+      invoiceDoc.appliedDiscounts = manualDiscountEntries;
       invoiceDoc.loyaltyRedeemedPoints = loyaltyRedeemedPoints;
       invoiceDoc.loyaltyDiscountAmount = loyaltyDiscountAmount;
       invoiceDoc.grossPayable = totals.grossPayable;
@@ -3877,7 +4106,10 @@ export class BillingService {
         customerSnapshot,
         lines: invoiceLines,
         subtotal: totals.subtotal,
+        lineDiscountsTotal: totals.lineDiscountsTotal,
+        invoiceDiscountsTotal: totals.invoiceDiscountsTotal,
         discountTotal: totals.discountTotal,
+        appliedDiscounts: manualDiscountEntries,
         loyaltyRedeemedPoints,
         loyaltyDiscountAmount,
         grossPayable: totals.grossPayable,
@@ -4338,14 +4570,24 @@ export class BillingService {
         }
       }
 
-      const totalDiscount = Number(
-        (standardDiscount + loyaltyDiscountAmount).toFixed(2),
+      const manualDiscountEntries = this.buildManualCheckoutDiscountEntry(
+        standardDiscount,
+        userId,
+        "Manual discount applied on draft invoice update",
       );
-      const totals = this.calculateInvoiceTotals(lines, totalDiscount);
+      const totals = this.recalculateInvoiceFinancials(
+        lines,
+        manualDiscountEntries,
+        loyaltyDiscountAmount,
+        invoice.amountPaid || 0,
+      );
 
       invoice.lines = lines;
       invoice.subtotal = totals.subtotal;
+      invoice.lineDiscountsTotal = totals.lineDiscountsTotal;
+      invoice.invoiceDiscountsTotal = totals.invoiceDiscountsTotal;
       invoice.discountTotal = totals.discountTotal;
+      invoice.appliedDiscounts = manualDiscountEntries;
       invoice.loyaltyRedeemedPoints = loyaltyRedeemedPoints;
       invoice.loyaltyDiscountAmount = loyaltyDiscountAmount;
       if (loyaltyRedeemedPoints === 0) {
@@ -4492,7 +4734,13 @@ export class BillingService {
         (invoice.subscriptionCoveredAmount || 0).toFixed(2),
       ),
       eligibleUncoveredAmount: Number(
-        (invoice.eligibleUncoveredAmount || 0).toFixed(2),
+        (
+          invoice.eligibleUncoveredAmount ??
+          Math.max(
+            0,
+            (invoice.subtotal || 0) - (invoice.subscriptionCoveredAmount || 0),
+          )
+        ).toFixed(2),
       ),
       lineDiscountsTotal: Number((invoice.lineDiscountsTotal || 0).toFixed(2)),
       invoiceDiscountsTotal: Number(
@@ -4597,6 +4845,7 @@ export class BillingService {
           reason: "Legacy unitemized invoice discount",
           appliedBy: invoice.createdBy || null,
           appliedAt: invoice.createdAt || new Date(),
+          calculationBasis: "pre_loyalty",
           isLegacy: true,
         },
       ];
@@ -4623,6 +4872,12 @@ export class BillingService {
       reason,
     } = payload;
     const val = Number(Number(enteredValue).toFixed(2));
+    if (!Number.isFinite(val) || val <= 0) {
+      throw new AppError("Discount value must be greater than zero", 400);
+    }
+    if (discountType === "percentage" && val > 100) {
+      throw new AppError("Percentage discount cannot exceed 100%", 400);
+    }
 
     const invoice = await Invoice.findOne({
       _id: id,
@@ -4637,6 +4892,14 @@ export class BillingService {
       throw new AppError("Target branchId does not match invoice branch", 400);
     }
     if (invoice.status !== "draft") {
+      logger.warn("Invoice discount rejected: invalid invoice status", {
+        operation: "applyInvoiceDiscount",
+        invoiceId: invoice._id.toString(),
+        discountLevel,
+        discountType,
+        validationCategory: "invalid_status",
+        status: invoice.status,
+      });
       throw new AppError(
         `Cannot apply discount to an invoice with status '${invoice.status}'. Only draft invoices may be discounted.`,
         400,
@@ -4653,6 +4916,51 @@ export class BillingService {
     const invoiceAppliedDiscounts = (invoice.appliedDiscounts || []).map((d) =>
       d.toObject ? d.toObject() : { ...d },
     );
+
+    // Compute authoritative pre-mutation remaining payable balances (after subscription,
+    // membership, existing line/invoice discounts, and existing loyalty redemption)
+    const preFinancials = this.recalculateInvoiceFinancials(
+      lines,
+      invoiceAppliedDiscounts,
+      invoice.loyaltyDiscountAmount || 0,
+      invoice.amountPaid || 0,
+    );
+    const preRemainingByLineId = new Map(
+      lines.map((l) => [
+        l._id.toString(),
+        Math.max(0, Number(Number(l.customerPayable || 0).toFixed(2))),
+      ]),
+    );
+
+    // Determine monotonic timestamp and calculation basis so new discounts always
+    // calculate on the post-benefit remaining payable and preserve exact stacking order.
+    let maxExistingTimestamp = 0;
+    const recordTs = (d) => {
+      const ts = d?.appliedAt ? new Date(d.appliedAt).getTime() : 0;
+      if (Number.isFinite(ts) && ts > maxExistingTimestamp) {
+        maxExistingTimestamp = ts;
+      }
+    };
+    invoiceAppliedDiscounts.forEach(recordTs);
+    lines.forEach((l) => (l.appliedDiscounts || []).forEach(recordTs));
+    const appliedAt = new Date(Math.max(Date.now(), maxExistingTimestamp + 1));
+
+    const hasLoyalty = Number(invoice.loyaltyDiscountAmount || 0) > 0;
+    const hasPostLoyaltyDiscount =
+      invoiceAppliedDiscounts.some(
+        (d) => d.calculationBasis === "post_loyalty",
+      ) ||
+      lines.some(
+        (l) =>
+          Array.isArray(l.appliedDiscounts) &&
+          l.appliedDiscounts.some((d) => d.calculationBasis === "post_loyalty"),
+      );
+    const hasPriorInvoiceDiscount = invoiceAppliedDiscounts.length > 0;
+    const calculationBasis =
+      hasLoyalty || hasPostLoyaltyDiscount || hasPriorInvoiceDiscount
+        ? "post_loyalty"
+        : "pre_loyalty";
+
     let targetLineName = null;
     let targetLineId = null;
     let targetLineIds = undefined;
@@ -4674,6 +4982,15 @@ export class BillingService {
           400,
         );
       }
+      const lineEligibleBase = preRemainingByLineId.get(
+        targetLine._id.toString(),
+      ) || 0;
+      if (lineEligibleBase <= 0) {
+        throw new AppError(
+          "This line has no remaining payable balance eligible for a discount.",
+          400,
+        );
+      }
       targetLineName = targetLine.name;
       targetLineId = targetLine._id;
       targetLine.appliedDiscounts = targetLine.appliedDiscounts || [];
@@ -4687,7 +5004,8 @@ export class BillingService {
         calculatedAmount: 0, // Calculated during recomputation
         reason,
         appliedBy: userId || null,
-        appliedAt: new Date(),
+        appliedAt,
+        calculationBasis,
         isLegacy: false,
       });
     } else if (discountLevel === "selected_lines") {
@@ -4725,11 +5043,22 @@ export class BillingService {
         selectedLines.push(found);
       }
 
-      targetLineIds = selectedLines.map((l) => l._id);
-      targetLineName = selectedLines.map((l) => l.name).join(", ");
+      // Exclude zero-payable lines from the eligible discount base
+      const eligibleSelectedLines = selectedLines.filter(
+        (line) => (preRemainingByLineId.get(line._id.toString()) || 0) > 0,
+      );
+      if (eligibleSelectedLines.length === 0) {
+        throw new AppError(
+          "Selected lines have no remaining payable balance eligible for a discount.",
+          400,
+        );
+      }
+
+      targetLineIds = eligibleSelectedLines.map((l) => l._id);
+      targetLineName = eligibleSelectedLines.map((l) => l.name).join(", ");
 
       if (discountType === "percentage") {
-        for (const line of selectedLines) {
+        for (const line of eligibleSelectedLines) {
           line.appliedDiscounts = line.appliedDiscounts || [];
           line.appliedDiscounts.push({
             discountId: newDiscountId,
@@ -4742,60 +5071,35 @@ export class BillingService {
             calculatedAmount: 0,
             reason,
             appliedBy: userId || null,
-            appliedAt: new Date(),
+            appliedAt,
+            calculationBasis,
             isLegacy: false,
           });
         }
       } else {
-        // Fixed amount discount across selected lines
-        // 1. Calculate eligible undiscounted base for each selected line (lineTotal - existing line discounts)
-        const lineEligibleBases = [];
-        let totalEligibleBase = 0;
+        // Fixed amount discount across selected eligible lines using their authoritative
+        // remaining payable balance (after subscription, membership, prior discounts, and loyalty).
+        const lineEligibleBases = eligibleSelectedLines.map((line) => ({
+          line,
+          capacity: preRemainingByLineId.get(line._id.toString()) || 0,
+        }));
+        const totalEligibleBase = lineEligibleBases.reduce(
+          (sum, item) => Number((sum + item.capacity).toFixed(2)),
+          0,
+        );
 
-        for (const line of selectedLines) {
-          let remBase = line.lineTotal;
-          for (const d of line.appliedDiscounts || []) {
-            let c = 0;
-            if (d.discountType === "percentage") {
-              c = Number(((remBase * d.enteredValue) / 100).toFixed(2));
-            } else {
-              c = Math.min(remBase, Number(Number(d.enteredValue).toFixed(2)));
-            }
-            c = Math.max(0, c);
-            remBase = Math.max(0, Number((remBase - c).toFixed(2)));
-          }
-          lineEligibleBases.push({ line, eligibleBase: remBase });
-          totalEligibleBase = Number((totalEligibleBase + remBase).toFixed(2));
-        }
-
-        // Align with preview behavior: clamp requested fixed amount to total remaining eligible amount
+        // Clamp requested fixed amount to total remaining eligible amount
         const effectiveVal = Math.min(val, totalEligibleBase);
 
-        // 2. Allocate proportionally across selected lines with two-decimal rounding & remainder assigned to the last line
-        let remainingToDistribute = effectiveVal;
+        // Allocate proportionally using integer paise with remainder on the last eligible line
+        const allocations = allocateAmountProportionallyLastLineRemainder(
+          effectiveVal,
+          lineEligibleBases,
+        );
+
         for (let i = 0; i < lineEligibleBases.length; i++) {
           const item = lineEligibleBases[i];
-          const isLast = i === lineEligibleBases.length - 1;
-          let alloc = 0;
-
-          if (totalEligibleBase === 0 || effectiveVal === 0) {
-            alloc = 0;
-          } else if (isLast) {
-            alloc = Number(remainingToDistribute.toFixed(2));
-            alloc = Math.min(alloc, item.eligibleBase);
-            remainingToDistribute = 0;
-          } else {
-            const prop = Number(
-              ((item.eligibleBase / totalEligibleBase) * effectiveVal).toFixed(
-                2,
-              ),
-            );
-            alloc = Math.min(remainingToDistribute, prop);
-            alloc = Math.min(alloc, item.eligibleBase);
-            remainingToDistribute = Number(
-              (remainingToDistribute - alloc).toFixed(2),
-            );
-          }
+          const alloc = allocations[i];
 
           item.line.appliedDiscounts = item.line.appliedDiscounts || [];
           item.line.appliedDiscounts.push({
@@ -4809,13 +5113,20 @@ export class BillingService {
             calculatedAmount: alloc,
             reason,
             appliedBy: userId || null,
-            appliedAt: new Date(),
+            appliedAt,
+            calculationBasis,
             isLegacy: false,
           });
         }
       }
     } else {
       // Invoice-level discount
+      if ((preFinancials.payableAmount || 0) <= 0) {
+        throw new AppError(
+          "This invoice has no remaining payable balance eligible for a discount.",
+          400,
+        );
+      }
       invoiceAppliedDiscounts.push({
         discountId: newDiscountId,
         name: name || "Discount",
@@ -4826,7 +5137,8 @@ export class BillingService {
         calculatedAmount: 0,
         reason,
         appliedBy: userId || null,
-        appliedAt: new Date(),
+        appliedAt,
+        calculationBasis,
         isLegacy: false,
       });
     }
@@ -4841,6 +5153,14 @@ export class BillingService {
 
     // Partial-payment guard: new payable amount cannot be less than what customer already paid
     if (financials.payableAmount < (invoice.amountPaid || 0)) {
+      logger.warn("Invoice discount rejected: payable below amount paid", {
+        operation: "applyInvoiceDiscount",
+        invoiceId: invoice._id.toString(),
+        discountLevel,
+        discountType,
+        calculationBasis,
+        validationCategory: "payment_protection",
+      });
       throw new AppError(
         `Cannot apply discount. Resulting payable amount (₹${financials.payableAmount.toFixed(2)}) cannot be less than amount already paid (₹${(invoice.amountPaid || 0).toFixed(2)}). Please void or refund payments first.`,
         400,
@@ -4950,11 +5270,30 @@ export class BillingService {
       returnDocument: 'after',
     });
     if (!updatedInvoice) {
+      logger.warn("Invoice discount conflict: concurrent modification", {
+        operation: "applyInvoiceDiscount",
+        invoiceId: invoice._id.toString(),
+        discountLevel,
+        discountType,
+        calculationBasis,
+        validationCategory: "version_conflict",
+      });
       throw new AppError(
         "Invoice was modified concurrently. Please refresh and retry.",
         409,
       );
     }
+
+    logger.info("Invoice discount applied", {
+      operation: "applyInvoiceDiscount",
+      invoiceId: updatedInvoice._id.toString(),
+      invoiceNumber: updatedInvoice.invoiceNumber,
+      discountLevel,
+      discountType,
+      calculationBasis,
+      calculatedDiscountAmount,
+      outcome: "applied",
+    });
 
     // Secondary global AuditLog emission
     await this.emitDiscountAuditLog(
@@ -5068,80 +5407,91 @@ export class BillingService {
       throw new AppError("Percentage discount cannot exceed 100%", 400);
     }
 
-    // Apply updated value based on level
+    // Apply updated value based on level (preserve original appliedAt and calculationBasis)
     if (foundLevel === "line") {
       foundDiscount.enteredValue = val;
       foundDiscount.reason = reason;
       foundDiscount.appliedBy = userId || null;
-      foundDiscount.appliedAt = new Date();
+      foundDiscount.appliedAt = foundDiscount.appliedAt || new Date();
     } else if (foundLevel === "selected_lines") {
       if (foundDiscount.discountType === "percentage") {
         for (const item of matchingLineEntries) {
           item.discount.enteredValue = val;
           item.discount.reason = reason;
           item.discount.appliedBy = userId || null;
-          item.discount.appliedAt = new Date();
+          item.discount.appliedAt = item.discount.appliedAt || new Date();
         }
       } else {
         // Fixed discount modification across multiple selected lines
-        // 1. Calculate eligible base for each selected line PRIOR to this discount
-        const lineEligibleBases = [];
-        let totalEligibleBase = 0;
-
-        for (const item of matchingLineEntries) {
-          const l = item.line;
-          let remBase = l.lineTotal;
-          for (const d of l.appliedDiscounts || []) {
-            if (d.discountId.toString() === discountId.toString()) {
-              continue; // Exclude current discount being modified
+        // 1. Compute authoritative eligible base for each selected line PRIOR to this discount
+        //    (respecting subscription, membership, prior discounts, and calculationBasis)
+        const targetBasis = foundDiscount.calculationBasis || "pre_loyalty";
+        const targetTs = foundDiscount.appliedAt
+          ? new Date(foundDiscount.appliedAt).getTime()
+          : Infinity;
+        const baseLines = lines.map((l) => ({
+          ...l,
+          appliedDiscounts: (l.appliedDiscounts || [])
+            .filter((d) => {
+              if (d.discountId.toString() === discountId.toString()) return false;
+              if (targetBasis !== "post_loyalty") {
+                return d.calculationBasis !== "post_loyalty";
+              }
+              const dTs = d.appliedAt ? new Date(d.appliedAt).getTime() : 0;
+              return d.calculationBasis !== "post_loyalty" || dTs <= targetTs;
+            })
+            .map((d) => ({ ...d })),
+        }));
+        const baseInvDiscounts = invoiceAppliedDiscounts
+          .filter((d) => {
+            if (targetBasis !== "post_loyalty") {
+              return d.calculationBasis !== "post_loyalty";
             }
-            let c = 0;
-            if (d.discountType === "percentage") {
-              c = Number(((remBase * d.enteredValue) / 100).toFixed(2));
-            } else {
-              c = Math.min(remBase, Number(Number(d.enteredValue).toFixed(2)));
-            }
-            c = Math.max(0, c);
-            remBase = Math.max(0, Number((remBase - c).toFixed(2)));
-          }
-          lineEligibleBases.push({ item, eligibleBase: remBase });
-          totalEligibleBase = Number((totalEligibleBase + remBase).toFixed(2));
-        }
+            const dTs = d.appliedAt ? new Date(d.appliedAt).getTime() : 0;
+            return d.calculationBasis !== "post_loyalty" || dTs <= targetTs;
+          })
+          .map((d) => ({ ...d }));
 
-        // Align with preview behavior: clamp requested fixed amount to total remaining eligible amount
+        this.recalculateInvoiceFinancials(
+          baseLines,
+          baseInvDiscounts,
+          targetBasis === "post_loyalty"
+            ? invoice.loyaltyDiscountAmount || 0
+            : 0,
+          invoice.amountPaid || 0,
+        );
+
+        const baseByLineId = new Map(
+          baseLines.map((l) => [
+            l._id.toString(),
+            Math.max(0, Number(Number(l.customerPayable || 0).toFixed(2))),
+          ]),
+        );
+
+        const lineEligibleBases = matchingLineEntries.map((item) => ({
+          item,
+          capacity: baseByLineId.get(item.line._id.toString()) || 0,
+        }));
+        const totalEligibleBase = lineEligibleBases.reduce(
+          (sum, b) => Number((sum + b.capacity).toFixed(2)),
+          0,
+        );
+
+        // Clamp requested fixed amount to total remaining eligible amount
         const effectiveVal = Math.min(val, totalEligibleBase);
 
-        // 2. Re-allocate proportionally
-        let remainingToDistribute = effectiveVal;
+        // 2. Re-allocate proportionally using integer paise with last-line remainder
+        const allocations = allocateAmountProportionallyLastLineRemainder(
+          effectiveVal,
+          lineEligibleBases,
+        );
         for (let i = 0; i < lineEligibleBases.length; i++) {
           const baseItem = lineEligibleBases[i];
-          const isLast = i === lineEligibleBases.length - 1;
-          let alloc = 0;
-
-          if (totalEligibleBase === 0 || effectiveVal === 0) {
-            alloc = 0;
-          } else if (isLast) {
-            alloc = Number(remainingToDistribute.toFixed(2));
-            alloc = Math.min(alloc, baseItem.eligibleBase);
-            remainingToDistribute = 0;
-          } else {
-            const prop = Number(
-              (
-                (baseItem.eligibleBase / totalEligibleBase) *
-                effectiveVal
-              ).toFixed(2),
-            );
-            alloc = Math.min(remainingToDistribute, prop);
-            alloc = Math.min(alloc, baseItem.eligibleBase);
-            remainingToDistribute = Number(
-              (remainingToDistribute - alloc).toFixed(2),
-            );
-          }
-
-          baseItem.item.discount.enteredValue = alloc;
+          baseItem.item.discount.enteredValue = allocations[i];
           baseItem.item.discount.reason = reason;
           baseItem.item.discount.appliedBy = userId || null;
-          baseItem.item.discount.appliedAt = new Date();
+          baseItem.item.discount.appliedAt =
+            baseItem.item.discount.appliedAt || new Date();
         }
       }
     } else {
@@ -5149,7 +5499,7 @@ export class BillingService {
       foundDiscount.enteredValue = val;
       foundDiscount.reason = reason;
       foundDiscount.appliedBy = userId || null;
-      foundDiscount.appliedAt = new Date();
+      foundDiscount.appliedAt = foundDiscount.appliedAt || new Date();
     }
 
     // Recompute all financials from scratch
@@ -6809,13 +7159,6 @@ export class BillingService {
         );
       }
 
-      if (invoice.status !== "finalized") {
-        throw new AppError(
-          `Cannot record payment on invoice with status '${invoice.status}'. Must be 'finalized'.`,
-          400,
-        );
-      }
-
       const hasInvoiceLines =
         Array.isArray(invoice.lines) && invoice.lines.length > 0;
       const allInvoiceLinesReturned =
@@ -6825,10 +7168,21 @@ export class BillingService {
             Number(line.quantity) > 0 &&
             Number(line.returnedQuantity || 0) >= Number(line.quantity),
         );
-      if (invoice.paymentStatus === "refunded" || allInvoiceLinesReturned) {
+      if (
+        invoice.status === "refunded" ||
+        invoice.paymentStatus === "refunded" ||
+        allInvoiceLinesReturned
+      ) {
         throw new AppError(
           "Cannot record payment on a fully refunded invoice",
           409,
+        );
+      }
+
+      if (invoice.status !== "finalized") {
+        throw new AppError(
+          `Cannot record payment on invoice with status '${invoice.status}'. Must be 'finalized'.`,
+          400,
         );
       }
 

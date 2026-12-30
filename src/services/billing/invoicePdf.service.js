@@ -389,6 +389,52 @@ export function generateInvoiceHtml({
       : null) ||
     "Unassigned";
 
+  const roundCurrency = (value) => {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 0;
+    return Math.round((num + Number.EPSILON) * 100) / 100;
+  };
+
+  const lineItems = invoice.items || invoice.lines || [];
+  const membershipDiscountTotal = roundCurrency(
+    lineItems.reduce(
+      (sum, item) => sum + Number(item.membershipDiscountAmount || 0),
+      0
+    )
+  );
+  const couponDiscountTotal = roundCurrency(
+    invoice.coupon?.calculatedDiscountAmount || 0
+  );
+  const lineDiscountsTotal = roundCurrency(invoice.lineDiscountsTotal || 0);
+  const invoiceDiscountsTotal = roundCurrency(
+    invoice.invoiceDiscountsTotal || 0
+  );
+  const loyaltyDiscountAmount = roundCurrency(
+    invoice.loyaltyDiscountAmount || 0
+  );
+  const itemizedDiscountTotal = roundCurrency(
+    membershipDiscountTotal +
+      couponDiscountTotal +
+      lineDiscountsTotal +
+      invoiceDiscountsTotal +
+      loyaltyDiscountAmount
+  );
+  const manualUnitemizedDiscount = Math.max(
+    0,
+    roundCurrency(Number(invoice.discountTotal || 0) - itemizedDiscountTotal)
+  );
+  const effectiveManualInvoiceDiscount = roundCurrency(
+    invoiceDiscountsTotal + manualUnitemizedDiscount
+  );
+  const otherAllocatedLabel =
+    loyaltyDiscountAmount > 0 && manualUnitemizedDiscount > 0
+      ? "Manual & loyalty share"
+      : loyaltyDiscountAmount > 0
+        ? "Loyalty share"
+        : manualUnitemizedDiscount > 0
+          ? "Invoice disc. share"
+          : "Allocated disc. share";
+
   // Services / Items rows
   const serviceRows = (invoice.lines || [])
     .map((line, index) => {
@@ -398,6 +444,9 @@ export function generateInvoiceHtml({
       const isMembershipItem = lineType === "membership";
       const isCovered = Boolean(line.isCoveredBySubscription);
       const qty = line.quantity ?? 1;
+      const lineTotal = roundCurrency(
+        line.lineTotal ?? Number(line.unitPrice || 0) * Number(qty)
+      );
       const staffName =
         line.staffId && typeof line.staffId === "object" && line.staffId.name
           ? line.staffId.name
@@ -414,12 +463,52 @@ export function generateInvoiceHtml({
             : "";
         benefitHtml = `<div class="sub-benefit">100% Covered via Plan${planLabel}</div>`;
       } else {
+        const membershipDisc = roundCurrency(line.membershipDiscountAmount || 0);
+        const appliedLineSum = roundCurrency(
+          (Array.isArray(line.appliedDiscounts) ? line.appliedDiscounts : []).reduce(
+            (sum, d) =>
+              sum + Number(d.calculatedAmount ?? d.calculatedDiscount ?? d.amount ?? 0),
+            0
+          )
+        );
+        const lineDisc = roundCurrency(
+          typeof line.lineDiscountTotal === "number"
+            ? line.lineDiscountTotal
+            : appliedLineSum
+        );
+        const allocatedInvDisc = roundCurrency(line.allocatedInvoiceDiscount || 0);
+        const knownLineDisc = roundCurrency(
+          membershipDisc + lineDisc + allocatedInvDisc
+        );
+        const fromDiscountField =
+          typeof line.discountAmount === "number"
+            ? roundCurrency(line.discountAmount)
+            : 0;
+        const fromPayable =
+          typeof line.customerPayable === "number"
+            ? Math.max(0, roundCurrency(lineTotal - Number(line.customerPayable)))
+            : 0;
+        const totalLineDisc = Math.max(knownLineDisc, fromDiscountField, fromPayable);
+        const otherAllocatedDisc = Math.max(
+          0,
+          roundCurrency(totalLineDisc - knownLineDisc)
+        );
+
         const badges = [];
-        if (line.membershipDiscountAmount > 0) {
-          badges.push(`<div class="sub-benefit">Membership Disc: -${formatCurrency(line.membershipDiscountAmount)}</div>`);
+        if (membershipDisc > 0) {
+          badges.push(`<div class="sub-benefit">Membership Disc: -${formatCurrency(membershipDisc)}</div>`);
         }
-        if (line.lineDiscountTotal > 0) {
-          badges.push(`<div class="text-sm text-muted">Line Disc: -${formatCurrency(line.lineDiscountTotal)}</div>`);
+        if (lineDisc > 0) {
+          badges.push(`<div class="text-sm text-muted">Line Disc: -${formatCurrency(lineDisc)}</div>`);
+        }
+        if (allocatedInvDisc > 0) {
+          badges.push(`<div class="text-sm text-muted">Invoice Disc Share: -${formatCurrency(allocatedInvDisc)}</div>`);
+        }
+        if (otherAllocatedDisc > 0) {
+          badges.push(`<div class="text-sm text-muted">${escapeHtml(otherAllocatedLabel)}: -${formatCurrency(otherAllocatedDisc)}</div>`);
+        }
+        if (badges.length > 1) {
+          badges.push(`<div class="text-sm font-bold text-dark" style="margin-top: 2px;">Total Disc: -${formatCurrency(totalLineDisc)}</div>`);
         }
         if (badges.length > 0) {
           benefitHtml = badges.join("");
@@ -886,7 +975,7 @@ export function generateInvoiceHtml({
         <th style="width: 5%;">#</th>
         <th style="width: 40%;">Service Description</th>
         <th style="width: 18%;" class="text-right">Unit Price</th>
-        <th style="width: 22%;">Benefit / Waived</th>
+        <th style="width: 22%;">Discount / Waived</th>
         <th style="width: 15%;" class="text-right">Payable</th>
       </tr>
     </thead>
@@ -923,18 +1012,14 @@ export function generateInvoiceHtml({
                 </div>`
               : ""
           }
-          ${(() => {
-            const membershipDiscountTotal = (invoice.items || invoice.lines || []).reduce(
-              (sum, item) => sum + (item.membershipDiscountAmount || 0),
-              0
-            );
-            return membershipDiscountTotal > 0
+          ${
+            membershipDiscountTotal > 0
               ? `<div class="summary-row sub-benefit" style="font-size: 11px; padding-left: 22px;">
                   <span>↳ Membership Benefit:</span>
                   <span class="font-mono">- ${formatCurrency(membershipDiscountTotal)}</span>
                 </div>`
-              : "";
-          })()}
+              : ""
+          }
           ${
             invoice.coupon?.code && invoice.coupon?.calculatedDiscountAmount > 0
               ? `<div class="summary-row text-muted" style="font-size: 11px; padding-left: 22px;">
@@ -952,10 +1037,10 @@ export function generateInvoiceHtml({
               : ""
           }
           ${
-            invoice.invoiceDiscountsTotal > 0
+            effectiveManualInvoiceDiscount > 0
               ? `<div class="summary-row text-muted" style="font-size: 11px; padding-left: 22px;">
                   <span>↳ Manual Invoice Discounts:</span>
-                  <span class="font-mono">- ${formatCurrency(invoice.invoiceDiscountsTotal)}</span>
+                  <span class="font-mono">- ${formatCurrency(effectiveManualInvoiceDiscount)}</span>
                 </div>`
               : ""
           }
