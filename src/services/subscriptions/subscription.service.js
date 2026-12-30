@@ -1994,10 +1994,58 @@ export class SubscriptionService {
       totalCollected = paymentVerification.totalCollected;
       subscriptionInvoice = paymentVerification.subscriptionInvoice;
 
+      const fromRefundCase = options.fromRefundCase || null;
+      let lineRefundVerified = false;
+      if (fromRefundCase) {
+        if (!subscriptionInvoice) {
+          lineRefundVerified = true;
+        } else {
+          if (
+            String(subscriptionInvoice._id) !== String(fromRefundCase.invoiceId)
+          ) {
+            throw new AppError(
+              "Refund invoice does not match the subscription purchase invoice",
+              409,
+            );
+          }
+          const RefundCaseModel = mongoose.model("RefundCase");
+          const settledCases = await RefundCaseModel.find({
+            organizationId,
+            invoiceId: subscriptionInvoice._id,
+            paymentSettlementStatus: "settled",
+            isDeleted: false,
+          })
+            .select("allocations")
+            .session(callerSession);
+
+          const refundedForLinePaise = settledCases.reduce((sum, rc) => {
+            const lineSum = (rc.allocations || [])
+              .filter(
+                (alloc) => String(alloc.lineId) === String(fromRefundCase.lineId),
+              )
+              .reduce(
+                (s, alloc) => s + Number(alloc.allocatedAmountPaise || 0),
+                0,
+              );
+            return sum + lineSum;
+          }, 0);
+
+          const requiredLinePaise = Number(fromRefundCase.lineNetPaidPaise || 0);
+          if (requiredLinePaise > 0 && refundedForLinePaise < requiredLinePaise) {
+            throw new AppError(
+              "Subscription line must be fully refunded before cancelling the subscription",
+              409,
+            );
+          }
+          lineRefundVerified = true;
+        }
+      }
+
       if (
-        totalCollected > 0 ||
-        subscriptionInvoice?.paymentStatus === "partial" ||
-        subscriptionInvoice?.paymentStatus === "paid"
+        !lineRefundVerified &&
+        (totalCollected > 0 ||
+          subscriptionInvoice?.paymentStatus === "partial" ||
+          subscriptionInvoice?.paymentStatus === "paid")
       ) {
         throw new AppError(
           "Cannot cancel a paid or partially paid subscription. Void all payments on the associated invoice first.",
@@ -2014,6 +2062,51 @@ export class SubscriptionService {
       })
         .sort({ createdAt: 1 })
         .session(callerSession);
+
+      if (fromRefundCase && lineRefundVerified) {
+        const hasDocUsage =
+          (subscription.members || []).some((m) =>
+            (m.entitlements || []).some((e) => (e.usedQuantity || 0) > 0),
+          ) ||
+          (subscription.entitlements || []).some(
+            (e) => (e.usedQuantity || 0) > 0,
+          );
+        if (usages.length > 0 || hasDocUsage) {
+          throw new AppError(
+            "Cannot cancel a consumed subscription through refund processing",
+            409,
+          );
+        }
+
+        if (options.idempotencyKey) {
+          const operationId = `CAN-OP-A-${Date.now()}-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
+          const opDoc = new SubscriptionCancellationOperation({
+            operationId,
+            organizationId,
+            branchId: subscription.permittedBranchIds?.[0] || null,
+            subscriptionId: subscription._id,
+            idempotencyKey: options.idempotencyKey,
+            requestPayloadHash,
+            status: "completed",
+            cancellationReason: reason,
+            initiatedBy: userId,
+            totalUsageCount: 0,
+            totalAppointmentCount: 0,
+            completedAt: new Date(),
+          });
+          await opDoc.save({ session: callerSession }).catch(() => {});
+        }
+
+        return await this._executeNormalCancellation(
+          subscription,
+          organizationId,
+          userId,
+          reason,
+          subscriptionInvoice,
+          callerSession,
+          { allowSettledLineRefund: true },
+        );
+      }
     } else {
       // In disconnected unit test environment, check member/root entitlement used quantities
       const anyConsumed =
@@ -2634,6 +2727,7 @@ export class SubscriptionService {
     reason,
     subscriptionInvoice,
     callerSession = null,
+    executionOptions = {},
   ) {
     const run = async (session) => {
       // Re-verify payment eligibility inside the exact transaction session
@@ -2644,7 +2738,7 @@ export class SubscriptionService {
           session,
         );
 
-      if (totalCollected > 0) {
+      if (totalCollected > 0 && !executionOptions.allowSettledLineRefund) {
         throw new AppError(
           `Cannot cancel subscription because payment of ₹${totalCollected.toFixed(2)} was concurrently collected`,
           409,

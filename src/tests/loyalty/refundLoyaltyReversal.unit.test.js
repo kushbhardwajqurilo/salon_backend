@@ -391,4 +391,186 @@ describe("loyaltyService.reverseForRefund (unit)", () => {
     expect(rc.save).toHaveBeenCalledWith({ session: mockSession });
     expect(mockCustomerFindOne).not.toHaveBeenCalled();
   });
+
+  test("11. reverses proportional points when eligibleSpendAmount is stored in RUPEES (production format)", async () => {
+    const rc = makeRefundCase({ allocations: [{ allocatedAmountPaise: 10000 }] }); // ₹100 refund
+    mockRefundCaseFindOne.mockReturnValue({ session: () => Promise.resolve(rc) });
+    mockRefundCaseFind.mockReturnValue({ session: () => Promise.resolve([]) });
+
+    mockLoyaltyTxFindOne
+      .mockResolvedValueOnce(null) // existingReverse
+      .mockResolvedValueOnce({
+        _id: earnTxId,
+        pointsDelta: 100,
+        rateSnapshot: { eligibleSpendAmount: 1000, earnThresholdAmount: 10, earnPointsPerUnit: 1 }, // ₹1,000 in RUPEES
+      });
+    mockLoyaltyTxFind.mockResolvedValue([]);
+
+    const customer = {
+      _id: customerId,
+      loyaltyPoints: 100,
+      loyaltyPointsDebt: 0,
+      save: jest.fn().mockResolvedValue(true),
+    };
+    mockCustomerFindOne.mockReturnValue({ session: () => Promise.resolve(customer) });
+
+    const res = await loyaltyService.reverseForRefund({
+      invoice: makeInvoice({ payableAmount: 1000, subtotal: 1000 }),
+      refundCase: rc,
+      allocations: rc.allocations,
+      session: mockSession,
+    });
+
+    // ₹100 / ₹1,000 = 10% -> 10 points (NOT 100 points!)
+    expect(res.pointsReversed).toBe(10);
+    expect(customer.loyaltyPoints).toBe(90);
+  });
+
+  test("12. restores redeemed loyalty points proportionally on partial refund", async () => {
+    const redeemTxId = new mongoose.Types.ObjectId();
+    const rc = makeRefundCase({ allocations: [{ allocatedAmountPaise: 54000 }] }); // ₹540 of ₹900 payable (60%)
+    mockRefundCaseFindOne.mockReturnValue({ session: () => Promise.resolve(rc) });
+    mockRefundCaseFind.mockReturnValue({ session: () => Promise.resolve([]) });
+
+    mockLoyaltyTxFindOne
+      .mockResolvedValueOnce(null) // existingReverse
+      .mockResolvedValueOnce(null) // originalEarnTx (by loyaltyTransactionId)
+      .mockResolvedValueOnce(null) // originalEarnTx (fallback query)
+      .mockResolvedValueOnce(null) // existingRestore
+      .mockResolvedValueOnce({
+        _id: redeemTxId,
+        pointsDelta: -100,
+        rateSnapshot: { redemptionRate: 1 },
+      }); // originalRedeemTx
+    mockLoyaltyTxFind.mockResolvedValue([]);
+
+    const customer = {
+      _id: customerId,
+      loyaltyPoints: 20,
+      loyaltyPointsDebt: 0,
+      save: jest.fn().mockResolvedValue(true),
+    };
+    mockCustomerFindOne.mockReturnValue({ session: () => Promise.resolve(customer) });
+
+    const res = await loyaltyService.reverseForRefund({
+      invoice: makeInvoice({
+        payableAmount: 900,
+        subtotal: 1000,
+        loyaltyRedeemedPoints: 100,
+        loyaltyDiscountAmount: 100,
+      }),
+      refundCase: rc,
+      allocations: rc.allocations,
+      session: mockSession,
+    });
+
+    expect(res.status).toBe("completed");
+    expect(res.pointsReversed).toBe(0);
+    expect(res.pointsRestored).toBe(60);
+    expect(customer.loyaltyPoints).toBe(80);
+    expect(customer.loyaltyPointsDebt).toBe(0);
+    const savedTx = mockLoyaltyTxSave.mock.calls[0][0];
+    expect(savedTx.type).toBe("REDEMPTION_RESTORED");
+    expect(savedTx.pointsDelta).toBe(60);
+    expect(savedTx.originalTransactionId).toBe(redeemTxId);
+  });
+
+  test("13. reverses earned points, records debt, restores redeemed points against debt first, and updates invoice.loyaltyPointsEarned", async () => {
+    const redeemTxId = new mongoose.Types.ObjectId();
+    const rc = makeRefundCase({ allocations: [{ allocatedAmountPaise: 90000 }] }); // full ₹900 refund
+    mockRefundCaseFindOne.mockReturnValue({ session: () => Promise.resolve(rc) });
+    mockRefundCaseFind.mockReturnValue({ session: () => Promise.resolve([]) });
+
+    mockLoyaltyTxFindOne
+      .mockResolvedValueOnce(null) // existingReverse
+      .mockResolvedValueOnce({
+        _id: earnTxId,
+        pointsDelta: 30,
+        rateSnapshot: { eligibleSpendAmount: 900 }, // rupees
+      }) // originalEarnTx
+      .mockResolvedValueOnce(null) // existingRestore
+      .mockResolvedValueOnce({
+        _id: redeemTxId,
+        pointsDelta: -50,
+        rateSnapshot: { redemptionRate: 1 },
+      }); // originalRedeemTx
+    mockLoyaltyTxFind.mockResolvedValue([]);
+
+    const customer = {
+      _id: customerId,
+      loyaltyPoints: 10,
+      loyaltyPointsDebt: 0,
+      save: jest.fn().mockResolvedValue(true),
+    };
+    mockCustomerFindOne.mockReturnValue({ session: () => Promise.resolve(customer) });
+
+    const invoice = makeInvoice({
+      payableAmount: 900,
+      subtotal: 950,
+      loyaltyPointsEarned: 30,
+      loyaltyRedeemedPoints: 50,
+      loyaltyDiscountAmount: 50,
+      save: jest.fn().mockResolvedValue(true),
+    });
+
+    const res = await loyaltyService.reverseForRefund({
+      invoice,
+      refundCase: rc,
+      allocations: rc.allocations,
+      session: mockSession,
+    });
+
+    // Earned reversal: 10 - 30 -> loyaltyPoints=0, debt=20 (net -20)
+    // Redeem restoration: +50 -> clears debt=20, remaining +30 -> loyaltyPoints=30, debt=0 (net +30)
+    expect(res.pointsReversed).toBe(30);
+    expect(res.pointsRestored).toBe(50);
+    expect(customer.loyaltyPoints).toBe(30);
+    expect(customer.loyaltyPointsDebt).toBe(0);
+    expect(invoice.loyaltyPointsEarned).toBe(0);
+    expect(invoice.save).toHaveBeenCalledWith({ session: mockSession });
+    expect(mockLoyaltyTxSave).toHaveBeenCalledTimes(2);
+    expect(mockLoyaltyTxSave.mock.calls[0][0]).toMatchObject({
+      type: "EARNING_REVERSED",
+      pointsDelta: -30,
+      balanceBefore: 10,
+      balanceAfter: -20,
+    });
+    expect(mockLoyaltyTxSave.mock.calls[1][0]).toMatchObject({
+      type: "REDEMPTION_RESTORED",
+      pointsDelta: 50,
+      balanceBefore: -20,
+      balanceAfter: 30,
+    });
+  });
+
+  test("14. does not double-restore redeemed points on retry if restore tx already exists", async () => {
+    const existingRestoreId = new mongoose.Types.ObjectId();
+    const rc = makeRefundCase({ allocations: [{ allocatedAmountPaise: 54000 }] });
+    mockRefundCaseFindOne.mockReturnValue({ session: () => Promise.resolve(rc) });
+    mockRefundCaseFind.mockReturnValue({ session: () => Promise.resolve([]) });
+
+    mockLoyaltyTxFindOne
+      .mockResolvedValueOnce(null) // existingReverse
+      .mockResolvedValueOnce(null) // originalEarnTx
+      .mockResolvedValueOnce(null) // originalEarnTx fallback
+      .mockResolvedValueOnce({
+        _id: existingRestoreId,
+        pointsDelta: 60,
+      }); // existingRestore
+
+    const res = await loyaltyService.reverseForRefund({
+      invoice: makeInvoice({
+        payableAmount: 900,
+        loyaltyRedeemedPoints: 100,
+        loyaltyDiscountAmount: 100,
+      }),
+      refundCase: rc,
+      allocations: rc.allocations,
+      session: mockSession,
+    });
+
+    expect(res.pointsRestored).toBe(60);
+    expect(res.referenceIds).toEqual([existingRestoreId]);
+    expect(mockCustomerFindOne).not.toHaveBeenCalled();
+  });
 });

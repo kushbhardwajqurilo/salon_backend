@@ -837,18 +837,21 @@ class RefundService {
             isDeleted: false,
           }).session(session);
           if (refundInvoice) {
-            await this.orchestrateDomainReversals({
+            const orchestration = await this.orchestrateDomainReversals({
               invoice: refundInvoice,
               refundCase,
               refundPayment,
               userId,
               session,
             });
-            // Avoid saving the stale document again after orchestration updates it.
+            // Preserve the authoritative orchestration status instead of blindly forcing "completed".
+            const finalCaseStatus =
+              orchestration?.status === "completed" ? "completed" : "processing";
+            refundCase.status = finalCaseStatus;
             await RefundCase.updateOne(
               { _id: refundCase._id, organizationId },
-              { $set: { status: "completed" } },
-              { session, new: true },
+              { $set: { status: finalCaseStatus } },
+              { session },
             );
           }
         }
@@ -1322,7 +1325,6 @@ class RefundService {
     const refundedQuantityByLineId = new Map();
     for (const completedRefundCase of completedRefundCases) {
       for (const allocation of completedRefundCase.allocations || []) {
-        if (allocation.lineType === "product") continue;
         const quantity = Number(allocation.quantity || 0);
         if (!Number.isFinite(quantity) || quantity <= 0) {
           throw new AppError("Completed refund contains an invalid line quantity", 409);
@@ -1733,6 +1735,40 @@ class RefundService {
         );
       }
 
+      const lineNetPaidPaise = (() => {
+        const lines = invoice.lines || [];
+        const totalLoyaltyPaise = Math.max(0, toPaise(invoice.loyaltyDiscountAmount));
+        const customerPayableSumPaise = lines.reduce(
+          (sum, item) => sum + Math.max(0, toPaise(item.customerPayable)),
+          0,
+        );
+        const hasPayableAmount =
+          invoice.payableAmount !== undefined &&
+          invoice.payableAmount !== null &&
+          Number.isFinite(Number(invoice.payableAmount));
+        const payablePaise = hasPayableAmount
+          ? Math.max(0, toPaise(invoice.payableAmount))
+          : customerPayableSumPaise;
+        const unappliedLoyaltyPaise = Math.min(
+          totalLoyaltyPaise,
+          Math.max(0, customerPayableSumPaise - payablePaise),
+        );
+        const loyaltyAllocations = allocatePaiseProportionally(
+          unappliedLoyaltyPaise,
+          lines.map((item) => ({
+            lineId: item._id.toString(),
+            weight: Math.max(0, toPaise(item.customerPayable)),
+          })),
+        );
+        const match = loyaltyAllocations.find(
+          (entry) => entry.lineId === String(alloc.lineId),
+        );
+        return Math.max(
+          0,
+          Math.max(0, toPaise(line?.customerPayable)) - (match?.allocatedPaise || 0),
+        );
+      })();
+
       await subscriptionService.cancelSubscription(
         subscriptionId,
         organizationId,
@@ -1742,6 +1778,13 @@ class RefundService {
         {
           idempotencyKey: `REFUND_CASE_SUB:${freshRefundCase._id}:${subscriptionId}`,
           session,
+          fromRefundCase: {
+            refundCaseId: freshRefundCase._id,
+            invoiceId: invoice._id,
+            lineId: alloc.lineId,
+            allocatedAmountPaise: Number(alloc.allocatedAmountPaise || 0),
+            lineNetPaidPaise,
+          },
         },
       );
       referenceIds.push(subscriptionId);
@@ -2033,12 +2076,19 @@ class RefundService {
         }
       }
 
+      const effectiveDeductionPaise =
+        item.returnedQuantity > 0
+          ? pendingReservedPaise
+          : priorRefundedPaise + pendingReservedPaise;
       let maxRefundablePaise = Math.max(
         0,
-        item.maxRefundablePaise - priorRefundedPaise - pendingReservedPaise,
+        item.maxRefundablePaise - effectiveDeductionPaise,
       );
       let isEligible = item.isEligible && maxRefundablePaise > 0;
       let ineligibilityReason = item.ineligibilityReason;
+      if (!isEligible && !ineligibilityReason) {
+        ineligibilityReason = "NO_REFUNDABLE_BALANCE";
+      }
 
       if (rawLine?.isCoveredBySubscription && item.customerPayablePaise === 0) {
         isEligible = false;
@@ -2079,7 +2129,7 @@ class RefundService {
         maxRefundablePaise,
         lineNetRemainingPaise: benefit
           ? benefit.remainingRefundablePaise
-          : Math.max(0, item.lineNetRemainingPaise - priorRefundedPaise - pendingReservedPaise),
+          : Math.max(0, item.lineNetRemainingPaise - effectiveDeductionPaise),
         isEligible,
         ineligibilityReason,
         benefitSummary: benefit || null,
@@ -2133,10 +2183,30 @@ class RefundService {
 
   _buildRefundableItems(invoice, refundableBalancePaise) {
     const lines = invoice.lines || [];
-    const totalLoyaltyPaise = toPaise(invoice.loyaltyDiscountAmount);
+    const totalLoyaltyPaise = Math.max(0, toPaise(invoice.loyaltyDiscountAmount));
+    const customerPayableSumPaise = lines.reduce(
+      (sum, line) => sum + Math.max(0, toPaise(line.customerPayable)),
+      0,
+    );
+    const hasPayableAmount =
+      invoice.payableAmount !== undefined &&
+      invoice.payableAmount !== null &&
+      Number.isFinite(Number(invoice.payableAmount));
+    const payablePaise = hasPayableAmount
+      ? Math.max(0, toPaise(invoice.payableAmount))
+      : customerPayableSumPaise;
+
+    // Billing's recalculateInvoiceFinancials already deducts loyaltyDiscountAmount
+    // from each line's customerPayable. Only deduct any loyalty portion that is
+    // not yet reflected in sum(line.customerPayable) - invoice.payableAmount
+    // (for legacy invoices or fixtures storing pre-loyalty customerPayable).
+    const unappliedLoyaltyPaise = Math.min(
+      totalLoyaltyPaise,
+      Math.max(0, customerPayableSumPaise - payablePaise),
+    );
 
     const loyaltyAllocations = allocatePaiseProportionally(
-      totalLoyaltyPaise,
+      unappliedLoyaltyPaise,
       lines.map((line) => ({
         lineId: line._id.toString(),
         weight: Math.max(0, toPaise(line.customerPayable)),

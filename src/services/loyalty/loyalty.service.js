@@ -946,138 +946,238 @@ export class LoyaltyService {
       }).session(session);
     }
 
-    if (!originalEarnTx || (originalEarnTx.pointsDelta || 0) <= 0) {
-      freshRefundCase.domainReversals = freshRefundCase.domainReversals || {};
-      freshRefundCase.domainReversals.loyalty = {
-        status: "completed",
-        referenceIds: [],
-      };
-      await freshRefundCase.save({ session });
-      return {
-        status: "completed",
-        pointsReversed: 0,
-        referenceIds: [],
-      };
-    }
-
-    const pointsEarned = originalEarnTx.pointsDelta;
-    const originalEligibleSpendPaise = originalEarnTx.rateSnapshot?.eligibleSpendAmount || 0;
-    if (originalEligibleSpendPaise <= 0) {
-      freshRefundCase.domainReversals = freshRefundCase.domainReversals || {};
-      freshRefundCase.domainReversals.loyalty = {
-        status: "completed",
-        referenceIds: [],
-      };
-      await freshRefundCase.save({ session });
-      return {
-        status: "completed",
-        pointsReversed: 0,
-        referenceIds: [],
-      };
-    }
-
     const effectiveAllocations = allocations ?? freshRefundCase.allocations ?? [];
     const currentRefundEligiblePaise = effectiveAllocations.reduce(
       (sum, alloc) => sum + Number(alloc.allocatedAmountPaise || 0),
       0
     );
 
-    const priorCompletedCases = await RefundCase.find({
-      organizationId,
-      invoiceId: invoice._id,
-      _id: { $ne: freshRefundCase._id },
-      $or: [{ refundMode: "item_linked" }, { refundKind: "item_linked" }],
-      "domainReversals.loyalty.status": "completed",
-    }).session(session);
+    const hasRedemptionOnInvoice =
+      Number(invoice.loyaltyRedeemedPoints || 0) > 0 ||
+      Number(invoice.loyaltyDiscountAmount || 0) > 0;
 
-    const priorRefundedEligiblePaise = priorCompletedCases.reduce((caseSum, rc) => {
-      const allocSum = (rc.allocations || []).reduce(
-        (sum, alloc) => sum + Number(alloc.allocatedAmountPaise || 0),
-        0
-      );
-      return caseSum + allocSum;
-    }, 0);
+    let pointsReversed = 0;
+    let pointsRestored = 0;
+    const referenceIds = [];
+    let customer = null;
+    const loadCustomer = async () => {
+      if (customer) return customer;
+      customer = await Customer.findOne({
+        _id: invoice.customerId,
+        organizationId,
+        isDeleted: false,
+      }).session(session);
+      if (!customer) {
+        throw new AppError("Customer not found", 404);
+      }
+      return customer;
+    };
 
-    const cumulativeRefundedEligiblePaise = Math.min(
-      originalEligibleSpendPaise,
-      priorRefundedEligiblePaise + currentRefundEligiblePaise
-    );
+    let priorCompletedCases = null;
+    const getPriorRefundedEligiblePaise = async () => {
+      if (priorCompletedCases === null) {
+        priorCompletedCases = await RefundCase.find({
+          organizationId,
+          invoiceId: invoice._id,
+          _id: { $ne: freshRefundCase._id },
+          $or: [{ refundMode: "item_linked" }, { refundKind: "item_linked" }],
+          "domainReversals.loyalty.status": "completed",
+        }).session(session);
+      }
+      return priorCompletedCases.reduce((caseSum, rc) => {
+        const allocSum = (rc.allocations || []).reduce(
+          (sum, alloc) => sum + Number(alloc.allocatedAmountPaise || 0),
+          0
+        );
+        return caseSum + allocSum;
+      }, 0);
+    };
 
-    const targetCumulativeReversed = Math.floor(
-      (pointsEarned * cumulativeRefundedEligiblePaise) / originalEligibleSpendPaise
-    );
+    // 1. Reverse EARNED loyalty points proportionally (cumulative floor rounding).
+    if (originalEarnTx && (originalEarnTx.pointsDelta || 0) > 0) {
+      const pointsEarned = originalEarnTx.pointsDelta;
+      const rawEligibleSpend = Number(originalEarnTx.rateSnapshot?.eligibleSpendAmount || 0);
+      const payablePaise = Math.max(0, Math.round(Number(invoice.payableAmount || 0) * 100));
+      const subtotalPaise = Math.max(0, Math.round(Number(invoice.subtotal || 0) * 100));
+      const maxReferencePaise = Math.max(payablePaise, subtotalPaise);
 
-    const priorReversalTxs = await LoyaltyTransaction.find({
-      organizationId,
-      invoiceId: invoice._id,
-      type: LOYALTY_TRANSACTION_TYPES.EARNING_REVERSED,
-    }).session(session);
+      // Production earn transactions persist rateSnapshot.eligibleSpendAmount in RUPEES
+      // (see awardPointsForInvoice). Legacy records/fixtures may have persisted PAISE (~100x).
+      let originalEligibleSpendPaise = 0;
+      if (rawEligibleSpend > 0) {
+        if (maxReferencePaise > 0) {
+          originalEligibleSpendPaise =
+            rawEligibleSpend > (maxReferencePaise / 100) * 2
+              ? Math.round(rawEligibleSpend)
+              : Math.round(rawEligibleSpend * 100);
+        } else {
+          originalEligibleSpendPaise = Math.round(rawEligibleSpend);
+        }
+      }
 
-    const priorPointsReversed = priorReversalTxs.reduce(
-      (sum, tx) => sum + Math.abs(tx.pointsDelta || 0),
-      0
-    );
+      if (originalEligibleSpendPaise > 0) {
+        const priorRefundedEligiblePaise = await getPriorRefundedEligiblePaise();
+        const cumulativeRefundedEligiblePaise = Math.min(
+          originalEligibleSpendPaise,
+          priorRefundedEligiblePaise + currentRefundEligiblePaise
+        );
 
-    const pointsToReverse = Math.max(0, targetCumulativeReversed - priorPointsReversed);
+        const targetCumulativeReversed = Math.floor(
+          (pointsEarned * cumulativeRefundedEligiblePaise) / originalEligibleSpendPaise
+        );
 
-    if (pointsToReverse === 0) {
-      freshRefundCase.domainReversals = freshRefundCase.domainReversals || {};
-      freshRefundCase.domainReversals.loyalty = {
-        status: "completed",
-        referenceIds: [],
-      };
-      await freshRefundCase.save({ session });
-      return {
-        status: "completed",
-        pointsReversed: 0,
-        referenceIds: [],
-      };
+        const priorReversalTxs = await LoyaltyTransaction.find({
+          organizationId,
+          invoiceId: invoice._id,
+          type: LOYALTY_TRANSACTION_TYPES.EARNING_REVERSED,
+        }).session(session);
+
+        const priorPointsReversed = priorReversalTxs.reduce(
+          (sum, tx) => sum + Math.abs(tx.pointsDelta || 0),
+          0
+        );
+
+        const pointsToReverse = Math.max(0, targetCumulativeReversed - priorPointsReversed);
+
+        if (pointsToReverse > 0) {
+          const customerDoc = await loadCustomer();
+          const currentPoints = customerDoc.loyaltyPoints || 0;
+          const currentDebt = customerDoc.loyaltyPointsDebt || 0;
+          const balanceBefore = currentPoints - currentDebt;
+
+          const deductedFromBalance = Math.min(currentPoints, pointsToReverse);
+          const uncoveredDebt = pointsToReverse - deductedFromBalance;
+          customerDoc.loyaltyPoints = currentPoints - deductedFromBalance;
+          customerDoc.loyaltyPointsDebt = currentDebt + uncoveredDebt;
+          const balanceAfter = customerDoc.loyaltyPoints - customerDoc.loyaltyPointsDebt;
+
+          const reverseTx = new LoyaltyTransaction({
+            organizationId,
+            branchId: invoice.branchId,
+            customerId: invoice.customerId,
+            invoiceId: invoice._id,
+            originalTransactionId: originalEarnTx._id,
+            type: LOYALTY_TRANSACTION_TYPES.EARNING_REVERSED,
+            pointsDelta: -pointsToReverse,
+            balanceBefore,
+            balanceAfter,
+            sourceEventKey,
+            reason: `Earned loyalty points reversed for refund case ${freshRefundCase.refundNumber || freshRefundCase._id}`,
+            rateSnapshot: originalEarnTx.rateSnapshot,
+          });
+          await reverseTx.save({ session });
+          referenceIds.push(reverseTx._id);
+          pointsReversed = pointsToReverse;
+
+          if (typeof invoice.save === "function" && Number(invoice.loyaltyPointsEarned || 0) > 0) {
+            invoice.loyaltyPointsEarned = Math.max(
+              0,
+              (invoice.loyaltyPointsEarned || 0) - pointsToReverse
+            );
+            await invoice.save({ session });
+          }
+        }
+      }
     }
 
-    const customer = await Customer.findOne({
-      _id: invoice.customerId,
-      organizationId,
-      isDeleted: false,
-    }).session(session);
+    // 2. Restore REDEEMED loyalty points proportionally (cumulative floor rounding).
+    if (hasRedemptionOnInvoice && currentRefundEligiblePaise > 0) {
+      const restoreEventKey = `REFUND_RESTORE_REDEEM:LOYALTY:${freshRefundCase._id.toString()}`;
+      const existingRestore = await LoyaltyTransaction.findOne({
+        organizationId,
+        sourceEventKey: restoreEventKey,
+      }).session(session);
 
-    if (!customer) {
-      throw new AppError("Customer not found", 404);
+      if (existingRestore) {
+        referenceIds.push(existingRestore._id);
+        pointsRestored = Math.abs(existingRestore.pointsDelta || 0);
+      } else {
+        const originalRedeemTx = await LoyaltyTransaction.findOne({
+          organizationId,
+          sourceEventKey: `REDEEM_INV_${invoice._id.toString()}`,
+        }).session(session);
+
+        const pointsRedeemed = originalRedeemTx
+          ? Math.abs(originalRedeemTx.pointsDelta || 0)
+          : 0;
+        const originalPayablePaise = Math.max(
+          0,
+          Math.round(Number(invoice.payableAmount || 0) * 100)
+        );
+
+        if (pointsRedeemed > 0 && originalPayablePaise > 0) {
+          const priorRefundedEligiblePaise = await getPriorRefundedEligiblePaise();
+          const cumulativeRefundedPaise = Math.min(
+            originalPayablePaise,
+            priorRefundedEligiblePaise + currentRefundEligiblePaise
+          );
+          const targetCumulativeRestored = Math.floor(
+            (pointsRedeemed * cumulativeRefundedPaise) / originalPayablePaise
+          );
+
+          const priorRestoreTxs = await LoyaltyTransaction.find({
+            organizationId,
+            invoiceId: invoice._id,
+            type: LOYALTY_TRANSACTION_TYPES.REDEMPTION_RESTORED,
+          }).session(session);
+
+          const priorPointsRestored = priorRestoreTxs.reduce(
+            (sum, tx) => sum + Math.abs(tx.pointsDelta || 0),
+            0
+          );
+
+          const pointsToRestore = Math.max(0, targetCumulativeRestored - priorPointsRestored);
+
+          if (pointsToRestore > 0) {
+            const customerDoc = await loadCustomer();
+            const currentPoints = customerDoc.loyaltyPoints || 0;
+            const currentDebt = customerDoc.loyaltyPointsDebt || 0;
+            const balanceBefore = currentPoints - currentDebt;
+
+            const appliedToDebt = Math.min(currentDebt, pointsToRestore);
+            const remainingCredit = pointsToRestore - appliedToDebt;
+            customerDoc.loyaltyPointsDebt = currentDebt - appliedToDebt;
+            customerDoc.loyaltyPoints = currentPoints + remainingCredit;
+            const balanceAfter = customerDoc.loyaltyPoints - customerDoc.loyaltyPointsDebt;
+
+            const restoreTx = new LoyaltyTransaction({
+              organizationId,
+              branchId: invoice.branchId,
+              customerId: invoice.customerId,
+              invoiceId: invoice._id,
+              originalTransactionId: originalRedeemTx._id,
+              type: LOYALTY_TRANSACTION_TYPES.REDEMPTION_RESTORED,
+              pointsDelta: pointsToRestore,
+              balanceBefore,
+              balanceAfter,
+              sourceEventKey: restoreEventKey,
+              reason: `Redeemed loyalty points restored for refund case ${freshRefundCase.refundNumber || freshRefundCase._id}`,
+              rateSnapshot: originalRedeemTx.rateSnapshot,
+            });
+            await restoreTx.save({ session });
+            referenceIds.push(restoreTx._id);
+            pointsRestored = pointsToRestore;
+          }
+        }
+      }
     }
 
-    const currentPoints = customer.loyaltyPoints || 0;
-    const deductedFromBalance = Math.min(currentPoints, pointsToReverse);
-    const uncoveredDebt = pointsToReverse - deductedFromBalance;
-    customer.loyaltyPoints = currentPoints - deductedFromBalance;
-    customer.loyaltyPointsDebt = (customer.loyaltyPointsDebt || 0) + uncoveredDebt;
-    await customer.save({ session });
-
-    const reverseTx = new LoyaltyTransaction({
-      organizationId,
-      branchId: invoice.branchId,
-      customerId: invoice.customerId,
-      invoiceId: invoice._id,
-      type: LOYALTY_TRANSACTION_TYPES.EARNING_REVERSED,
-      pointsDelta: -pointsToReverse,
-      balanceBefore: currentPoints,
-      balanceAfter: customer.loyaltyPoints,
-      sourceEventKey,
-      reason: `Earned loyalty points reversed for refund case ${freshRefundCase.refundNumber || freshRefundCase._id}`,
-      rateSnapshot: originalEarnTx.rateSnapshot,
-    });
-    await reverseTx.save({ session });
+    if (customer) {
+      await customer.save({ session });
+    }
 
     freshRefundCase.domainReversals = freshRefundCase.domainReversals || {};
     freshRefundCase.domainReversals.loyalty = {
       status: "completed",
-      referenceIds: [reverseTx._id],
+      referenceIds,
     };
     await freshRefundCase.save({ session });
 
     return {
       status: "completed",
-      pointsReversed: pointsToReverse,
-      referenceIds: [reverseTx._id],
-      transaction: reverseTx,
+      pointsReversed,
+      ...(pointsRestored > 0 ? { pointsRestored } : {}),
+      referenceIds,
     };
   }
 }

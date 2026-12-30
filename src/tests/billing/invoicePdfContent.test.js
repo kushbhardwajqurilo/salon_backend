@@ -184,4 +184,74 @@ describe("Official A4 Invoice PDF Content (Phase 2.2)", () => {
     expect(html).toContain("table-layout: fixed;");
     expect(html).toContain("overflow-wrap: anywhere;");
   });
+
+  it("renders allocated invoice, manual, and loyalty discounts inside Itemized Services rows", () => {
+    const html = generateInvoiceHtml({
+      invoice: {
+        invoiceNumber: "INV-20261230-0002",
+        status: "draft",
+        paymentStatus: "unpaid",
+        createdAt: new Date("2026-12-30T06:07:47.463Z"),
+        lines: [
+          {
+            lineType: "membership",
+            name: "Membership: Custom Customer Membership",
+            quantity: 1,
+            unitPrice: 50000,
+            lineTotal: 50000,
+            membershipDiscountAmount: 0,
+            lineDiscountTotal: 0,
+            allocatedInvoiceDiscount: 0,
+            discountAmount: 70.61,
+            customerPayable: 49929.39,
+          },
+          {
+            lineType: "service",
+            name: "Body Massage Aroma",
+            quantity: 1,
+            unitPrice: 2500,
+            lineTotal: 2500,
+            membershipDiscountAmount: 125,
+            lineDiscountTotal: 0,
+            allocatedInvoiceDiscount: 0,
+            discountAmount: 128.35,
+            customerPayable: 2371.65,
+          },
+          {
+            lineType: "service",
+            name: "Facial Deluxe",
+            quantity: 1,
+            unitPrice: 2000,
+            lineTotal: 2000,
+            membershipDiscountAmount: 100,
+            lineDiscountTotal: 200,
+            allocatedInvoiceDiscount: 50,
+            discountAmount: 350,
+            customerPayable: 1650,
+          },
+        ],
+        subtotal: 54500,
+        lineDiscountsTotal: 200,
+        invoiceDiscountsTotal: 50,
+        loyaltyRedeemedPoints: 30,
+        loyaltyDiscountAmount: 30,
+        discountTotal: 555,
+        subscriptionCoveredAmount: 0,
+        payableAmount: 53945,
+        amountPaid: 0,
+        amountDue: 53945,
+      },
+      organization: baseOrg,
+      branch: baseBranch,
+    });
+
+    expect(html).toContain("Discount / Waived");
+    expect(html).toContain("Manual &amp; loyalty share: -₹70.61");
+    expect(html).toContain("Manual &amp; loyalty share: -₹3.35");
+    expect(html).toContain("Total Disc: -₹128.35");
+    expect(html).toContain("Invoice Disc Share: -₹50.00");
+    expect(html).toContain("Line Disc: -₹200.00");
+    expect(html).toContain("Total Disc: -₹350.00");
+    expect(html).toContain("Manual Invoice Discounts:");
+  });
 });

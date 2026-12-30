@@ -139,7 +139,9 @@ async function _computeSubscriptionBenefitAccounting({
     isDeleted: false,
     $or: [
       ...(line.subscriptionId ? [{ _id: line.subscriptionId }] : []),
+      ...(invoice.subscriptionId ? [{ _id: invoice.subscriptionId }] : []),
       { purchaseInvoiceId: invoice._id },
+      { invoiceId: invoice._id },
     ],
   };
 

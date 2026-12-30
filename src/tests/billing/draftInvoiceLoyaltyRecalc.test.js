@@ -213,6 +213,9 @@ describe("Draft Invoice Loyalty Recalculation on Line Updates", () => {
     expect(previewSpy).toHaveBeenCalledWith(customerId, 300, 50, orgId);
     expect(updated.loyaltyRedeemedPoints).toBe(30);
     expect(updated.loyaltyDiscountAmount).toBe(30);
+    expect(updated.invoiceDiscountsTotal).toBe(700);
+    expect(updated.appliedDiscounts).toHaveLength(1);
+    expect(updated.appliedDiscounts[0].calculatedAmount).toBe(700);
     expect(updated.discountTotal).toBe(730);
     expect(updated.payableAmount).toBe(270);
   });

@@ -248,6 +248,73 @@ describe("Refund Foundation (Isolated Unit Verification)", () => {
     expect(payCreateSpy).not.toHaveBeenCalled();
   });
 
+  it("5b. Does not double-deduct loyalty when line.customerPayable already reflects invoice.payableAmount", async () => {
+    const bridalLineId = new mongoose.Types.ObjectId();
+    const bleachLineId = new mongoose.Types.ObjectId();
+    const beardLineId = new mongoose.Types.ObjectId();
+    const invoice = makeInvoice({
+      appointmentId: new mongoose.Types.ObjectId(),
+      payableAmount: 27687.1,
+      loyaltyDiscountAmount: 50,
+      lines: [
+        {
+          _id: bridalLineId,
+          lineType: "service",
+          name: "Air Brush HD Bridal Make-up",
+          quantity: 1,
+          returnedQuantity: 0,
+          customerPayable: 24000,
+        },
+        {
+          _id: bleachLineId,
+          lineType: "service",
+          name: "Bleach Oxy Arms",
+          quantity: 1,
+          returnedQuantity: 0,
+          customerPayable: 1195.82,
+        },
+        {
+          _id: beardLineId,
+          lineType: "service",
+          name: "beard massage",
+          quantity: 1,
+          returnedQuantity: 0,
+          customerPayable: 2491.28,
+        },
+      ],
+    });
+    jest.spyOn(Invoice, "findOne").mockReturnValue(mockLeanChain(invoice));
+    jest.spyOn(Payment, "find").mockReturnValue(
+      mockLeanChain([{ amount: 27687.1, type: "payment", status: "completed" }]),
+    );
+    jest.spyOn(RefundCase, "find").mockReturnValue(mockLeanChain([]));
+    jest.spyOn(Appointment, "findOne").mockReturnValue(
+      mockLeanChain({ status: "completed" }),
+    );
+
+    const ctx = await refundService.getRefundContext(invoice._id, orgId, branchId);
+    expect(ctx.summary.refundableBalancePaise).toBe(2768710);
+    expect(ctx.refundableItems.map((i) => i.loyaltyAllocatedPaise)).toEqual([0, 0, 0]);
+    expect(ctx.refundableItems.map((i) => i.maxRefundablePaise)).toEqual([
+      2400000,
+      119582,
+      249128,
+    ]);
+
+    const itemPreview = await refundService.previewRefund(
+      invoice._id,
+      {
+        refundMode: "item_linked",
+        items: [{ lineId: bridalLineId.toString(), quantity: 1 }],
+      },
+      orgId,
+      branchId,
+    );
+    expect(itemPreview.totalRefundAmountPaise).toBe(2400000);
+    expect(itemPreview.remainingRefundableBalancePaise).toBe(119582 + 249128);
+    expect(itemPreview.allocations[0].loyaltyAllocatedPaise).toBe(0);
+  });
+
   it("6. Service lines for completed appointments are eligible for item-linked refunds", async () => {
     const invoice = makeInvoice({ appointmentId: new mongoose.Types.ObjectId() });
     jest.spyOn(Invoice, "findOne").mockReturnValue(mockLeanChain(invoice));
