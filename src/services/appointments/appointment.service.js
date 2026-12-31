@@ -1785,7 +1785,17 @@ export class AppointmentService {
 
       return appointment;
     } catch (err) {
-      if (err.code === 11000 && err.keyPattern?.slotMinutes) {
+      const keyPattern = err?.keyPattern;
+      const isAssignedStaffSlotConflict =
+        err?.code === 11000 &&
+        Boolean(staffId) &&
+        keyPattern !== null &&
+        typeof keyPattern === "object" &&
+        Object.keys(keyPattern).length === 3 &&
+        keyPattern.organizationId === 1 &&
+        keyPattern.staffId === 1 &&
+        keyPattern.slotMinutes === 1;
+      if (isAssignedStaffSlotConflict) {
         throw new AppError(
           "The assigned staff member already has an overlapping appointment during this time slot.",
           409,
@@ -2239,7 +2249,17 @@ export class AppointmentService {
         .catch(() => {});
       return updated;
     } catch (err) {
-      if (err.code === 11000 && err.keyPattern?.slotMinutes) {
+      const keyPattern = err?.keyPattern;
+      const isAssignedStaffSlotConflict =
+        err?.code === 11000 &&
+        Boolean(appointment.staffId) &&
+        keyPattern !== null &&
+        typeof keyPattern === "object" &&
+        Object.keys(keyPattern).length === 3 &&
+        keyPattern.organizationId === 1 &&
+        keyPattern.staffId === 1 &&
+        keyPattern.slotMinutes === 1;
+      if (isAssignedStaffSlotConflict) {
         throw new AppError(
           "The assigned staff member already has an overlapping appointment during this time slot.",
           409,
@@ -2442,7 +2462,17 @@ export class AppointmentService {
 
       return updated;
     } catch (err) {
-      if (err.code === 11000 && err.keyPattern?.slotMinutes) {
+      const keyPattern = err?.keyPattern;
+      const isAssignedStaffSlotConflict =
+        err?.code === 11000 &&
+        Boolean(appointment.staffId) &&
+        keyPattern !== null &&
+        typeof keyPattern === "object" &&
+        Object.keys(keyPattern).length === 3 &&
+        keyPattern.organizationId === 1 &&
+        keyPattern.staffId === 1 &&
+        keyPattern.slotMinutes === 1;
+      if (isAssignedStaffSlotConflict) {
         throw new AppError(
           "The assigned staff member already has an overlapping appointment during this time slot.",
           409,
@@ -2625,7 +2655,17 @@ export class AppointmentService {
       // Return fully populated appointment (including staff)
       return await appointmentRepo.findById(id, organizationId);
     } catch (err) {
-      if (err.code === 11000 && err.keyPattern?.slotMinutes) {
+      const keyPattern = err?.keyPattern;
+      const isAssignedStaffSlotConflict =
+        err?.code === 11000 &&
+        Boolean(staffId) &&
+        keyPattern !== null &&
+        typeof keyPattern === "object" &&
+        Object.keys(keyPattern).length === 3 &&
+        keyPattern.organizationId === 1 &&
+        keyPattern.staffId === 1 &&
+        keyPattern.slotMinutes === 1;
+      if (isAssignedStaffSlotConflict) {
         throw new AppError(
           "The assigned staff member already has an overlapping appointment during this time slot.",
           409,
