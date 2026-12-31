@@ -94,6 +94,7 @@ export const createAppointmentSchema = z.object({
         .string()
         .regex(timeStringRegex, "Invalid time format (HH:mm 24-hr)"),
       bookingType: z.enum(["advance", "walk_in"]),
+      allowAfterHours: z.boolean().optional(),
       notes: z.string().max(1000).optional(),
       discount: z.number().min(0).optional().default(0),
       reminder: z
