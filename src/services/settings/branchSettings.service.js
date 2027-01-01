@@ -51,6 +51,7 @@ export class BranchSettingsService {
         phone: branch.phone ?? null,
         isActive: branch.isActive,
         timezone: branch.timezone || "Asia/Kolkata",
+        // @deprecated Retained for backward API compatibility; use appointmentOverrides.bufferMinutes.
         bufferMinutes: branch.bufferMinutes ?? 0,
         operatingHoursConfigured: normalizedHours.isConfigured,
         operatingHours: normalizedHours.schedule,
@@ -102,6 +103,7 @@ export class BranchSettingsService {
 
       if (data.branch) {
         if (data.branch.timezone !== undefined) branch.timezone = data.branch.timezone.trim();
+        // @deprecated Retained for backward API compatibility; ignored by active scheduling.
         if (data.branch.bufferMinutes !== undefined) branch.bufferMinutes = data.branch.bufferMinutes;
         if (data.branch.address !== undefined) branch.address = data.branch.address;
         if (data.branch.phone !== undefined) branch.phone = data.branch.phone;

@@ -102,6 +102,7 @@ export const updateBranchSettingsSchema = z.object({
       branch: z
         .object({
           timezone: z.string().trim().min(1).max(60).optional(),
+          /** @deprecated Use `appointmentOverrides.bufferMinutes`. Retained for backward API compatibility. */
           bufferMinutes: z.number().int().min(0).max(240).optional(),
           address: z.string().trim().max(500).nullable().optional(),
           phone: z.string().trim().max(30).nullable().optional(),

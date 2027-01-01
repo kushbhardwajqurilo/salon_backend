@@ -41,6 +41,10 @@ const branchSchema = new mongoose.Schema(
       ),
       default: null,
     },
+    /**
+     * @deprecated Use `BranchSettings.appointmentOverrides.bufferMinutes` instead.
+     * Retained temporarily for backward API compatibility; ignored by active scheduling.
+     */
     bufferMinutes: {
       type: Number,
       default: 0,
