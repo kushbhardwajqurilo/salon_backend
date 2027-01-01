@@ -20,9 +20,13 @@ import { env } from "../../../src/config/env.js";
 import { redis } from "../../../src/utils/redis.js";
 import { getIsolatedTestMongoUri } from "../testSetup.js";
 
-// Deterministic relative future date fixtures to prevent test staleness
+// Deterministic relative future date fixtures to prevent test staleness.
+// Skip Sundays because the test branch treats Sunday as a weekly off.
 const getFutureDateStr = (daysAhead = 30) => {
   const d = new Date(Date.now() + daysAhead * 86400000);
+  if (d.getUTCDay() === 0) {
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
   return d.toISOString().split("T")[0];
 };
 
@@ -2020,11 +2024,38 @@ describe("Appointment Module Comprehensive Test Suite", () => {
     });
 
     it("factors branch bufferMinutes into cascading reschedule slots", async () => {
-      // Configure 15 minutes turnaround buffer on Branch
+      const { OrganizationSettings } = await import(
+        "../../../src/models/settings/organizationSettings.model.js"
+      );
+      const { BranchSettings } = await import(
+        "../../../src/models/settings/branchSettings.model.js"
+      );
+      const { SettingsResolverService } = await import(
+        "../../../src/services/settings/settingsResolver.service.js"
+      );
+
+      // Configure 15 minutes turnaround buffer as OrganizationSettings default
+      // and ensure branch inherits it (no explicit branch override).
+      await OrganizationSettings.findOneAndUpdate(
+        { organizationId: orgId },
+        { $set: { "defaults.appointmentBufferMinutes": 15 } },
+        { upsert: true, new: true },
+      );
+      await BranchSettings.findOneAndUpdate(
+        { organizationId: orgId, branchId: branchAId },
+        { $set: { "appointmentOverrides.bufferMinutes": null } },
+        { upsert: true, new: true },
+      );
       await Branch.findByIdAndUpdate(branchAId, {
-        bufferMinutes: 15,
         operatingHours: null,
       });
+
+      const resolved = await new SettingsResolverService().resolveEffectiveSettings(
+        orgId,
+        branchAId,
+      );
+      expect(resolved.appointments.bufferMinutes.value).toBe(15);
+      expect(resolved.appointments.bufferMinutes.source).toBe("organization");
 
       const targetDate = getFutureDateStr(30);
 

@@ -167,6 +167,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
       const { Staff } = await import("../../models/staff/staff.model.js");
       const { Leave } = await import("../../models/leaves/leave.model.js");
       const { AppointmentRepository } = await import("../../repositories/appointments/appointment.repository.js");
+      const { SettingsResolverService } = await import("../../services/settings/settingsResolver.service.js");
 
       const orgId = new mongoose.Types.ObjectId();
       const branchId = new mongoose.Types.ObjectId();
@@ -177,6 +178,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
       jest.spyOn(Branch, "findOne").mockResolvedValue({ _id: branchId, organizationId: orgId, isActive: true, timezone: branchTz });
       jest.spyOn(Staff, "findOne").mockResolvedValue({ _id: staffId, organizationId: orgId, isDeleted: false, status: "active" });
       jest.spyOn(Leave, "findOne").mockResolvedValue(null);
+      const settingsSpy = jest.spyOn(SettingsResolverService.prototype, "resolveEffectiveSettings").mockResolvedValue({ appointments: {} });
 
       const currentBranchTime = formatUTCToLocal(new Date(), branchTz);
       // Create a walk-in appointment with earlier startTime today (e.g. 08:00)
@@ -225,12 +227,14 @@ describe("AppointmentService Unit & Domain Tests", () => {
 
       findByIdSpy.mockRestore();
       updateSpy.mockRestore();
+      settingsSpy.mockRestore();
     });
 
     it("does not mutate or persist advanced walk-in time if staff availability check fails", async () => {
       const { Branch } = await import("../../models/branches/branch.model.js");
       const { Staff } = await import("../../models/staff/staff.model.js");
       const { AppointmentRepository } = await import("../../repositories/appointments/appointment.repository.js");
+      const { SettingsResolverService } = await import("../../services/settings/settingsResolver.service.js");
 
       // Use a fresh instance of AppointmentService
       const freshAppointmentService = new AppointmentService();
@@ -243,6 +247,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
 
       jest.spyOn(Branch, "findOne").mockResolvedValue({ _id: branchId, organizationId: orgId, isActive: true, timezone: branchTz });
       jest.spyOn(Staff, "findOne").mockResolvedValue({ _id: staffId, organizationId: orgId, isDeleted: false, status: "active" });
+      const settingsSpy = jest.spyOn(SettingsResolverService.prototype, "resolveEffectiveSettings").mockResolvedValue({ appointments: {} });
 
       const currentBranchTime = formatUTCToLocal(new Date(), branchTz);
       const originalStartTime = "06:00";
@@ -302,6 +307,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
       expect(updateSpy).not.toHaveBeenCalled();
       expect(walkInApt.startTime).toBe(originalStartTime);
       expect(walkInApt.endTime).toBe(originalEndTime);
+      settingsSpy.mockRestore();
     });
   });
 
@@ -309,6 +315,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
     it("allows rescheduling within 5-minute buffer of the past without throwing 400 error", async () => {
       const { Branch } = await import("../../models/branches/branch.model.js");
       const { AppointmentRepository } = await import("../../repositories/appointments/appointment.repository.js");
+      const { SettingsResolverService } = await import("../../services/settings/settingsResolver.service.js");
 
       const orgId = new mongoose.Types.ObjectId();
       const branchId = new mongoose.Types.ObjectId();
@@ -316,6 +323,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
       const branchTz = "Asia/Kolkata";
 
       jest.spyOn(Branch, "findOne").mockResolvedValue({ _id: branchId, organizationId: orgId, isActive: true, timezone: branchTz });
+      const settingsSpy = jest.spyOn(SettingsResolverService.prototype, "resolveEffectiveSettings").mockResolvedValue({ appointments: {} });
 
       const now = new Date();
       // Current time minus 2 minutes (within 5-min grace window)
@@ -351,11 +359,13 @@ describe("AppointmentService Unit & Domain Tests", () => {
 
       expect(result).toBeDefined();
       expect(result.startTime).toBe(localTwoMinsAgo.timeStr);
+      settingsSpy.mockRestore();
     });
 
     it("throws 400 when rescheduling more than 5 minutes in the past", async () => {
       const { Branch } = await import("../../models/branches/branch.model.js");
       const { AppointmentRepository } = await import("../../repositories/appointments/appointment.repository.js");
+      const { SettingsResolverService } = await import("../../services/settings/settingsResolver.service.js");
 
       const orgId = new mongoose.Types.ObjectId();
       const branchId = new mongoose.Types.ObjectId();
@@ -363,6 +373,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
       const branchTz = "Asia/Kolkata";
 
       jest.spyOn(Branch, "findOne").mockResolvedValue({ _id: branchId, organizationId: orgId, isActive: true, timezone: branchTz });
+      const settingsSpy = jest.spyOn(SettingsResolverService.prototype, "resolveEffectiveSettings").mockResolvedValue({ appointments: {} });
 
       const now = new Date();
       // Current time minus 10 minutes (beyond 5-min grace window)
@@ -393,6 +404,7 @@ describe("AppointmentService Unit & Domain Tests", () => {
           orgId
         )
       ).rejects.toThrow("Cannot reschedule appointment to a past time");
+      settingsSpy.mockRestore();
     });
   });
 });
